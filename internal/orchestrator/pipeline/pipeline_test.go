@@ -406,6 +406,61 @@ func TestDeliveryRefusesCancelledAndExpiredClaims(t *testing.T) {
 	}
 }
 
+func TestLongPhaseKeepsJobLeaseFenced(t *testing.T) {
+	f := newFixture(t, domain.PolicySnapshot{Approval: domain.PolicyNone})
+	f.p.o.Heartbeat = 20 * time.Millisecond
+	renewals := make(chan domain.Lease, 8)
+	f.p.d.Store = observedLeaseStore{f.store, observedLeaseRepo{f.store.Leases(), renewals}}
+	j := f.job()
+	f.must(f.p.withLease(f.ctx, j, ports.WakeJobAdvance, func(ctx context.Context, j domain.Job, fence domain.Fence) error {
+		for range 3 {
+			f.clock.Advance(f.p.o.LeaseTTL / 2)
+			want := f.clock.Now().Add(f.p.o.LeaseTTL)
+			deadline := time.NewTimer(2 * time.Second)
+			defer deadline.Stop()
+			for renewed := false; !renewed; {
+				select {
+				case lease := <-renewals:
+					if lease.Token != fence.Token {
+						t.Fatalf("heartbeat replaced the fence: %d != %d", lease.Token, fence.Token)
+					}
+					renewed = lease.ExpiresAt.Equal(want)
+				case <-deadline.C:
+					t.Fatal("long phase did not renew the job lease")
+				}
+			}
+			if _, err := f.store.AcquireLease(ctx, fence.Key, j.OwnerID, "competing-worker", f.p.o.LeaseTTL); !errors.Is(err, domain.ErrConflict) {
+				t.Fatalf("competing worker did not stay fenced: %v", err)
+			}
+		}
+		return f.p.transition(ctx, j, fence, domain.JobPlanning, "phase_started")
+	}))
+	f.state(domain.JobPlanning)
+}
+
+type observedLeaseStore struct {
+	ports.Store
+	repo ports.LeaseRepository
+}
+
+func (s observedLeaseStore) Leases() ports.LeaseRepository { return s.repo }
+
+type observedLeaseRepo struct {
+	ports.LeaseRepository
+	renewals chan<- domain.Lease
+}
+
+func (s observedLeaseRepo) RenewLease(ctx context.Context, key domain.LeaseKey, token int64, ttl time.Duration) (domain.Lease, error) {
+	l, err := s.LeaseRepository.RenewLease(ctx, key, token, ttl)
+	if err == nil {
+		select {
+		case s.renewals <- l:
+		default:
+		}
+	}
+	return l, err
+}
+
 type recordingDelivery struct {
 	ports.GitHubDelivery
 	pushes, reads int

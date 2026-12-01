@@ -3,6 +3,7 @@ package queue
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/riverqueue/river"
 
@@ -156,7 +157,10 @@ type wakeupJob interface {
 type wakeupWorker[T wakeupJob] struct {
 	river.WorkerDefaults[T]
 	handler Handler
+	timeout time.Duration
 }
+
+func (w *wakeupWorker[T]) Timeout(*river.Job[T]) time.Duration { return w.timeout }
 
 // Work hands the wake-up to the handler. Permanent failures and malformed
 // wake-ups are cancelled instead of retried; other errors are retried.

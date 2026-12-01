@@ -10,6 +10,9 @@ status and cancellation-time delivery reconciliation use
 `delivery.reconcile` wake-ups keyed by **job** ID. Forward `chat.turn`
 through the optional `Chat` handler.
 
+- Set `queue.Options.AdvanceTimeout` above the longest configured stage
+  (default six hours). This is separate from the renewable job lease and
+  allows River to recover abandoned attempts.
 - Use the same PostgreSQL transaction context for the store and queue. Wire
   lifecycle's `OpenGate`/`ExpireGate`, `pipeline.DispatchStore(store, queue)`
   for the dispatcher, and the same queue on `validate.Service`. This commits
