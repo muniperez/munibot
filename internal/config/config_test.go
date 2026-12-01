@@ -284,3 +284,143 @@ projects:
 		}
 	}
 }
+
+func TestLoadUsesMunibotConfigEnv(t *testing.T) {
+	isolateEnv(t)
+	envPath := writeConfig(t, minimalYAML+"\n")
+	good := writeConfig(t, minimalYAML)
+
+	t.Setenv(EnvConfigPath, good)
+	if _, err := Load(""); err != nil {
+		t.Fatalf("Load with MUNIBOT_CONFIG: %v", err)
+	}
+	t.Setenv(EnvConfigPath, envPath)
+	if _, err := Load(good); err != nil {
+		t.Fatalf("explicit path must win over MUNIBOT_CONFIG: %v", err)
+	}
+}
+
+const workersYAML = minimalYAML + `
+projects:
+  - {name: example-app, repo: example-org/example-app}
+workers:
+  enabled: [claude, codex, opencode]
+  versions: {claude: "1.0", codex: "2.0", opencode: "3.0"}
+  accounts:
+    - {id: c1, provider: claude, executable: /bin/claude, version: "1.0", home_dir: /h/c1, credential_mount: /run/c}
+    - {id: x1, provider: codex, executable: /bin/codex, version: "2.0", home_dir: /h/x1}
+    - {id: o1, provider: opencode, executable: /bin/opencode, version: "3.0", home_dir: /h/o1}
+  attestations:
+    - {provider: claude, version: "1.0", account: c1, transport: acp, verified_at: 2026-01-02, claims: [auth]}
+    - {provider: codex, version: "2.0", account: x1, transport: acp, verified_at: 2026-01-02, claims: [auth]}
+    - {provider: opencode, version: "3.0", account: o1, transport: acp, verified_at: 2026-01-02, claims: [auth]}
+  routes:
+    opencode_models:
+      - {requested_model: uncovered-model, account: o1, transport: acp}
+    default:
+      planner: [{provider: claude, transport: acp, model: m, account: c1}]
+      implementer: [{provider: claude, transport: acp, model: m, account: c1}]
+      reviewer: [{provider: codex, transport: acp, model: m, account: x1}]
+    projects:
+      example-app:
+        reviewer: [{provider: claude, transport: acp, model: m, account: c1}]
+`
+
+func TestWorkerRoutesLoad(t *testing.T) {
+	isolateEnv(t)
+	cfg, err := Load(writeConfig(t, workersYAML))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	w := cfg.Workers
+	if got := w.Accounts[0].Concurrency; got != 2 {
+		t.Errorf("concurrency default = %d, want 2", got)
+	}
+	if !w.Routes.ReviewerDistinctProvider {
+		t.Error("reviewer_distinct_provider should default to true")
+	}
+	if got := w.Routes.For("example-app", RoleReviewer)[0].Provider; got != "claude" {
+		t.Errorf("project override provider = %q", got)
+	}
+	if got := w.Routes.For("example-app", RoleImplementer); len(got) != 1 {
+		t.Errorf("project without override should use default, got %d candidates", len(got))
+	}
+	if m, ok := w.Routes.OpenCodeFor("uncovered-model"); !ok || m.Model != "uncovered-model" || m.Account != "o1" {
+		t.Errorf("OpenCodeFor = %+v, %v; want model defaulted to requested", m, ok)
+	}
+	if _, ok := w.Routes.OpenCodeFor("m"); ok {
+		t.Error("covered model must have no OpenCode mapping")
+	}
+	if w.Routes.For("other", RoleChat) != nil {
+		t.Error("chat route is optional")
+	}
+	if !w.AttestedCandidate(w.Routes.Default.Planner[0]) {
+		t.Error("planner candidate should be attested")
+	}
+}
+
+func TestWorkerRouteValidation(t *testing.T) {
+	isolateEnv(t)
+	tests := []struct{ name, from, to, want string }{
+		{"unattested transport", `transport: acp, model: m, account: c1}]
+      implementer`, `transport: exec, model: m, account: c1}]
+      implementer`, "not attested"},
+		{"opencode as native fallback", "implementer: [{provider: claude, transport: acp, model: m, account: c1}]", "implementer: [{provider: claude, transport: acp, model: m, account: c1}, {provider: opencode, transport: acp, model: u, account: o1}]", "implementer[1].provider"},
+		{"opencode effective model covered", "requested_model: uncovered-model, account: o1, transport: acp", "requested_model: uncovered-model, account: o1, transport: acp, model: m", "opencode_models[0].model"},
+		{"opencode maps covered model", "requested_model: uncovered-model", "requested_model: m", "opencode_models[0].requested_model"},
+		{"unknown project override", "      example-app:\n        reviewer", "      ghost:\n        reviewer", "workers.routes.projects.ghost"},
+		{"unclean home", "home_dir: /h/x1", "home_dir: /h/../h/x1", "workers.accounts[1].home_dir"},
+		{"root mount", "credential_mount: /run/c", "credential_mount: /", "must not be the filesystem root"},
+		{"trailing slash mount", "credential_mount: /run/c", "credential_mount: /run/c/", "credential_mount"},
+		{"unknown account", "account: x1}]\n    projects", "account: nope}]\n    projects", "reviewer[0].account: references an unknown account"},
+		{"bad verified_at", `account: c1, transport: acp, verified_at: 2026-01-02`, `account: c1, transport: acp, verified_at: nonsense`, "workers.attestations[0].verified_at"},
+		{"shared home", "home_dir: /h/x1", "home_dir: /h/c1", "must be isolated"},
+		{"relative mount", "credential_mount: /run/c", "credential_mount: run/c", "credential_mount"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			content := strings.Replace(workersYAML, tt.from, tt.to, 1)
+			if content == workersYAML {
+				t.Fatal("test substitution did not apply")
+			}
+			_, err := Load(writeConfig(t, content))
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error = %v, want containing %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestGitHubBotIdentityMustBePaired(t *testing.T) {
+	isolateEnv(t)
+	_, err := Load(writeConfig(t, minimalYAML+"\ngithub:\n  bot_id: 5\n"))
+	if err == nil || !strings.Contains(err.Error(), "bot_id and bot_login") {
+		t.Fatalf("error = %v", err)
+	}
+	if _, err := Load(writeConfig(t, minimalYAML+"\ngithub:\n  oauth_client_id: Iv1.abc\n")); err != nil {
+		t.Fatalf("oauth client id alone should be valid: %v", err)
+	}
+}
+
+func TestValidationDoesNotEchoValues(t *testing.T) {
+	isolateEnv(t)
+	content := strings.Replace(workersYAML, "account: x1}]\n    projects", "account: sekrit-acct}]\n    projects", 1)
+	_, err := Load(writeConfig(t, content))
+	if err == nil || !strings.Contains(err.Error(), "workers.routes.default.reviewer[0].account") {
+		t.Fatalf("error = %v", err)
+	}
+	if strings.Contains(err.Error(), "sekrit-acct") {
+		t.Fatalf("error echoes a configured value: %v", err)
+	}
+}
+
+func TestInvalidEnabledProviderIsNotEchoedViaVersions(t *testing.T) {
+	isolateEnv(t)
+	_, err := Load(writeConfig(t, minimalYAML+"\nworkers:\n  enabled: [sekrit-provider]\n"))
+	if err == nil || !strings.Contains(err.Error(), "workers.enabled[0]") {
+		t.Fatalf("error = %v", err)
+	}
+	if strings.Contains(err.Error(), "sekrit-provider") {
+		t.Fatalf("error echoes a configured value: %v", err)
+	}
+}
