@@ -7,6 +7,7 @@
 </section>
 <form id="chat-form" hx-post="/chat/messages" hx-target="this" hx-swap="outerHTML">
 <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+<input type="hidden" name="message_id" value="{{.Data.MessageID}}">
 <label for="chat-text">Message</label>
 <textarea id="chat-text" name="text" rows="3" maxlength="8192" required></textarea>
 <button type="submit">Send</button>

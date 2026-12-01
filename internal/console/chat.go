@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -32,7 +33,13 @@ const (
 	chatPendingMax = 256
 	// chatWriteTimeout bounds each SSE write.
 	chatWriteTimeout = 10 * time.Second
+	// chatMessageIDBytes is the entropy of a per-submission message ID.
+	chatMessageIDBytes = 18
 )
+
+// chatMessageIDPattern bounds the client-supplied per-submission token that
+// becomes part of the idempotency key.
+var chatMessageIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{16,64}$`)
 
 // ChatScope identifies whose conversation is read. The console is one
 // channel among several; the chat service owns persistence and redaction.
@@ -82,9 +89,10 @@ type ChatModule struct {
 }
 
 type pendingChat struct {
-	scope   ChatScope
-	text    string
-	expires time.Time
+	scope     ChatScope
+	text      string
+	messageID string
+	expires   time.Time
 }
 
 // NewChatModule returns the chat page module backed by svc.
@@ -118,7 +126,8 @@ func (m *ChatModule) RegisterRoutes(r *Router) {
 }
 
 type chatPageData struct {
-	Turns []ChatTurn
+	Turns     []ChatTurn
+	MessageID string
 }
 
 func scopeOf(s Session) ChatScope { return ChatScope{WorkspaceID: s.WorkspaceID, UserID: s.User.ID} }
@@ -131,11 +140,14 @@ func (m *ChatModule) page(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		return
 	}
-	m.router.Render(w, r, http.StatusOK, "chat", chatPageData{Turns: turns})
+	m.router.Render(w, r, http.StatusOK, "chat", chatPageData{Turns: turns, MessageID: newMessageID()})
 }
 
 // post accepts a message, parks it for the stream request, and returns the
 // user's bubble plus an assistant bubble that connects to the SSE stream.
+// The message_id field is the per-submission token rendered into the form:
+// a resubmitted form repeats it (and dedupes), while each new message gets
+// a fresh one.
 func (m *ChatModule) post(w http.ResponseWriter, r *http.Request) {
 	sess, _ := SessionFrom(r.Context())
 	text := strings.TrimSpace(r.PostFormValue("text"))
@@ -143,7 +155,12 @@ func (m *ChatModule) post(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "message must be 1 to 8192 bytes", http.StatusBadRequest)
 		return
 	}
-	id, err := m.park(scopeOf(sess), text)
+	messageID := r.PostFormValue("message_id")
+	if !chatMessageIDPattern.MatchString(messageID) {
+		http.Error(w, "message_id must be 16 to 64 URL-safe characters", http.StatusBadRequest)
+		return
+	}
+	id, err := m.park(scopeOf(sess), text, messageID)
 	if err != nil {
 		m.log.Error("console chat park failed", slog.Any("error", err))
 		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
@@ -153,7 +170,8 @@ func (m *ChatModule) post(w http.ResponseWriter, r *http.Request) {
 		Text      string
 		StreamID  string
 		CSRFToken string
-	}{text, id, sess.CSRFToken})
+		MessageID string
+	}{text, id, sess.CSRFToken, newMessageID()})
 }
 
 func (m *ChatModule) renderFragment(w http.ResponseWriter, name string, data any) {
@@ -163,7 +181,7 @@ func (m *ChatModule) renderFragment(w http.ResponseWriter, name string, data any
 	}
 }
 
-func (m *ChatModule) park(scope ChatScope, text string) (string, error) {
+func (m *ChatModule) park(scope ChatScope, text, messageID string) (string, error) {
 	b := make([]byte, 18)
 	if _, err := rand.Read(b); err != nil {
 		return "", fmt.Errorf("generate stream id: %w", err)
@@ -180,27 +198,27 @@ func (m *ChatModule) park(scope ChatScope, text string) (string, error) {
 	if len(m.pending) >= chatPendingMax {
 		return "", errors.New("too many pending chat messages")
 	}
-	m.pending[id] = pendingChat{scope: scope, text: text, expires: now.Add(chatPendingTTL)}
+	m.pending[id] = pendingChat{scope: scope, text: text, messageID: messageID, expires: now.Add(chatPendingTTL)}
 	return id, nil
 }
 
 // take consumes a parked message; it only succeeds for the same user and
 // workspace that posted it.
-func (m *ChatModule) take(id string, scope ChatScope) (string, bool) {
+func (m *ChatModule) take(id string, scope ChatScope) (pendingChat, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p, ok := m.pending[id]
 	if !ok || p.scope != scope || m.now().After(p.expires) {
-		return "", false
+		return pendingChat{}, false
 	}
 	delete(m.pending, id)
-	return p.text, true
+	return p, true
 }
 
 func (m *ChatModule) stream(w http.ResponseWriter, r *http.Request) {
 	sess, _ := SessionFrom(r.Context())
 	scope := scopeOf(sess)
-	text, ok := m.take(r.PathValue("id"), scope)
+	pending, ok := m.take(r.PathValue("id"), scope)
 	if !ok {
 		// 204 tells EventSource not to reconnect.
 		w.WriteHeader(http.StatusNoContent)
@@ -231,8 +249,8 @@ func (m *ChatModule) stream(w http.ResponseWriter, r *http.Request) {
 	req := ChatRequest{
 		WorkspaceID: scope.WorkspaceID,
 		UserID:      scope.UserID,
-		Source:      domain.SourceRef{Source: domain.SourceConsole, Key: fmt.Sprintf("user:%v", scope.UserID), EventID: newEventID()},
-		Text:        text,
+		Source:      domain.SourceRef{Source: domain.SourceConsole, Key: fmt.Sprintf("user:%v/message:%s", scope.UserID, pending.messageID), EventID: newEventID()},
+		Text:        pending.text,
 	}
 	err := m.svc.Reply(ctx, req, func(delta string) error {
 		if err := write("delta", escapeChunk(delta)); err != nil {
@@ -251,6 +269,13 @@ func (m *ChatModule) stream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	_ = write("done", "done")
+}
+
+// newMessageID returns a random per-submission token for the chat form.
+func newMessageID() string {
+	b := make([]byte, chatMessageIDBytes)
+	_, _ = rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
 }
 
 func newEventID() string {
