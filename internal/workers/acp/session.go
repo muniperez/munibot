@@ -64,7 +64,7 @@ var _ workers.Session = (*session)(nil)
 func newSession(w *Worker, c *conn, req workers.StartRequest, parent context.Context) *session {
 	req.RepositoryScope = append([]string(nil), req.RepositoryScope...)
 	req.AcceptanceCriteria = append([]string(nil), req.AcceptanceCriteria...)
-	return &session{
+	s := &session{
 		w: w, conn: c, parent: parent, req: req,
 		events:   make(chan workers.Event, eventBuffer),
 		stopping: make(chan struct{}),
@@ -74,6 +74,9 @@ func newSession(w *Worker, c *conn, req workers.StartRequest, parent context.Con
 		pending:  make(map[string]*pendingPermission),
 		tools:    make(map[acpsdk.ToolCallId]*toolCall),
 	}
+	onFail := s.deliveryFailed
+	c.stdin.onFail.Store(&onFail)
+	return s
 }
 
 func (s *session) ID() workers.SessionID        { return s.id }
@@ -93,6 +96,8 @@ func (s *session) begin(native acpsdk.SessionId, id workers.SessionID, seq uint6
 func (s *session) run(text string) {
 	defer close(s.done)
 	go s.watch()
+	// Commit caller cancellation to the latch as soon as it happens.
+	defer context.AfterFunc(s.parent, func() { s.fail(workers.ErrCancelled, "session context ended") })()
 	resp, err := s.conn.sdk.Prompt(s.conn.ctx, acpsdk.PromptRequest{
 		SessionId: s.native, Prompt: []acpsdk.ContentBlock{acpsdk.TextBlock(text)},
 	})
@@ -117,9 +122,6 @@ func (s *session) run(text string) {
 		s.stop(workers.ErrSessionFailed, "turn ended with an unresolved permission request")
 	}
 	s.conn.shutdown(s.w.cfg.CancelGrace)
-	if s.conn.stdin.failed.Load() {
-		s.fail(workers.ErrSessionFailed, "a reply to the agent could not be delivered")
-	}
 	result := s.result(resp, turnErr)
 	if s.conn.uncertain.Load() {
 		result.CleanupUncertain = true
@@ -186,6 +188,23 @@ func (s *session) result(resp acpsdk.PromptResponse, turnErr *workers.Error) *wo
 		return &workers.SessionResult{Outcome: workers.OutcomeIncomplete, Error: failed}
 	}
 	return &workers.SessionResult{Outcome: workers.OutcomeFailed, Error: failed}
+}
+
+// deliveryFailed latches a failed write to the agent. The process is bound to
+// the caller's context, so a write failing after that context ended is a
+// consequence of the cancellation. The check and the commit are atomic with
+// every other terminal commit; whichever commits first wins.
+func (s *session) deliveryFailed() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failed != nil {
+		return
+	}
+	if s.parent.Err() != nil {
+		s.failed = s.w.failure(workers.ErrCancelled, "session context ended", s.parent.Err())
+		return
+	}
+	s.failed = s.w.failure(workers.ErrSessionFailed, "a reply to the agent could not be delivered", nil)
 }
 
 // fail records the terminal error; the first one wins.

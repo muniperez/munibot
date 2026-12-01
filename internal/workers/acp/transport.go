@@ -115,17 +115,20 @@ func (f *framedReader) violated() bool {
 	return f.violation
 }
 
-// trackedWriter records whether any write to the agent failed, so a reply
-// the agent may never have received cannot be reported as delivered.
+// trackedWriter reports any failed write to the agent to the owning session's
+// first-error latch, so a reply the agent may never have received cannot be
+// reported as delivered. Ordering against cancellation is decided by the latch.
 type trackedWriter struct {
 	w      io.WriteCloser
-	failed atomic.Bool
+	onFail atomic.Pointer[func()]
 }
 
 func (t *trackedWriter) Write(b []byte) (int, error) {
 	n, err := t.w.Write(b)
 	if err != nil {
-		t.failed.Store(true)
+		if f := t.onFail.Load(); f != nil {
+			(*f)()
+		}
 	}
 	return n, err
 }
