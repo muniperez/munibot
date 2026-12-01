@@ -52,6 +52,10 @@ type Fixture struct {
 	// AssertDeadline, if set, checks that the session_deadline terminal error
 	// was caused by the deadline rather than another cancellation.
 	AssertDeadline func(*testing.T, *workers.Error)
+	// ExpireDeadline, if set, fires the session deadline on demand. The
+	// session_deadline scenario then calls it once the session has started and
+	// needs no real-time race.
+	ExpireDeadline func()
 }
 
 // Factory prepares a deterministic peer for the scenario, using t.Cleanup
@@ -155,6 +159,27 @@ func sessionDeadline(t *testing.T, _ context.Context, f Fixture) {
 	t.Helper()
 	const maxDeadlineAttempts = 3
 	req := f.Request
+	if f.ExpireDeadline != nil {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		s, err := f.Worker.Start(ctx, req)
+		if err != nil || s == nil {
+			t.Fatalf("start session: %v", err)
+		}
+		checkClose(t, s)
+		events := drain(t, ctx, s, workers.EventSessionStarted, func(e workers.Event) {
+			if e.Kind == workers.EventSessionStarted {
+				f.ExpireDeadline()
+			}
+		})
+		result := events[len(events)-1].Result
+		assertTerminalError(t, result, workers.ErrCancelled)
+		var typed *workers.Error
+		if f.AssertDeadline != nil && errors.As(result.Error, &typed) {
+			f.AssertDeadline(t, typed)
+		}
+		return
+	}
 	for attempt := 1; ; attempt++ {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		s, err := f.Worker.Start(ctx, req)

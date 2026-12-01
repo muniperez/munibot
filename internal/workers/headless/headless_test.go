@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -101,12 +103,26 @@ func newFixture(t *testing.T, scenario contracttest.Scenario, mediate bool) cont
 	case contracttest.StartupTimeout:
 		req.Limits.Deadline = time.Now().Add(-time.Second)
 	case contracttest.SessionDeadline:
-		req.Limits.SessionTimeout = 250 * time.Millisecond
+		req.Limits.SessionTimeout = time.Hour // fired through the injected timer
 	case contracttest.OutputLimit:
 		req.Limits.MaxOutputBytes = 200
 	}
+	var mu sync.Mutex
+	var expire func()
+	w.SetSessionTimer(func(parent context.Context, _ time.Duration, cause error) (context.Context, context.CancelFunc) {
+		ctx, cancel := context.WithCancelCause(parent)
+		mu.Lock()
+		expire = func() { cancel(cause) }
+		mu.Unlock()
+		return ctx, func() { cancel(nil) }
+	})
 	return contracttest.Fixture{
 		Worker: w, Request: req,
+		ExpireDeadline: func() {
+			mu.Lock()
+			defer mu.Unlock()
+			expire()
+		},
 		AssertDeadline: func(t *testing.T, err *workers.Error) {
 			if err.Diagnostic != "session deadline reached" {
 				t.Errorf("cancel cause is not the session deadline: %q", err.Diagnostic)
@@ -275,7 +291,19 @@ func finalResult(t *testing.T, scenario contracttest.Scenario, mutate func(*work
 }
 
 func TestHeldPipesDoNotHangTeardown(t *testing.T) {
-	s, err := start(t, "descendant", nil)
+	fifo := filepath.Join(t.TempDir(), "hold")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Holding the write side open keeps the descendant alive; closing it in
+	// cleanup, after the session is closed, releases the helper process.
+	hold, err := os.OpenFile(fifo, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = hold.Close() })
+	t.Setenv(holdFifoEnv, fifo)
+	s, err := start(t, "descendant", func(r *workers.StartRequest) { r.EnvAllowlist = []string{holdFifoEnv} })
 	if err != nil {
 		t.Fatal(err)
 	}

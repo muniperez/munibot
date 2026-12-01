@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -16,6 +17,9 @@ import (
 const (
 	fakeFlag   = "--fake-cli"
 	fakePrompt = "prompt:do the thing"
+
+	// holdFifoEnv names the FIFO whose EOF releases the pipe-holding descendant.
+	holdFifoEnv = "MUNIBOT_FAKE_HOLD_FIFO"
 )
 
 // runFakeCLI is a deterministic stand-in for a provider CLI. The test binary
@@ -37,8 +41,13 @@ func runFakeCLI(args []string) int {
 
 	if scenario == "hold" {
 		// A descendant holds the inherited pipes without speaking the protocol.
-		// It outlives the teardown timeout but exits on its own soon after.
-		time.Sleep(5 * time.Second)
+		// It stays until the test closes the write side of the control FIFO.
+		f, err := os.Open(os.Getenv(holdFifoEnv))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "open hold fifo:", err)
+			return 1
+		}
+		_, _ = io.Copy(io.Discard, f)
 		return 0
 	}
 	in := bufio.NewReader(os.Stdin)

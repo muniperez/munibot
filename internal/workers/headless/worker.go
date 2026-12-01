@@ -25,6 +25,9 @@ const (
 type Worker struct {
 	spec Spec
 	log  *slog.Logger
+	// sessionTimer bounds a session; nil uses context.WithTimeoutCause. Tests
+	// replace it to fire the session timeout at a chosen moment.
+	sessionTimer func(parent context.Context, d time.Duration, cause error) (context.Context, context.CancelFunc)
 }
 
 var _ workers.Worker = (*Worker)(nil)
@@ -324,7 +327,11 @@ func (w *Worker) launch(ctx context.Context, req workers.StartRequest, ref *work
 	closeCtx := func() { cancel(errClosed) }
 	if lim.SessionTimeout > 0 {
 		var c context.CancelFunc
-		sctx, c = context.WithTimeoutCause(sctx, lim.SessionTimeout, errSessionDeadline)
+		timer := w.sessionTimer
+		if timer == nil {
+			timer = context.WithTimeoutCause
+		}
+		sctx, c = timer(sctx, lim.SessionTimeout, errSessionDeadline)
 		prev := closeCtx
 		closeCtx = func() { c(); prev() }
 	}
