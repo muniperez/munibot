@@ -42,10 +42,10 @@ func (m *Manager) removeStaleProbes(ctx context.Context) error {
 // sandbox. Recovery calls it on each pass. It is a no-op without egress or
 // while a sandbox's egress is being prepared, which prunes on its own.
 func (m *Manager) ReclaimLeftovers(ctx context.Context) error {
-	if m.opts.Egress.Network == "" || !m.proxyMu.TryLock() {
+	if m.opts.Egress.Network == "" || !m.tryLockProxy() {
 		return nil
 	}
-	defer m.proxyMu.Unlock()
+	defer m.unlockProxy()
 	err := m.removeStaleProbes(ctx)
 	m.pruneEgressNetworks(ctx)
 	return err

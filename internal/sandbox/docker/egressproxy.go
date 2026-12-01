@@ -136,8 +136,10 @@ func (m *Manager) proxyDeny(ctx context.Context) ([]string, error) {
 // the proxy alias, and waits until the proxy accepts connections from that
 // network. On error, nothing is left behind.
 func (m *Manager) prepareEgressNetwork(ctx context.Context, netName string) (err error) {
-	m.proxyMu.Lock()
-	defer m.proxyMu.Unlock()
+	if err := m.lockProxy(ctx); err != nil {
+		return err
+	}
+	defer m.unlockProxy()
 	m.pruneEgressNetworks(ctx)
 
 	ipv6 := false
@@ -157,7 +159,9 @@ func (m *Manager) prepareEgressNetwork(ctx context.Context, netName string) (err
 	}
 	defer func() {
 		if err != nil {
-			m.releaseEgressNetworkLocked(context.WithoutCancel(ctx), netName)
+			cctx, cancel := cleanupContext(ctx)
+			defer cancel()
+			m.releaseEgressNetworkLocked(cctx, netName)
 		}
 	}()
 	proxyID, img, err := m.ensureEgressProxyLocked(ctx)
@@ -175,9 +179,13 @@ func (m *Manager) prepareEgressNetwork(ctx context.Context, netName string) (err
 }
 
 // releaseEgressNetwork detaches the proxy from netName and removes it.
+// If ctx ends first, the network is left for pruning.
 func (m *Manager) releaseEgressNetwork(ctx context.Context, netName string) {
-	m.proxyMu.Lock()
-	defer m.proxyMu.Unlock()
+	if err := m.lockProxy(ctx); err != nil {
+		m.opts.Logger.Warn("release sandbox egress network", "network", netName, "error", err)
+		return
+	}
+	defer m.unlockProxy()
 	m.releaseEgressNetworkLocked(ctx, netName)
 }
 
@@ -321,7 +329,9 @@ func (m *Manager) probeEgress(ctx context.Context, img, netName string) error {
 		return engineErr("create egress probe", err)
 	}
 	defer func() {
-		_, _ = m.engine.ContainerRemove(context.WithoutCancel(ctx), created.ID, client.ContainerRemoveOptions{Force: true})
+		cctx, cancel := cleanupContext(ctx)
+		defer cancel()
+		_, _ = m.engine.ContainerRemove(cctx, created.ID, client.ContainerRemoveOptions{Force: true})
 	}()
 	if _, err := m.engine.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
 		return engineErr("start egress probe", err)
@@ -427,7 +437,9 @@ func (m *Manager) ensureEgressProxyLocked(ctx context.Context) (string, string, 
 		return "", "", engineErr("create egress proxy", err)
 	}
 	if _, err := m.engine.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
-		_, _ = m.engine.ContainerRemove(context.WithoutCancel(ctx), created.ID, client.ContainerRemoveOptions{Force: true})
+		cctx, cancel := cleanupContext(ctx)
+		_, _ = m.engine.ContainerRemove(cctx, created.ID, client.ContainerRemoveOptions{Force: true})
+		cancel()
 		return "", "", engineErr("start egress proxy", err)
 	}
 	m.opts.Logger.Info("egress proxy started", "container", created.ID, "alias", alias,

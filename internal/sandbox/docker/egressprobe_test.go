@@ -2,6 +2,7 @@ package docker
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -47,11 +48,13 @@ func TestReclaimLeftoversRemovesStaleProbesAndTheirNetworks(t *testing.T) {
 	probe("probed-probe", "i1", "probed") // left by a crash; pins its network
 	probe("other-probe", "i2", "")
 
-	m.proxyMu.Lock()
+	if !m.tryLockProxy() {
+		t.Fatal("lock")
+	}
 	if err := m.ReclaimLeftovers(ctx); err != nil || e.containers["probed-probe"] == nil {
 		t.Fatalf("reclaimed while egress was being prepared: %v", err)
 	}
-	m.proxyMu.Unlock()
+	m.unlockProxy()
 
 	if err := m.ReclaimLeftovers(ctx); err != nil {
 		t.Fatal(err)
@@ -61,5 +64,54 @@ func TestReclaimLeftoversRemovesStaleProbesAndTheirNetworks(t *testing.T) {
 	}
 	if e.networks["probed"] != nil || e.networks["fresh"] == nil {
 		t.Fatal("want the stale probe's network pruned and the fresh one kept")
+	}
+}
+
+// stalledNetEngine stalls NetworkCreate, ignoring cancellation, until
+// release is closed.
+type stalledNetEngine struct {
+	*netEngine
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (e *stalledNetEngine) NetworkCreate(ctx context.Context, n string, o client.NetworkCreateOptions) (client.NetworkCreateResult, error) {
+	select {
+	case e.entered <- struct{}{}:
+	default:
+	}
+	<-e.release
+	return e.netEngine.NetworkCreate(ctx, n, o)
+}
+
+func TestStalledEgressCallDoesNotBlockOtherCallersBeyondTheirContext(t *testing.T) {
+	root := realDir(t)
+	e := &stalledNetEngine{netEngine: newNetEngine(), entered: make(chan struct{}, 1), release: make(chan struct{})}
+	m := newTestManager(t, e, Options{Instance: "i1", WorktreeRoot: root, Egress: testEgress})
+	first := make(chan error, 1)
+	go func() {
+		_, err := m.CreateSandbox(context.Background(), allowlistSpec(t, root))
+		first <- err
+	}()
+	<-e.entered // the first caller holds the proxy lock in a stalled call
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := m.CreateSandbox(ctx, allowlistSpec(t, root))
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("second caller err = %v", err)
+	}
+	if waited := time.Since(start); waited > 2*time.Second {
+		t.Fatalf("second caller waited %v past its context", waited)
+	}
+	// Releasing a network also gives up with the caller's context.
+	rctx, rcancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer rcancel()
+	m.releaseEgressNetwork(rctx, "other")
+
+	close(e.release)
+	if err := <-first; err != nil {
+		t.Fatalf("first caller: %v", err)
 	}
 }

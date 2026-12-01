@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
-	"sync"
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
@@ -20,10 +19,12 @@ import (
 
 // Manager implements ports.SandboxManager on a Docker Engine.
 type Manager struct {
-	engine  Engine
-	opts    Options
-	res     resolved
-	proxyMu sync.Mutex
+	engine Engine
+	opts   Options
+	res    resolved
+	// proxyMu (capacity 1) serializes egress network and proxy changes;
+	// waiting for it honors the caller's context.
+	proxyMu chan struct{}
 	// hostAddrs lists the host's interface addresses for the egress proxy
 	// to refuse; tests replace it.
 	hostAddrs func() ([]netip.Addr, error)
@@ -45,7 +46,7 @@ func NewManager(engine Engine, opts Options) (*Manager, error) {
 			return nil, err
 		}
 	}
-	return &Manager{engine: engine, opts: o, res: res, hostAddrs: interfaceAddrs}, nil
+	return &Manager{engine: engine, opts: o, res: res, hostAddrs: interfaceAddrs, proxyMu: make(chan struct{}, 1)}, nil
 }
 
 func newSuffix() string { return uuid.NewString() }
@@ -116,6 +117,28 @@ var cleanupTimeout = 30 * time.Second
 func cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 }
+
+// lockProxy takes proxyMu, giving up when ctx ends so a stalled engine call
+// under the lock cannot block other callers beyond their own deadline.
+func (m *Manager) lockProxy(ctx context.Context) error {
+	select {
+	case m.proxyMu <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("wait for egress proxy lock: %w", errors.Join(ctx.Err(), domain.ErrUnavailable))
+	}
+}
+
+func (m *Manager) tryLockProxy() bool {
+	select {
+	case m.proxyMu <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *Manager) unlockProxy() { <-m.proxyMu }
 
 // StopSandbox stops the container, killing it after grace, and returns once
 // the engine reports it is no longer running. A writable sandbox's task
