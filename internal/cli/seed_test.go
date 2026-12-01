@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/spf13/pflag"
 
@@ -278,6 +280,8 @@ func TestSeedConfigRejectsBadPublicKeyWithoutEchoing(t *testing.T) {
 	secretish := "-----BEGIN OPENSSH PRIVATE KEY-----\nSYNTHETICPRIVATEMATERIAL\n-----END OPENSSH PRIVATE KEY-----\n"
 	for name, content := range map[string]string{
 		"private key": secretish,
+		"from option": "from=\"10.0.0.1\" " + testPubKey + "\n",
+		"command opt": "command=\"/bin/evil\",no-pty " + testPubKey + "\n",
 		"two keys":    testPubKey + "\n" + testPubKey + "\n",
 		"junk first":  "garbage\n" + testPubKey + "\n",
 		"empty":       "",
@@ -365,26 +369,64 @@ type nopCloser struct{ io.Writer }
 
 func (nopCloser) Close() error { return nil }
 
-type fakeRunner struct {
-	exit int
-	cmds []string
+// fakeHost models the host side of owner enrollment: a pending code hash,
+// the consumed marker, and a daemon that honors only the current hash.
+type fakeHost struct {
+	pendingHash string
+	consumed    bool
+	issues      int
+	expiry      int
+	checkDelay  time.Duration
+	deadlines   int
 }
 
-func (r *fakeRunner) Run(_ context.Context, _ bootstrap.Target, c bootstrap.Command) (bootstrap.Result, error) {
-	r.cmds = append(r.cmds, c.Name)
-	return bootstrap.Result{ExitCode: r.exit}, nil
+func (h *fakeHost) Run(ctx context.Context, _ bootstrap.Target, _ bootstrap.Command) (bootstrap.Result, error) {
+	if _, ok := ctx.Deadline(); ok {
+		h.deadlines++
+	}
+	if h.checkDelay > 0 {
+		select {
+		case <-ctx.Done():
+			return bootstrap.Result{}, ctx.Err()
+		case <-time.After(h.checkDelay):
+		}
+	}
+	if h.consumed {
+		return bootstrap.Result{}, nil
+	}
+	return bootstrap.Result{ExitCode: 1}, nil
 }
-func (*fakeRunner) ScanHostKeys(context.Context, bootstrap.Target) ([]string, error) { return nil, nil }
+func (*fakeHost) ScanHostKeys(context.Context, bootstrap.Target) ([]string, error) { return nil, nil }
 
-func TestOwnerConfirmedStageKeepsRunResumable(t *testing.T) {
-	j := seed.NewMemoryJournal()
-	var issuedFlag atomic.Bool
-	reissues := 0
-	runner := &fakeRunner{exit: 1}
-	st := &ownerConfirmedStage{runner: runner, issued: &issuedFlag,
-		reissue: func(context.Context, *seed.StageContext) error { reissues++; return nil }}
-	fake := &outputStage{}
-	eng, err := seed.New(seed.Config{Journal: j, Stages: []seed.Stage{fake, st}, Retry: seed.RetryPolicy{MaxAttempts: 1}})
+// issue writes a new pending hash and returns the plaintext code.
+func (h *fakeHost) issue() string {
+	h.issues++
+	code := fmt.Sprintf("CODE-%d", h.issues)
+	h.pendingHash = bootstrap.HashEnrollmentCode(code)
+	return code
+}
+
+// redeem is the daemon contract: only the current pending hash is accepted.
+func (h *fakeHost) redeem(code string) bool {
+	if h.pendingHash == "" || bootstrap.HashEnrollmentCode(code) != h.pendingHash {
+		return false
+	}
+	h.consumed = true
+	return true
+}
+
+func newConfirmStage(h *fakeHost, issued *atomic.Bool) *ownerConfirmedStage {
+	return &ownerConfirmedStage{
+		runner: h, issued: issued,
+		reissue:      func(context.Context, *seed.StageContext) error { h.issue(); return nil },
+		recheck:      func(context.Context, *seed.StageContext) (bool, error) { h.expiry++; return true, nil },
+		checkTimeout: time.Second, wait: 20 * time.Millisecond, poll: 5 * time.Millisecond,
+	}
+}
+
+func confirmEngine(t *testing.T, st seed.Stage) (*seed.Engine, seed.ApplyRequest) {
+	t.Helper()
+	eng, err := seed.New(seed.Config{Journal: seed.NewMemoryJournal(), Stages: []seed.Stage{&outputStage{}, st}, Retry: seed.RetryPolicy{MaxAttempts: 1}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -393,25 +435,81 @@ func TestOwnerConfirmedStageKeepsRunResumable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := seed.ApplyRequest{RunID: plan.RunID, Digest: digest.String()}
+	return eng, seed.ApplyRequest{RunID: plan.RunID, Digest: digest.String()}
+}
 
-	// Code issued in this process: no second code, run blocked.
-	issuedFlag.Store(true)
+func TestOwnerConfirmedStageCompletesOnMarkerAndReissueRevokesOldCode(t *testing.T) {
+	h := &fakeHost{}
+	var issued atomic.Bool
+	eng, req := confirmEngine(t, newConfirmStage(h, &issued))
+	ctx := context.Background()
+
+	// The enrollment stage issued code 1 in this process; the run blocks, resumable.
+	first := h.issue()
+	issued.Store(true)
+	run, err := eng.Apply(ctx, req)
+	if !errors.Is(err, seed.ErrNeedsOperator) || run.State != seed.StateBlocked || h.issues != 1 || h.expiry != 0 {
+		t.Fatalf("apply: err=%v state=%s issues=%d", err, run.State, h.issues)
+	}
+
+	// A new process resumes before redemption: a replacement code is issued
+	// and its expiry rechecked; the first code no longer works.
+	issued.Store(false)
+	if _, err = eng.Resume(ctx, req); !errors.Is(err, seed.ErrNeedsOperator) || h.issues != 2 || h.expiry != 1 {
+		t.Fatalf("resume: err=%v issues=%d expiry=%d", err, h.issues, h.expiry)
+	}
+	if h.redeem(first) {
+		t.Fatal("a replaced code must be rejected")
+	}
+
+	// The owner redeems the current code: the marker appears and resume completes.
+	if !h.redeem("CODE-2") {
+		t.Fatal("current code must be accepted")
+	}
+	if run, err = eng.Resume(ctx, req); err != nil || run.State != seed.StateComplete {
+		t.Fatalf("resume after redeem: err=%v state=%s", err, run.State)
+	}
+	if h.issues != 2 {
+		t.Fatalf("no code may be issued once enrolled; issues=%d", h.issues)
+	}
+}
+
+func TestOwnerConfirmedPollingCompletesWhenOwnerRedeemsDuringWait(t *testing.T) {
+	h := &fakeHost{}
+	var issued atomic.Bool
+	issued.Store(true)
+	st := newConfirmStage(h, &issued)
+	st.wait = time.Second
+	st.sleep = func(context.Context, time.Duration) error { h.consumed = true; return nil }
+	eng, req := confirmEngine(t, st)
+	if run, err := eng.Apply(context.Background(), req); err != nil || run.State != seed.StateComplete {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestOwnerConfirmedBoundsStalledSSH(t *testing.T) {
+	h := &fakeHost{checkDelay: time.Hour}
+	var issued atomic.Bool
+	issued.Store(true)
+	st := newConfirmStage(h, &issued)
+	st.checkTimeout = 10 * time.Millisecond
+	eng, req := confirmEngine(t, st)
+	start := time.Now()
 	run, err := eng.Apply(context.Background(), req)
-	if !errors.Is(err, seed.ErrNeedsOperator) || run.State != seed.StateBlocked || reissues != 0 {
-		t.Fatalf("apply: err=%v state=%s reissues=%d", err, run.State, reissues)
+	if err == nil || run.State != seed.StateFailedRecoverable || time.Since(start) > 5*time.Second {
+		t.Fatalf("stalled check must fail recoverably and quickly: err=%v state=%s after %s", err, run.State, time.Since(start))
 	}
-
-	// New process, still unredeemed: resume issues a replacement code.
-	issuedFlag.Store(false)
-	if run, err = eng.Resume(context.Background(), req); !errors.Is(err, seed.ErrNeedsOperator) || reissues != 1 {
-		t.Fatalf("resume: err=%v state=%s reissues=%d", err, run.State, reissues)
+	if h.deadlines == 0 {
+		t.Fatal("command had no deadline")
 	}
+}
 
-	// Redeemed: resume completes.
-	runner.exit = 0
-	if run, err = eng.Resume(context.Background(), req); err != nil || run.State != seed.StateComplete {
-		t.Fatalf("resume after redeem: err=%v", err)
+func TestDeadlineRunnerAppliesTimeout(t *testing.T) {
+	h := &fakeHost{}
+	r := &deadlineRunner{Runner: h, timeout: time.Minute}
+	_, _ = r.Run(context.Background(), bootstrap.Target{}, bootstrap.Command{})
+	if h.deadlines != 1 {
+		t.Fatal("deadline not applied")
 	}
 }
 

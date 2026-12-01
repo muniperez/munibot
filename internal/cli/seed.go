@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/spf13/cobra"
 	"go.yaml.in/yaml/v3"
@@ -408,7 +409,7 @@ func newSeedEngine(cmd *cobra.Command, env *seedEnv, opts *seedOptions, deliver 
 
 func defaultSeedStages(o *seedOptions, deliver func(context.Context, bootstrap.Enrollment) error) ([]seed.Stage, error) {
 	known := filepath.Join(o.JournalDir, "known_hosts")
-	runner := &bootstrap.OpenSSH{KnownHostsDir: known, IdentityFile: o.SSHIdentity}
+	runner := &deadlineRunner{Runner: &bootstrap.OpenSSH{KnownHostsDir: known, IdentityFile: o.SSHIdentity}, timeout: sshCommandTimeout}
 	if err := os.MkdirAll(known, 0o700); err != nil {
 		return nil, fmt.Errorf("create known_hosts directory: %w", err)
 	}
@@ -435,7 +436,10 @@ func defaultSeedStages(o *seedOptions, deliver func(context.Context, bootstrap.E
 	stages = append(stages, boot...)
 	stages = append(stages, hetzner.CloseBootstrapSSH(hcfg))
 	// Last, so the run stays resumable until the owner has redeemed the code.
-	return append(stages, &ownerConfirmedStage{runner: runner, reissue: enroll.Apply, issued: &issued}), nil
+	return append(stages, &ownerConfirmedStage{
+		runner: runner, reissue: enroll.Apply, recheck: enroll.Check, issued: &issued,
+		checkTimeout: ownerCheckTimeout, wait: ownerConfirmWait, poll: ownerConfirmPoll,
+	}), nil
 }
 
 // issuedTracker records that the enrollment stage issued a code in this process.
@@ -452,14 +456,55 @@ func (t *issuedTracker) Apply(ctx context.Context, sc *seed.StageContext) error 
 	return err
 }
 
+// Bounds that keep a stalled SSH session from holding the run lock forever.
+const (
+	sshCommandTimeout = 10 * time.Minute
+	ownerCheckTimeout = 30 * time.Second
+	ownerConfirmWait  = 2 * time.Minute
+	ownerConfirmPoll  = 5 * time.Second
+)
+
+// deadlineRunner bounds every remote command and key scan.
+type deadlineRunner struct {
+	bootstrap.Runner
+	timeout time.Duration
+}
+
+func (d *deadlineRunner) Run(ctx context.Context, t bootstrap.Target, c bootstrap.Command) (bootstrap.Result, error) {
+	ctx, cancel := context.WithTimeout(ctx, d.timeout)
+	defer cancel()
+	return d.Runner.Run(ctx, t, c)
+}
+
+func (d *deadlineRunner) ScanHostKeys(ctx context.Context, t bootstrap.Target) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, d.timeout)
+	defer cancel()
+	return d.Runner.ScanHostKeys(ctx, t)
+}
+
 // StageOwnerConfirmed keeps a run open until the daemon consumed the owner
 // enrollment code.
+//
+// Daemon contract (issue #67): when the owner redeems a code, the daemon
+// atomically renames bootstrap.EnrollmentPendingFile to
+// bootstrap.EnrollmentConsumedFile; that file is the only proof of enrollment
+// this stage accepts. The daemon must accept a code only if its hash equals
+// code_sha256 of the current pending file, re-read on every attempt. A
+// replacement issued by resume overwrites the pending file, so every earlier
+// code stops working.
 const StageOwnerConfirmed = "seed.owner_confirmed"
 
 type ownerConfirmedStage struct {
 	runner  bootstrap.Runner
 	reissue func(context.Context, *seed.StageContext) error
+	// recheck is the enrollment stage's Check; it journals the new expiry
+	// after a reissue.
+	recheck func(context.Context, *seed.StageContext) (bool, error)
 	issued  *atomic.Bool
+	// checkTimeout bounds one marker check; wait bounds the polling after a
+	// code is issued, after which the run stays resumable.
+	checkTimeout, wait, poll time.Duration
+	sleep                    func(context.Context, time.Duration) error
 }
 
 func (*ownerConfirmedStage) Name() string      { return StageOwnerConfirmed }
@@ -492,6 +537,8 @@ func (s *ownerConfirmedStage) Check(ctx context.Context, sc *seed.StageContext) 
 	if err != nil {
 		return false, err
 	}
+	ctx, cancel := context.WithTimeout(ctx, s.checkTimeout)
+	defer cancel()
 	res, err := s.runner.Run(ctx, t, bootstrap.Command{Name: "owner_confirmed.check", Script: "test -f " + bootstrap.EnrollmentConsumedFile})
 	if err != nil {
 		return false, seed.Transient(err)
@@ -509,6 +556,44 @@ func (s *ownerConfirmedStage) Apply(ctx context.Context, sc *seed.StageContext) 
 	if !s.issued.Load() {
 		if err := s.reissue(ctx, sc); err != nil {
 			return err
+		}
+		if _, err := s.recheck(ctx, sc); err != nil {
+			return fmt.Errorf("record the replacement enrollment code expiry: %w", err)
+		}
+	}
+	if err := s.waitForOwner(ctx, sc); err != nil {
+		return err
+	}
+	return nil
+}
+
+// waitForOwner polls for the consumed marker for a bounded time and returns
+// nil if the owner enrolled. Otherwise the run stays resumable.
+func (s *ownerConfirmedStage) waitForOwner(ctx context.Context, sc *seed.StageContext) error {
+	sleep := s.sleep
+	if sleep == nil {
+		sleep = func(ctx context.Context, d time.Duration) error {
+			t := time.NewTimer(d)
+			defer t.Stop()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-t.C:
+				return nil
+			}
+		}
+	}
+	deadline := time.Now().Add(s.wait)
+	for {
+		ok, err := s.Check(ctx, sc)
+		if err == nil && ok {
+			return nil
+		}
+		if ctx.Err() != nil || !time.Now().Add(s.poll).Before(deadline) {
+			break
+		}
+		if sleep(ctx, s.poll) != nil {
+			break
 		}
 	}
 	return seed.NeedsOperator(errors.New("the owner has not redeemed the enrollment code yet; redeem it in the private console, then run `munibot seed resume` (resume issues a replacement code if it was lost or expired)"))
@@ -753,8 +838,8 @@ func readPublicKey(path string) (string, error) {
 			lines++
 		}
 	}
-	pub, _, _, rest, err := ssh.ParseAuthorizedKey(b)
-	if err != nil || lines != 1 {
+	pub, _, options, rest, err := ssh.ParseAuthorizedKey(b)
+	if err != nil || lines != 1 || len(options) > 0 {
 		return "", invalid
 	}
 	if _, _, _, _, err := ssh.ParseAuthorizedKey(rest); err == nil || len(bytes.TrimSpace(rest)) > 0 && !onlyComments(rest) {
