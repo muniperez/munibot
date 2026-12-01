@@ -343,3 +343,226 @@ func TestOptionalOwnerIDs(t *testing.T) {
 		t.Fatalf("list = %+v, %v", list, err)
 	}
 }
+
+func TestTamperedDotGitFailsClosed(t *testing.T) {
+	cases := map[string]func(t *testing.T, wt, evil string){
+		"points elsewhere": func(t *testing.T, wt, evil string) {
+			writeFile(t, filepath.Join(wt, ".git"), "gitdir: "+evil+"\n")
+		},
+		"symlink": func(t *testing.T, wt, evil string) {
+			if err := os.Remove(filepath.Join(wt, ".git")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(evil, filepath.Join(wt, ".git")); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"directory": func(t *testing.T, wt, evil string) {
+			if err := os.Remove(filepath.Join(wt, ".git")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(filepath.Join(wt, ".git"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(wt, ".git", "HEAD"), "ref: refs/heads/main\n")
+		},
+	}
+	for name, tamper := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			f := newFixture(t)
+			sha, err := f.m.FetchBase(ctx, f.repo, "main")
+			if err != nil {
+				t.Fatal(err)
+			}
+			wt, err := f.m.CreateWorktree(ctx, spec(f, sha))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Alternate gitdir with a config that would run host code.
+			evil := t.TempDir()
+			marker := filepath.Join(t.TempDir(), "ran")
+			run(t, evil, "init", "-q", "--bare", ".")
+			writeFile(t, filepath.Join(evil, "config"), "[core]\n\tbare = true\n\tfsmonitor = touch "+marker+"\n\thooksPath = "+evil+"/hooks\n")
+			if err := os.MkdirAll(filepath.Join(evil, "hooks"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(evil, "hooks", "pre-commit"), "#!/bin/sh\ntouch "+marker+"\n")
+			if err := os.Chmod(filepath.Join(evil, "hooks", "pre-commit"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			tamper(t, wt.Path, evil)
+			var calls [][]string
+			f.m.onGit = func(dir string, args []string) { calls = append(calls, args) }
+
+			if _, err := f.m.PreserveChanges(ctx, wt.Path); !errors.Is(err, domain.ErrPermissionDenied) {
+				t.Fatalf("PreserveChanges err = %v, want permission denied", err)
+			}
+			if err := f.m.RemoveWorktree(ctx, wt.Path, false); !errors.Is(err, domain.ErrPermissionDenied) {
+				t.Fatalf("RemoveWorktree err = %v, want permission denied", err)
+			}
+			if _, err := os.Stat(marker); err == nil {
+				t.Fatal("alternate gitdir code executed")
+			}
+			if len(calls) != 0 {
+				t.Fatalf("git invoked despite tampering: %v", calls)
+			}
+			ev := filepath.Join(f.m.cfg.Root, "evidence")
+			if ents, _ := os.ReadDir(ev); len(ents) != 1 {
+				t.Fatalf("evidence not preserved: %v", ents)
+			}
+			rec, _ := f.m.recordForPath(wt.Path)
+			if !rec.Tainted {
+				t.Fatal("worktree not marked tainted")
+			}
+			// Forced removal deletes the checkout without trusting .git.
+			if err := f.m.RemoveWorktree(ctx, wt.Path, true); err != nil {
+				t.Fatalf("forced remove: %v", err)
+			}
+			if _, err := os.Lstat(wt.Path); !os.IsNotExist(err) {
+				t.Fatalf("worktree still exists: %v", err)
+			}
+			if _, err := os.Stat(marker); err == nil {
+				t.Fatal("alternate gitdir code executed")
+			}
+		})
+	}
+}
+
+func writeFile(t *testing.T, p, s string) {
+	t.Helper()
+	if err := os.WriteFile(p, []byte(s), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHostGitUsesOnlyTrustedPaths(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	sha, err := f.m.FetchBase(ctx, f.repo, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt, err := f.m.CreateWorktree(ctx, spec(f, sha))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(wt.Path, "x.txt"), "x\n")
+	rec, err := f.m.recordForPath(wt.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls [][]string
+	f.m.onGit = func(dir string, args []string) {
+		if dir == wt.Path {
+			calls = append(calls, args)
+		}
+	}
+	if _, err := f.m.PreserveChanges(ctx, wt.Path); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) == 0 {
+		t.Fatal("expected worktree git calls")
+	}
+	for _, args := range calls {
+		if args[0] != "--git-dir="+f.m.adminDir(rec) || args[1] != "--work-tree="+wt.Path {
+			t.Fatalf("untrusted git invocation: %v", args)
+		}
+	}
+}
+
+func TestDotGitTrailingGarbageIsRefused(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	sha, _ := f.m.FetchBase(ctx, f.repo, "main")
+	wt, err := f.m.CreateWorktree(ctx, spec(f, sha))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := f.m.recordForPath(wt.Path)
+	writeFile(t, filepath.Join(wt.Path, ".git"), "gitdir: "+f.m.adminDir(rec)+"\n"+strings.Repeat("x", 8192))
+	if _, err := f.m.PreserveChanges(ctx, wt.Path); !errors.Is(err, domain.ErrPermissionDenied) {
+		t.Fatalf("err = %v, want permission denied", err)
+	}
+	if _, err := f.m.CreateWorktree(ctx, spec(f, sha)); !errors.Is(err, domain.ErrPermissionDenied) {
+		t.Fatalf("tainted create err = %v", err)
+	}
+}
+
+func TestForceRemoveFreshlyTamperedCheckout(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	sha, _ := f.m.FetchBase(ctx, f.repo, "main")
+	wt, err := f.m.CreateWorktree(ctx, spec(f, sha))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := f.m.recordForPath(wt.Path)
+	evil := t.TempDir()
+	writeFile(t, filepath.Join(wt.Path, ".git"), "gitdir: "+evil+"\n")
+	mirror := f.m.mirrorPath(f.repo)
+	var calls [][]string
+	f.m.onGit = func(dir string, args []string) { calls = append(calls, append([]string{dir}, args...)) }
+
+	if err := f.m.RemoveWorktree(ctx, wt.Path, true); err != nil {
+		t.Fatalf("forced remove: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(f.m.cfg.Root, "evidence", rec.ID, "dotgit.json")); err != nil {
+		t.Fatalf("evidence not saved: %v", err)
+	}
+	if _, err := os.Lstat(wt.Path); !os.IsNotExist(err) {
+		t.Fatalf("checkout remains: %v", err)
+	}
+	if _, err := os.Lstat(f.m.adminDir(rec)); !os.IsNotExist(err) {
+		t.Fatalf("admin dir remains: %v", err)
+	}
+	if len(calls) == 0 {
+		t.Fatal("expected a mirror-side prune")
+	}
+	want := []string{mirror, "--git-dir=" + mirror, "worktree", "prune"}
+	if len(calls) != 1 || strings.Join(calls[0], "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("git calls = %v, want exactly %v", calls, want)
+	}
+	if _, err := f.m.readRecord(rec.ID); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("record should be gone: %v", err)
+	}
+}
+
+func TestRemoveKeepsRecordAndCheckoutWhenEvidenceFails(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	sha, _ := f.m.FetchBase(ctx, f.repo, "main")
+	wt, err := f.m.CreateWorktree(ctx, spec(f, sha))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := f.m.recordForPath(wt.Path)
+	writeFile(t, filepath.Join(wt.Path, ".git"), "gitdir: /elsewhere\n")
+	// A file where the evidence directory must go makes saving fail.
+	writeFile(t, filepath.Join(f.m.cfg.Root, "evidence"), "block")
+	if err := f.m.RemoveWorktree(ctx, wt.Path, true); err == nil || isTaintErr(err) {
+		t.Fatalf("err = %v, want evidence failure", err)
+	}
+	if _, err := os.Lstat(filepath.Join(wt.Path, ".git")); err != nil {
+		t.Fatalf("checkout deleted despite missing evidence: %v", err)
+	}
+	got, err := f.m.readRecord(rec.ID)
+	if err != nil || !got.Tainted || !got.EvidencePending {
+		t.Fatalf("record = %+v, %v; want tainted with evidence pending", got, err)
+	}
+	// Restoring .git must not make the checkout usable again.
+	writeFile(t, filepath.Join(wt.Path, ".git"), "gitdir: "+f.m.adminDir(rec)+"\n")
+	if _, err := f.m.PreserveChanges(ctx, wt.Path); err == nil {
+		t.Fatal("checkout reusable after restore while evidence pending")
+	}
+	// Once evidence can be saved, removal proceeds.
+	if err := os.Remove(filepath.Join(f.m.cfg.Root, "evidence")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.RemoveWorktree(ctx, wt.Path, true); err != nil {
+		t.Fatalf("remove after evidence saved: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(f.m.cfg.Root, "evidence", rec.ID, "dotgit.json")); err != nil {
+		t.Fatalf("evidence missing: %v", err)
+	}
+}
