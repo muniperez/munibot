@@ -52,9 +52,10 @@ func (s *session) sandbox(sel workers.Selection) error {
 	spec.Owner, spec.WorktreePath, spec.ReadOnly = s.owner(), s.tree.Path, true
 	spec.Provider, spec.CredentialRef = string(sel.Provider), string(sel.Capabilities.CredentialRef)
 	s.boxAttempted = true
-	done := s.h.launching(s.run.WorkspaceID, s.run.JobID)
-	box, err := s.h.d.Sandboxes.CreateSandbox(s.h.guard(s.ctx, s.stage), spec)
-	done()
+	box, err := func() (ports.Sandbox, error) {
+		defer s.h.launching(s.run.WorkspaceID, s.run.JobID)()
+		return s.h.d.Sandboxes.CreateSandbox(s.h.guard(s.ctx, s.stage), spec)
+	}()
 	if err != nil {
 		return fmt.Errorf("create session sandbox: %w", err)
 	}
@@ -104,7 +105,7 @@ func (s *session) start(sel workers.Selection, req workers.StartRequest) (*hoste
 	if inner == nil || inner.Events() == nil {
 		return nil, precondition("session_invalid", "selected worker returned no session")
 	}
-	s.hosted = newHostedSession(inner, s.h.o.WorkingDir, hostDir, s.h.o.CleanupTimeout)
+	s.hosted = newHostedSession(s.ctx, inner, s.h.o.WorkingDir, hostDir, s.h.o.CleanupTimeout)
 	return s.hosted, nil
 }
 
@@ -224,6 +225,9 @@ func (h *Hosts) attributed(ctx context.Context, match func(ports.ResourceOwner) 
 // evaluates them against the real worktree, and records the terminal
 // result.
 type hostedSession struct {
+	// ctx is the session's start context; when it ends, forwarding stops
+	// so the consumer reaches its bounded cleanup.
+	ctx             context.Context
 	inner           workers.Session
 	container, host string
 	out             chan workers.Event
@@ -241,9 +245,9 @@ type hostedSession struct {
 
 var _ workers.Session = (*hostedSession)(nil)
 
-func newHostedSession(inner workers.Session, container, host string, closeTimeout time.Duration) *hostedSession {
+func newHostedSession(ctx context.Context, inner workers.Session, container, host string, closeTimeout time.Duration) *hostedSession {
 	s := &hostedSession{
-		inner: inner, container: container, host: host, closeTimeout: closeTimeout,
+		ctx: ctx, inner: inner, container: container, host: host, closeTimeout: closeTimeout,
 		out: make(chan workers.Event), stop: make(chan struct{}), done: make(chan struct{}),
 		closed: make(chan struct{}),
 	}
@@ -253,27 +257,56 @@ func newHostedSession(inner workers.Session, container, host string, closeTimeou
 
 func (s *hostedSession) forward() {
 	defer close(s.done)
-	defer close(s.out)
-	stopped := false
-	for ev := range s.inner.Events() {
+	forwarding := true
+	stopForwarding := func() {
+		if forwarding {
+			close(s.out)
+			forwarding = false
+		}
+	}
+	defer stopForwarding()
+	in, stop, cancelled := s.inner.Events(), s.stop, s.ctx.Done()
+	for {
+		var ev workers.Event
+		var ok bool
+		select {
+		case ev, ok = <-in:
+		case <-stop:
+			stopForwarding()
+			stop = nil
+			continue
+		case <-cancelled:
+			stopForwarding()
+			cancelled = nil
+			continue
+		}
+		if !ok {
+			return
+		}
 		if ev.Kind == workers.EventSessionFinished && ev.Result != nil {
 			r := *ev.Result
 			s.mu.Lock()
 			s.terminal = &r
 			s.mu.Unlock()
 		}
+		if !forwarding {
+			// Keep draining so the terminal result is recorded and the
+			// adapter is never blocked.
+			continue
+		}
 		if ev.Permission != nil {
 			p := *ev.Permission
 			p.Resource = s.hostPath(p.Resource)
 			ev.Permission = &p
 		}
-		if stopped {
-			continue
-		}
 		select {
 		case s.out <- ev:
-		case <-s.stop:
-			stopped = true
+		case <-stop:
+			stopForwarding()
+			stop = nil
+		case <-cancelled:
+			stopForwarding()
+			cancelled = nil
 		}
 	}
 }

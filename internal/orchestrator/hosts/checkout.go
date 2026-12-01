@@ -64,3 +64,35 @@ func (h *Hosts) Open(ctx context.Context, run validate.CheckRun) (ports.Worktree
 	}
 	return tree, cleanup, nil
 }
+
+// CheckSandbox wraps the validation check sandbox manager so check sandbox
+// creations are registered with [Hosts.ConfirmStopped]: while one is in
+// flight the job's stop is not confirmed, and a creation for a job whose
+// cancellation is already durable is refused. Pass the result as
+// validate.SandboxChecks.Sandbox.
+func (h *Hosts) CheckSandbox(inner validate.CheckSandbox) validate.CheckSandbox {
+	return checkSandbox{CheckSandbox: inner, h: h}
+}
+
+type checkSandbox struct {
+	validate.CheckSandbox
+	h *Hosts
+}
+
+func (c checkSandbox) CreateSandbox(ctx context.Context, spec ports.SandboxSpec) (ports.Sandbox, error) {
+	o := spec.Owner
+	if o.WorkspaceID.IsZero() || o.JobID.IsZero() {
+		return ports.Sandbox{}, precondition("sandbox_unattributed", "check sandbox must be attributed to a job")
+	}
+	// Register before the durable check, so a cancellation committed after
+	// the check finds this launch in flight.
+	defer c.h.launching(o.WorkspaceID, o.JobID)()
+	job, err := c.h.d.Store.Jobs().GetJob(ctx, o.WorkspaceID, o.JobID)
+	if err != nil {
+		return ports.Sandbox{}, fmt.Errorf("reload job: %w", err)
+	}
+	if job.CancellationPending() {
+		return ports.Sandbox{}, precondition("cancellation_pending", "cancelled work cannot start a check sandbox")
+	}
+	return c.CheckSandbox.CreateSandbox(ctx, spec)
+}

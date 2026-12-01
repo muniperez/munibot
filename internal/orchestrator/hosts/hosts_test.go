@@ -140,6 +140,10 @@ func (f *fakeBoxes) RemoveSandbox(_ context.Context, id string) error {
 	return nil
 }
 
+func (f *fakeBoxes) Exec(context.Context, string, ports.ExecSpec) (ports.ExecResult, error) {
+	return ports.ExecResult{}, nil
+}
+
 func (f *fakeBoxes) ListSandboxes(context.Context) ([]ports.Sandbox, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -381,19 +385,27 @@ func TestPlanHostsEachAttemptInItsOwnSandbox(t *testing.T) {
 	if !f.slotFree() || f.boxes.live() != 0 || f.trees.live() != 0 {
 		t.Fatalf("resources leaked: slot free=%v boxes=%d trees=%d", f.slotFree(), f.boxes.live(), f.trees.live())
 	}
-	// The first attempt's run owns the checkout and is the only run that
-	// records it, so recovery can retire it by that run.
-	if len(f.trees.created) != 1 || f.trees.created[0].StartSHA != base || f.trees.created[0].Owner.RunID != byAttempt[5].ID {
+	// A host-only checkout with no run record for plan validation, then
+	// one checkout per attempt, owned and recorded by that attempt's run.
+	if len(f.trees.created) != 3 {
 		t.Fatalf("checkouts = %+v", f.trees.created)
 	}
-	if byAttempt[5].WorktreePath == "" || byAttempt[6].WorktreePath != "" {
-		t.Fatalf("worktree attribution: owner %q, correction %q", byAttempt[5].WorktreePath, byAttempt[6].WorktreePath)
+	for _, c := range f.trees.created {
+		if c.StartSHA != base {
+			t.Fatalf("checkout = %+v", c)
+		}
+	}
+	shared := f.trees.created[0].Owner.RunID
+	if shared == byAttempt[5].ID || shared == byAttempt[6].ID {
+		t.Fatal("validation checkout is attributed to an attempt")
 	}
 	for i, box := range f.binder.bound {
 		spec := f.boxes.specs[box.ID]
 		run := byAttempt[5+i]
+		tree := f.trees.created[1+i]
 		if !spec.ReadOnly || spec.Provider != string(fake.Provider) || spec.CredentialRef != string(account) ||
-			spec.Network != ports.NetworkNone || spec.Owner.RunID != run.ID || run.SandboxID != box.ID {
+			spec.Network != ports.NetworkNone || spec.Owner.RunID != run.ID || run.SandboxID != box.ID ||
+			tree.Owner.RunID != run.ID || run.WorktreePath == "" || spec.WorktreePath != run.WorktreePath {
 			t.Fatalf("sandbox %d = %+v for run %+v", i, spec, run)
 		}
 		req := f.binder.reqs[i]
@@ -636,11 +648,9 @@ func TestPlanCorrectionWaitsForCapacity(t *testing.T) {
 	f.beforeClaim = func() {
 		claims++
 		if claims == 2 {
-			// Between attempts the owner keeps its run and checkout but
-			// has released its slot.
 			mid = f.runs()
 			if !f.occupy(other) {
-				t.Error("owner kept the slot after its session closed")
+				t.Error("first attempt kept the slot after its session closed")
 			}
 		}
 	}
@@ -649,8 +659,8 @@ func TestPlanCorrectionWaitsForCapacity(t *testing.T) {
 	if !errors.As(err, &hold) || !hold.Capacity || res.CleanupUncertain {
 		t.Fatalf("Plan = %+v, %v", res, err)
 	}
-	if len(mid) != 1 || mid[0].Status.Terminal() || mid[0].WorktreePath == "" {
-		t.Fatalf("owner run between attempts = %+v", mid)
+	if len(mid) != 1 || mid[0].Status != domain.RunSucceeded {
+		t.Fatalf("first run between attempts = %+v", mid)
 	}
 	runs := f.runs()
 	if len(runs) != 1 || runs[0].Status != domain.RunSucceeded {
@@ -737,10 +747,14 @@ func (s *stuckSession) Close() error {
 
 type stuckWorker struct {
 	workers.Worker
-	s *stuckSession
+	s       *stuckSession
+	started func()
 }
 
 func (w stuckWorker) Start(context.Context, workers.StartRequest) (workers.Session, error) {
+	if w.started != nil {
+		w.started()
+	}
 	return w.s, nil
 }
 
@@ -807,5 +821,90 @@ func TestConfirmStoppedFailsClosedDuringLaunch(t *testing.T) {
 	f.boxes.creating = nil
 	if ok, err := f.h.ConfirmStopped(f.ctx, f.job, f.fence); !ok || err != nil {
 		t.Fatalf("ConfirmStopped after launches settled = %v, %v", ok, err)
+	}
+}
+
+func TestConfirmStoppedSeesCheckSandboxLaunches(t *testing.T) {
+	f := newFixture(t, domain.JobValidating)
+	checks := f.h.CheckSandbox(f.boxes)
+	owner := ports.ResourceOwner{WorkspaceID: f.job.WorkspaceID, JobID: f.job.ID, RunID: ports.NewID[domain.RunID](f.ids)}
+	entered, proceed := make(chan struct{}), make(chan struct{})
+	f.boxes.creating = func() {
+		close(entered)
+		<-proceed
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := checks.CreateSandbox(f.ctx, ports.SandboxSpec{Owner: owner})
+		done <- err
+	}()
+	<-entered
+	ok, err := f.h.ConfirmStopped(f.ctx, f.job, f.fence)
+	close(proceed)
+	if ok || err != nil {
+		t.Fatalf("ConfirmStopped during a check launch = %v, %v", ok, err)
+	}
+	f.must(<-done)
+	f.boxes.creating = nil
+
+	j := f.job
+	j.Cancellation = &domain.CancellationIntent{Reason: "stop"}
+	j.Version++
+	f.must(f.store.UpdateJob(f.ctx, j, f.job.Version, f.fence))
+	if _, err := checks.CreateSandbox(f.ctx, ports.SandboxSpec{Owner: owner}); domain.CodeOf(err) != "cancellation_pending" {
+		t.Fatalf("check launch after cancellation: %v", err)
+	}
+	if ok, err := f.h.ConfirmStopped(f.ctx, j, f.fence); !ok || err != nil {
+		t.Fatalf("ConfirmStopped = %v, %v", ok, err)
+	}
+	if f.boxes.live() != 1 || !f.boxes.stopped["box-0"] {
+		t.Fatal("check sandbox was not stopped")
+	}
+}
+
+func TestPanicInSandboxCreateUnregistersLaunch(t *testing.T) {
+	f := newFixture(t, domain.JobValidating)
+	f.boxes.creating = func() { panic("engine bug") }
+	func() {
+		defer func() {
+			if r := recover(); r != "engine bug" {
+				t.Fatalf("recovered %v", r)
+			}
+		}()
+		_, _, _ = f.h.StartReview(f.ctx, checkRun(f), selection(), reviewRequest(f))
+	}()
+	if ok, err := f.h.ConfirmStopped(f.ctx, f.job, f.fence); !ok || err != nil {
+		t.Fatalf("ConfirmStopped after a panicked launch = %v, %v", ok, err)
+	}
+}
+
+func TestPlanStopsWaitingForAStalledSessionOnCancel(t *testing.T) {
+	f := newFixture(t, domain.JobPlanning)
+	stuck := &stuckSession{events: make(chan workers.Event), release: make(chan struct{})}
+	defer close(stuck.release)
+	ctx, cancel := context.WithCancel(f.ctx)
+	f.binder.worker = func() workers.Worker {
+		caps := capabilities()
+		return stuckWorker{Worker: fake.New(fake.Options{Capabilities: &caps}), s: stuck,
+			started: func() { time.AfterFunc(20*time.Millisecond, cancel) }}
+	}
+	f.h.o.CleanupTimeout = 50 * time.Millisecond
+	done := make(chan planner.Result, 1)
+	go func() {
+		res, _ := f.h.Plan(ctx, f.fence, f.planInput())
+		done <- res
+	}()
+	select {
+	case res := <-done:
+		// The stuck adapter never confirms its close, so the attempt is
+		// left for recovery, but its sandbox is stopped.
+		if !res.CleanupUncertain {
+			t.Fatalf("result = %+v", res)
+		}
+		if box := f.binder.bound[0]; !f.boxes.stopped[box.ID] {
+			t.Fatal("sandbox was not stopped")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("planner kept waiting for a stalled session after cancellation")
 	}
 }
