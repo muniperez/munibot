@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -770,5 +771,44 @@ func TestParseKeyscan(t *testing.T) {
 	out := "# 203.0.113.10:22 SSH-2.0-OpenSSH_9.6\n203.0.113.10 ssh-rsa AAAArsa\n203.0.113.10 ssh-ed25519 AAAAed\n203.0.113.10 ssh-ed25519 AAAAed\n"
 	if got := strings.Join(parseKeyscan(out), ","); got != "ssh-ed25519 AAAAed,ssh-rsa AAAArsa" {
 		t.Fatalf("keys = %s", got)
+	}
+}
+
+// Console Settings saves replace files in /etc/munibot by rename, so the
+// hardened unit must keep it writable and bootstrap must hand it to munibot.
+func TestConfigDirWritableByDaemon(t *testing.T) {
+	unit, err := os.ReadFile("../../../deploy/systemd/munibot.service")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(unit), "\nReadWritePaths=/etc/munibot\n") {
+		t.Error("munibot.service does not make /etc/munibot writable")
+	}
+	installer, err := os.ReadFile("../../../deploy/install.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(installer), "install -d -o munibot -g munibot -m 0750 "+configDir+"\n") {
+		t.Error("install.sh would revert /etc/munibot ownership on upgrade")
+	}
+	f := newFakeHost()
+	hs := newHarness(t, f)
+	if _, err := hs.apply(testInputs()); err != nil {
+		t.Fatal(err)
+	}
+	scripts := map[string]string{}
+	for _, c := range f.calls {
+		scripts[c.cmd.Name] = c.cmd.Script
+	}
+	for name, wants := range map[string][]string{
+		"munibot.apply":        {"install -d -o munibot -g munibot -m 0750 " + configDir, "install -d -o munibot -g munibot -m 0700 " + secretsDir, "chown munibot:munibot " + configPath + ".seed", "chmod 0640 " + configPath + ".seed"},
+		"postgres.apply":       {"install -d -o munibot -g munibot -m 0700 " + secretsDir, "chown munibot:munibot " + databaseURLPath + ".seed", "chmod 0600 " + databaseURLPath + ".seed"},
+		"daemon_tailnet.apply": {"install -d -o munibot -g munibot -m 0700 " + secretsDir, "chown munibot:munibot " + daemonAuthKeyPath + ".seed", "chmod 0600 " + daemonAuthKeyPath + ".seed"},
+	} {
+		for _, want := range wants {
+			if !strings.Contains(scripts[name], want) {
+				t.Errorf("%s missing %q:\n%s", name, want, scripts[name])
+			}
+		}
 	}
 }

@@ -19,6 +19,7 @@ UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
+ReadWritePaths=/etc/munibot
 ProtectHome=true
 ProtectKernelTunables=true
 ProtectKernelModules=true

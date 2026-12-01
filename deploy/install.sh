@@ -110,7 +110,7 @@ if ! getent passwd munibot >/dev/null 2>&1; then
   run_root useradd --system --gid munibot --home-dir /var/lib/munibot --no-create-home --shell /usr/sbin/nologin munibot
 fi
 
-run_root install -d -o root -g munibot -m 0750 /etc/munibot
+run_root install -d -o munibot -g munibot -m 0750 /etc/munibot
 run_root install -d -o munibot -g munibot -m 0750 /var/lib/munibot
 run_root install -o root -g root -m 0755 "$release_dir/munibot" /usr/local/bin/munibot
 run_root install -o root -g root -m 0644 "$release_dir/munibot.service" /etc/systemd/system/munibot.service
