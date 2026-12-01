@@ -68,7 +68,7 @@ func newFixture(t *testing.T, policy domain.ApprovalPolicy) fixture {
 		o.OwnerID, "validator-1", time.Hour)
 	must(t, err)
 	git := &fakeGit{
-		refs:    map[string]string{JobBranch(j.ID): baseSHA, TaskBranch(j.ID, task.Key): taskSHA},
+		refs:    map[string]string{JobBranch(j.ID): baseSHA, TaskBranch(j.ID, task.ID.String()): taskSHA},
 		changes: []Change{{Path: "src/example.go", OldMode: "100644", NewMode: "100644"}},
 	}
 	remote := &fakeDelivery{}

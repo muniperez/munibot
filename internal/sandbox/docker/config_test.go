@@ -498,3 +498,44 @@ func (e *createEngine) ExecAttach(context.Context, string, client.ExecAttachOpti
 func (e *createEngine) ExecInspect(context.Context, string, client.ExecInspectOptions) (client.ExecInspectResult, error) {
 	return client.ExecInspectResult{}, e.inspectErr
 }
+
+func TestBuildCreateMountsPerAccountCredentialHome(t *testing.T) {
+	root := realDir(t)
+	worktree := subdir(t, root, "worktrees/w1")
+	home := subdir(t, realDir(t), "claude/main")
+	m := newTestManager(t, nopEngine{}, Options{
+		WorktreeRoot: root,
+		AccountCredentials: map[string]AccountCredential{
+			"claude-main": {Provider: "claude-code", Home: home, Target: "/run/munibot/credentials/claude"},
+			"codex-main":  {Provider: "codex", Home: filepath.Join(home, "missing")},
+			"bad-home":    {Provider: "claude-code", Home: worktree, Target: "/run/x"},
+		},
+	})
+	spec := ports.SandboxSpec{Owner: testOwner(), Image: testImageRef, WorktreePath: worktree, Provider: "claude-code", CredentialRef: "claude-main"}
+	got, err := m.buildCreate(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mounts := got.HostConfig.Mounts
+	if c := mounts[len(mounts)-1]; c.Source != home || c.Target != "/run/munibot/credentials/claude" || !c.ReadOnly {
+		t.Fatalf("credential mount = %+v", c)
+	}
+	// An account without a mount target gets no credentials, even when its
+	// home does not exist yet.
+	spec.Provider, spec.CredentialRef = "codex", "codex-main"
+	if got, err = m.buildCreate(spec); err != nil || len(got.HostConfig.Mounts) != 1 || got.Config.Labels[LabelProvider] != "codex" {
+		t.Fatalf("no-mount account: %v %+v", err, got.HostConfig.Mounts)
+	}
+	for name, s := range map[string]ports.SandboxSpec{
+		"other provider":    {Provider: "codex", CredentialRef: "claude-main"},
+		"home in worktrees": {Provider: "claude-code", CredentialRef: "bad-home"},
+	} {
+		s.Owner, s.Image, s.WorktreePath = testOwner(), testImageRef, worktree
+		if _, err := m.buildCreate(s); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if _, err := NewManager(nopEngine{}, Options{WorktreeRoot: root, AccountCredentials: map[string]AccountCredential{"a": {Provider: "x", Home: "rel"}}}); err == nil {
+		t.Error("relative account home accepted")
+	}
+}

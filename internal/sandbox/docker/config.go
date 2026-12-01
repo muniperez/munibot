@@ -45,6 +45,17 @@ type CredentialHome struct {
 	Target string
 }
 
+// AccountCredential is one provider account's own isolated credential home,
+// for accounts whose homes do not share a per-provider root. Home is the
+// account's host directory; it is resolved when a sandbox is created, so it
+// need not exist (be logged in) at construction. Target is the read-only
+// mount point in the container; empty mounts no credentials for the account.
+type AccountCredential struct {
+	Provider string
+	Home     string
+	Target   string
+}
+
 // Egress configures NetworkAllowlist sandboxes. Docker cannot filter by
 // host name, so the allowlist is enforced by the operator's egress
 // infrastructure. Network must name a pre-created Docker network created
@@ -85,6 +96,10 @@ type Options struct {
 	// provider without an entry cannot run in a sandbox with credentials.
 	// Each Root must exist.
 	Credentials map[string]CredentialHome
+	// AccountCredentials maps credential references (account IDs) to
+	// per-account homes. An entry for a sandbox's CredentialRef takes
+	// precedence over Credentials; its Provider must match the sandbox's.
+	AccountCredentials map[string]AccountCredential
 	// Egress enables NetworkAllowlist; see Egress.
 	Egress Egress
 	// DefaultLimits replaces zero fields of SandboxSpec.Limits. Default
@@ -192,6 +207,12 @@ func (o Options) withDefaults() (Options, resolved, error) {
 			return o, r, fmt.Errorf("credential root for provider %q overlaps the worktree root: %w", provider, domain.ErrPermissionDenied)
 		}
 		r.credRoots[provider] = root
+	}
+	for ref, a := range o.AccountCredentials {
+		if !safeSegment.MatchString(ref) || !safeSegment.MatchString(a.Provider) || !isCleanAbs(a.Home) || a.Home == "/" ||
+			(a.Target != "" && (!isCleanAbs(a.Target) || a.Target == "/")) {
+			return invalid("credential home for account %q needs a provider, a clean absolute home and target", ref)
+		}
 	}
 	if o.Egress.Network != "" || o.Egress.ProxyURL != "" {
 		n := o.Egress.Network
@@ -313,7 +334,19 @@ func (m *Manager) buildCreate(spec ports.SandboxSpec) (client.ContainerCreateOpt
 		labels[LabelRun] = spec.Owner.RunID.String()
 	}
 
-	if spec.Provider != "" {
+	if acct, ok := o.AccountCredentials[spec.CredentialRef]; ok && spec.CredentialRef != "" {
+		if spec.Provider != acct.Provider {
+			return zero, fmt.Errorf("credential reference belongs to another provider: %w", domain.ErrPermissionDenied)
+		}
+		if acct.Target != "" {
+			src, err := m.accountHome(acct.Home)
+			if err != nil {
+				return zero, fmt.Errorf("credential home for provider %q: %w", spec.Provider, err)
+			}
+			mounts = append(mounts, bind(src, acct.Target, true))
+		}
+		labels[LabelProvider] = spec.Provider
+	} else if spec.Provider != "" {
 		root, ok := m.res.credRoots[spec.Provider]
 		if !ok {
 			return zero, fmt.Errorf("provider %q has no isolated credential home for sandbox execution: %w", spec.Provider, domain.ErrFailedPrecondition)
@@ -432,6 +465,28 @@ func (m *Manager) hostDir(p, root string) (string, error) {
 	info, err := os.Lstat(real)
 	if err != nil || !info.IsDir() {
 		return "", fmt.Errorf("path is not a directory: %w", domain.ErrInvalid)
+	}
+	for _, sock := range m.socketPaths() {
+		if within(sock, real) {
+			return "", fmt.Errorf("refusing to mount a directory containing the Docker socket: %w", domain.ErrPermissionDenied)
+		}
+	}
+	return real, nil
+}
+
+// accountHome resolves a per-account credential home at sandbox creation. It
+// must be a real directory outside the worktree root that does not contain
+// the Docker socket.
+func (m *Manager) accountHome(home string) (string, error) {
+	real, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		return "", fmt.Errorf("resolve path: %w", domain.ErrNotFound)
+	}
+	if info, err := os.Stat(real); err != nil || !info.IsDir() || real == string(filepath.Separator) {
+		return "", fmt.Errorf("path is not a directory: %w", domain.ErrInvalid)
+	}
+	if overlaps(real, m.res.worktreeRoot) {
+		return "", fmt.Errorf("credential home overlaps the worktree root: %w", domain.ErrPermissionDenied)
 	}
 	for _, sock := range m.socketPaths() {
 		if within(sock, real) {

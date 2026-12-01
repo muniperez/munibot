@@ -121,11 +121,6 @@ func (c consoleChat) Reply(ctx context.Context, req console.ChatRequest, emit fu
 		return domain.Permanent(domain.KindPermissionDenied, "console_session_missing", "no console session", nil)
 	}
 	event := req.Source
-	// The console sends a per-user constant Key with a fresh EventID; the
-	// idempotency key must identify the turn, not the user.
-	if event.EventID != "" && !strings.HasSuffix(event.Key, ":"+event.EventID) {
-		event.Key += ":" + event.EventID
-	}
 	msg, err := c.cp.Chat(ctx, ports.ChatInput{
 		Inbound: ports.Inbound{Identity: sess.Identity, Binding: ports.Binding{Source: domain.SourceConsole, Key: "console"}, Event: event},
 		Route:   domain.ReplyRoute{Source: domain.SourceConsole, Destination: "console", Recipient: sess.Identity, Private: true},
@@ -397,48 +392,53 @@ func (s fileSecrets) SecretStatus(_ context.Context, _ domain.WorkspaceID, name 
 
 // --- provider login terminal ---
 
-// providerLogins maps provider names to their CLI binary and login args.
-var providerLogins = map[string]struct {
-	bin  string
-	args []string
-}{
-	"claude":   {"claude", []string{"auth", "login"}},
-	"codex":    {"codex", []string{"login"}},
-	"copilot":  {"copilot", []string{"login"}},
-	"gemini":   {"gemini", nil},
-	"grok":     {"grok", []string{"login"}},
-	"muse":     {"muse", []string{"login"}},
-	"opencode": {"opencode", []string{"auth", "login"}},
-}
-
-// logins exposes one "default" account per enabled provider. Homes live at
-// <homeRoot>/<provider>/default.
+// logins exposes the configured provider accounts for terminal login. Each
+// login runs the account's pinned executable with its home_dir as HOME.
 type logins struct {
-	enabled  []string
-	homeRoot string
-	lookPath func(string) (string, error)
+	accounts []config.Account
 }
-
-func providerHome(root, provider string) string { return filepath.Join(root, provider, "default") }
 
 func (l logins) LoginAccounts(context.Context, domain.WorkspaceID) ([]console.LoginAccount, error) {
-	var out []console.LoginAccount
-	for _, p := range l.enabled {
-		if _, ok := providerLogins[p]; ok {
-			out = append(out, console.LoginAccount{ID: p, Provider: p, Label: p + " (default account)"})
-		}
+	out := make([]console.LoginAccount, 0, len(l.accounts))
+	for _, a := range l.accounts {
+		out = append(out, console.LoginAccount{ID: a.ID, Provider: a.Provider, Label: a.ID + " (" + a.Provider + ")"})
 	}
 	return out, nil
 }
 
 func (l logins) LoginCommand(_ context.Context, _ domain.WorkspaceID, id string) (console.LoginCommand, error) {
-	spec, ok := providerLogins[id]
-	if !ok || !slices.Contains(l.enabled, id) {
+	i := slices.IndexFunc(l.accounts, func(a config.Account) bool { return a.ID == id })
+	if i < 0 {
 		return console.LoginCommand{}, domain.ErrNotFound
 	}
-	exe, err := l.lookPath(spec.bin)
-	if err != nil {
+	a := l.accounts[i]
+	if fi, err := os.Stat(a.Executable); err != nil || fi.IsDir() {
 		return console.LoginCommand{}, domain.Permanent(domain.KindFailedPrecondition, "provider_cli_missing", "provider CLI is not installed", err)
 	}
-	return console.LoginCommand{Executable: exe, Args: slices.Clone(spec.args), Home: providerHome(l.homeRoot, id), Provider: id}, nil
+	return console.LoginCommand{Executable: a.Executable, Args: slices.Clone(providerSpecs[a.Provider].login), Home: a.HomeDir, Provider: a.Provider}, nil
+}
+
+// loginHomeRoot is the deepest directory that strictly contains every
+// account home, or "" (terminal sessions refused) when there is none.
+func loginHomeRoot(accounts []config.Account) string {
+	var root string
+	for i, a := range accounts {
+		dir := filepath.Dir(filepath.Clean(a.HomeDir))
+		if i == 0 {
+			root = dir
+			continue
+		}
+		for !within(dir, root) {
+			root = filepath.Dir(root)
+		}
+	}
+	if root == string(filepath.Separator) || root == "." {
+		return ""
+	}
+	return root
+}
+
+func within(p, dir string) bool {
+	rel, err := filepath.Rel(dir, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }

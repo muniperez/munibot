@@ -22,7 +22,7 @@ Rules that apply everywhere:
 | `github` | `oauth_client_id` | Public OAuth client ID for GitHub device-flow linking. No client secret is configured. Empty disables GitHub linking. |
 | `workers` | `enabled`, `versions` | Providers: `claude`, `codex`, `copilot`, `gemini`, `grok`, `muse`, `opencode`. Every enabled provider needs a pinned version. |
 | `workers.capacity` | `work` / `chat` pools: `global`, `workspace`, `provider`, `account` | Defaults: work 4/2/4/2, chat 1/1/1/1. Chat slots are never loaned to work. |
-| `sandbox` | `root`, `session_timeout` | `root` absolute; timeout default `1h`. |
+| `sandbox` | `root`, `session_timeout`, `image` | `root` absolute; timeout default `1h`. `image` is the digest-pinned worker image (`name@sha256:...`, built from `deploy/worker-image`); required once any route is configured. |
 | `policy` | `default` | `none` (default), `plan`, or `plan_and_publish`. |
 | `projects[]` | `name`, `repo`, `base_branch`, `allowed_branches`, `policy` | `repo` is `owner/name`. `base_branch` defaults to `main`; `allowed_branches` defaults to the base branch; `policy` overrides `policy.default` for that project. |
 
@@ -71,6 +71,7 @@ workers:
 This fragment is valid together with the required `database`, `tailscale.state_dir`, and `sandbox.root` settings; see [`example/munibot.yaml`](../example/munibot.yaml) for a full file.
 
 - **Accounts.** `id` is a unique lowercase identifier; `home_dir` values must differ between accounts; `credential_mount` is an absolute, clean, non-root path. The provider must appear in `workers.enabled`.
+- **How accounts run.** `munibot serve` probes each account's host CLI (`executable`, or the provider binary on `PATH`) with `HOME=home_dir`; an account whose CLI is missing is skipped with a warning. Task sessions run the pinned CLI from the worker image (`/opt/worker-clis/node_modules/.bin`). With `credential_mount`, the account's `home_dir` is mounted read-only at that path and used as the session home; without it, the session home is an empty `/home/worker`. The console login terminal runs the provider login with `HOME=home_dir`, so keep all `home_dir` values under one parent directory (for example `/var/lib/munibot/providers`).
 - **Attestations** record that a provider + version + account + transport combination was verified on `verified_at` (RFC 3339 or `YYYY-MM-DD`) for the listed `claims`. Provider, version, and account must match an account entry. `transport` is `acp` or a provider headless-mode name. Duplicates are rejected. Upgrading a pinned CLI means verifying it again and updating the account `version` and its attestation together.
 - **Routes** choose ordered candidates per role (`planner`, `implementer`, `reviewer`, `chat`). If any route is configured, `default` must define planner, implementer, and reviewer. Every candidate must name an existing account of the same provider and an attested combination. Later candidates are explicit, recorded fallbacks, never silent ones.
 - **`routes.projects.<name>`** overrides the default candidates for only the roles it defines; other roles fall back to `default`. The key must match a `projects[].name`.

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,20 +33,27 @@ import (
 	"github.com/muniperez/munibot/internal/github/intake"
 	"github.com/muniperez/munibot/internal/orchestrator/chat"
 	"github.com/muniperez/munibot/internal/orchestrator/dispatch"
+	"github.com/muniperez/munibot/internal/orchestrator/hosts"
 	"github.com/muniperez/munibot/internal/orchestrator/lifecycle"
 	"github.com/muniperez/munibot/internal/orchestrator/pipeline"
 	"github.com/muniperez/munibot/internal/orchestrator/quota"
 	"github.com/muniperez/munibot/internal/orchestrator/recovery"
+	"github.com/muniperez/munibot/internal/orchestrator/routing"
 	"github.com/muniperez/munibot/internal/orchestrator/validate"
 	"github.com/muniperez/munibot/internal/ports"
 	"github.com/muniperez/munibot/internal/queue"
 	"github.com/muniperez/munibot/internal/sandbox/docker"
 	"github.com/muniperez/munibot/internal/sandbox/worktree"
 	"github.com/muniperez/munibot/internal/store/postgres"
+	"github.com/muniperez/munibot/internal/workers"
 )
 
 // DefaultStateDir is the daemon's persistent state root on the seeded host.
 const DefaultStateDir = "/var/lib/munibot"
+
+// unconfiguredImage stands in for sandbox.image when no routes are
+// configured; it is never pulled.
+const unconfiguredImage = "munibot.invalid/unconfigured@sha256:0000000000000000000000000000000000000000000000000000000000000000"
 
 const (
 	stopTimeout      = 30 * time.Second
@@ -99,10 +107,11 @@ func Run(ctx context.Context, opts Options) error {
 		return fmt.Errorf("migrate queue: %w", err)
 	}
 	db := postgres.New(pool)
-	store := newPGStore(db)
+	store := postgres.NewStore(db)
 	g, err := Build(ctx, Deps{
 		Config: cfg, ConfigPath: opts.ConfigPath, StateDir: opts.StateDir, HealthAddr: opts.HealthAddr,
 		Store: store, Slots: store.Slots(),
+		DiscordStatus: postgres.NewDiscordStatusStore(db, console.InitialWorkspaceID(), cfg.Discord.AllowedChannelIDs),
 		NewQueue: func(h queue.Handler) (QueueRunner, error) {
 			return queue.New(db, queue.Options{Handler: h, Logger: log.With(slog.String("component", "queue"))})
 		},
@@ -130,6 +139,27 @@ type Store interface {
 	Recovery() ports.RecoveryScanner
 }
 
+// DiscordStatus is the durable Discord status-thread store, serving both the
+// notifier and inbound thread lookup.
+type DiscordStatus interface {
+	discord.StatusStore
+	discord.ThreadJobs
+}
+
+// Sandboxes is the sandbox manager plus launchers bound to one sandbox.
+type Sandboxes interface {
+	CreateSandbox(context.Context, ports.SandboxSpec) (ports.Sandbox, error)
+	StopSandbox(context.Context, string, time.Duration) error
+	RemoveSandbox(context.Context, string) error
+	ListSandboxes(context.Context) ([]ports.Sandbox, error)
+	Exec(context.Context, string, ports.ExecSpec) (ports.ExecResult, error)
+	Launcher(ports.Sandbox) workers.Launcher
+}
+
+type dockerSandboxes struct{ *docker.Manager }
+
+func (d dockerSandboxes) Launcher(b ports.Sandbox) workers.Launcher { return d.Manager.Launcher(b.ID) }
+
 // Deps are the resources Build wires together. Run supplies production
 // values; tests supply in-memory fakes.
 type Deps struct {
@@ -143,15 +173,22 @@ type Deps struct {
 	Slots recovery.SlotScanner
 	// NewQueue builds the queue around the root wake-up handler.
 	NewQueue func(queue.Handler) (QueueRunner, error)
+	// DiscordStatus stores Discord status threads; required when Discord is
+	// enabled.
+	DiscordStatus DiscordStatus
 	// Engine is the Docker engine; nil connects to the local daemon.
 	Engine docker.Engine
-	// LookPath resolves provider CLIs; nil uses PATH.
-	LookPath func(string) (string, error)
-	Secrets  *secrets
-	Logger   *slog.Logger
-	Ready    []console.ReadinessCheck
-	Clock    ports.Clock
-	IDs      ports.IDGenerator
+	// Sandboxes overrides the Docker sandbox manager (tests).
+	Sandboxes Sandboxes
+	// Registrations overrides the worker adapters built from accounts (tests).
+	Registrations []routing.Registration
+	// GitHubEndpoints overrides GitHub's API and git endpoints.
+	GitHubEndpoints GitHubEndpoints
+	Secrets         *secrets
+	Logger          *slog.Logger
+	Ready           []console.ReadinessCheck
+	Clock           ports.Clock
+	IDs             ports.IDGenerator
 	// Boot identifies this process for lease holders; "" picks a random ID.
 	Boot string
 	// Close releases resources owned by the caller; it runs last on shutdown.
@@ -169,6 +206,7 @@ type Graph struct {
 
 	components []component
 	log        *slog.Logger
+	routing    *routing.Service
 }
 
 // Components returns the component names in start order.
@@ -203,9 +241,6 @@ func Build(ctx context.Context, d Deps) (*Graph, error) {
 	}
 	if d.IDs == nil {
 		d.IDs = ports.RandomIDs{}
-	}
-	if d.LookPath == nil {
-		d.LookPath = absLookPath
 	}
 	if d.StateDir == "" {
 		d.StateDir = DefaultStateDir
@@ -254,16 +289,6 @@ func Build(ctx context.Context, d Deps) (*Graph, error) {
 	var queueReady atomic.Bool
 
 	lc := lifecycle.New(lifecycle.Deps{Store: store, Queue: q, Bindings: binds, Principals: principals, Authorizer: policy, Clock: clock, IDs: ids, Logger: named("lifecycle")})
-	broker := newChatBroker()
-	notif := &notifier{console: broker, discordEnabled: cfg.Discord.Enabled}
-	chatSvc, err := chat.New(chat.Deps{
-		Store: store, Queue: q, Authorizer: policy, Notifier: notif, Router: unconfiguredChat{},
-		Clock: clock, IDs: ids, Logger: named("chat"), Redact: d.Secrets.redact, Holder: holder("chat"),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("chat: %w", err)
-	}
-	cp := &controlPlane{Service: lc, bindings: binds, principals: principals, chat: chatSvc}
 	tracker, err := quota.New(store.Quota(), clock, ids, quota.Config{}, nil, named("quota"))
 	if err != nil {
 		return nil, fmt.Errorf("quota: %w", err)
@@ -279,12 +304,14 @@ func Build(ctx context.Context, d Deps) (*Graph, error) {
 	}
 	wtRoot := filepath.Join(sandboxRoot, "worktrees")
 	if githubConfigured(cfg.GitHub) {
-		gh, err = ghclient.New(ghclient.Options{AppID: cfg.GitHub.AppID, InstallationID: cfg.GitHub.InstallationID, PrivateKey: ghKey, Logger: named("github")})
+		gh, err = ghclient.New(ghclient.Options{
+			AppID: cfg.GitHub.AppID, InstallationID: cfg.GitHub.InstallationID, PrivateKey: ghKey,
+			BaseURL: d.GitHubEndpoints.APIURL, Transport: d.GitHubEndpoints.Transport, Logger: named("github"),
+		})
 		if err != nil {
 			return nil, fmt.Errorf("github client: %w", err)
 		}
 		token = readOnlyToken(gh)
-		gitDelivery = newGitHubDelivery(cfg.GitHub, ghKey, gh, wtRoot, named("delivery"))
 		g.GitHub = true
 	}
 
@@ -292,34 +319,95 @@ func Build(ctx context.Context, d Deps) (*Graph, error) {
 	if err := os.MkdirAll(wtRoot, 0o750); err != nil {
 		return nil, fmt.Errorf("worktree root: %w", err)
 	}
-	wt, err := worktree.New(worktree.Config{Root: wtRoot, Token: token, Logger: named("worktree")})
+	wtCfg := worktree.Config{Root: wtRoot, Token: token, AllowLocalRemotes: d.GitHubEndpoints.AllowLocalRemotes, Logger: named("worktree")}
+	if base := d.GitHubEndpoints.GitURL; base != "" {
+		wtCfg.RemoteURL = func(r domain.Repository) string {
+			return strings.TrimRight(base, "/") + "/" + r.Owner + "/" + r.Name + ".git"
+		}
+	}
+	wt, err := worktree.New(wtCfg)
 	if err != nil {
 		return nil, fmt.Errorf("worktree: %w", err)
 	}
-	engine := d.Engine
-	if engine == nil {
-		e, err := docker.NewEngine()
-		if err != nil {
-			return nil, fmt.Errorf("docker: %w", err)
+	if g.GitHub {
+		gitDelivery = newGitHubDelivery(cfg.GitHub, ghKey, gh, wt.MirrorPath, d.GitHubEndpoints, named("delivery"))
+	}
+	sbx := d.Sandboxes
+	if sbx == nil {
+		engine := d.Engine
+		if engine == nil {
+			e, err := docker.NewEngine()
+			if err != nil {
+				return nil, fmt.Errorf("docker: %w", err)
+			}
+			engine = e
 		}
-		engine = e
+		m, err := docker.NewManager(engine, docker.Options{
+			WorktreeRoot: wtRoot, AccountCredentials: accountCredentials(cfg.Workers), Logger: named("sandbox"),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("sandbox: %w", err)
+		}
+		sbx = dockerSandboxes{m}
 	}
-	// Upstream gap (#25): provider credential mount targets are not exposed
-	// by the providers, so sandboxes run without provider credentials.
-	sbx, err := docker.NewManager(engine, docker.Options{WorktreeRoot: wtRoot, Logger: named("sandbox")})
-	if err != nil {
-		return nil, fmt.Errorf("sandbox: %w", err)
-	}
-	homeRoot := filepath.Join(d.StateDir, "providers")
-	registry, providers, err := buildRegistry(cfg.Workers, homeRoot, d.LookPath, named("workers"))
-	if err != nil {
-		return nil, fmt.Errorf("workers: %w", err)
+
+	// Worker routing: one adapter per configured account, bound to its
+	// sandbox at run time. Without routes every role fails closed with
+	// route_not_configured.
+	regs, providers := d.Registrations, []string(nil)
+	if regs == nil {
+		regs, providers = buildRegistrations(cfg.Workers, named("workers"))
+	} else {
+		for _, r := range regs {
+			if p := string(r.Probe.ID()); !slices.Contains(providers, p) {
+				providers = append(providers, p)
+			}
+		}
 	}
 	g.Providers = providers
+	chatDir := filepath.Join(d.StateDir, "chat")
+	if err := os.MkdirAll(chatDir, 0o700); err != nil {
+		return nil, fmt.Errorf("chat scratch: %w", err)
+	}
+	image := cfg.Sandbox.Image
+	if image == "" {
+		// Validation requires an image with routes; without routes no
+		// sandbox is created, so this placeholder is never used.
+		image = unconfiguredImage
+	}
+	limits := workers.ResourceLimits{SessionTimeout: cfg.Sandbox.SessionTimeout}
+	rt, err := routing.New(cfg.Workers, routing.Dependencies{
+		Registrations: regs, Launcher: sbx.Launcher, Quota: tracker, Logger: named("routing"),
+	}, routing.Options{
+		WorkSandbox: ports.SandboxSpec{Image: image}, WorkWorkingDir: sandboxWorkDir, WorkLimits: limits,
+		ChatWorkingDir: chatDir, ChatLimits: limits,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("routing: %w", err)
+	}
+	g.routing = rt
+	h, err := hosts.New(hosts.Dependencies{
+		Store: store, Worktrees: wt, Preserver: wt, Sandboxes: sbx, Router: rt, Binder: rt, Limits: rt.WorkLimits,
+		Clock: clock, IDs: ids, Logger: named("hosts"),
+	}, hosts.Options{Sandbox: ports.SandboxSpec{Image: image}, WorkingDir: sandboxWorkDir, SessionLimits: limits})
+	if err != nil {
+		return nil, fmt.Errorf("hosts: %w", err)
+	}
+
+	broker := newChatBroker()
+	notif := &notifier{console: broker, discordEnabled: cfg.Discord.Enabled}
+	chatSvc, err := chat.New(chat.Deps{
+		Store: store, Queue: q, Authorizer: policy, Notifier: notif, Router: rt,
+		Clock: clock, IDs: ids, Logger: named("chat"), Redact: d.Secrets.redact, Holder: holder("chat"),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("chat: %w", err)
+	}
+	cp := &controlPlane{Service: lc, bindings: binds, principals: principals, chat: chatSvc}
 
 	disp, err := dispatch.New(dispatch.Dependencies{
-		Store: pipeline.DispatchStore(store, q), Worktrees: wt, Sandboxes: sbx, Selector: registry,
-		Routing: unconfiguredRouting{}, Signals: dispatch.QuotaSignals{Tracker: tracker},
+		Store: pipeline.DispatchStore(store, q), Worktrees: wt, Sandboxes: sbx, Selector: rt,
+		Routing: rt, Signals: dispatch.QuotaSignals{Tracker: tracker},
 		Clock: clock, IDs: ids, Logger: named("dispatch"),
 	}, dispatch.Options{Holder: holder("dispatch"), Capacity: cfg.Workers.Capacity})
 	if err != nil {
@@ -327,17 +415,15 @@ func Build(ctx context.Context, d Deps) (*Graph, error) {
 	}
 	val := &validate.Service{
 		Store: store, Queue: q, Refs: wt,
-		Git: validate.GitCLI{MirrorPath: func(_ context.Context, r domain.Repository) (string, error) {
-			return mirrorPath(wtRoot, r), nil
-		}},
-		Checks:   validate.SandboxChecks{Checkout: unconfiguredCheckout{}, Sandbox: sbx},
-		Review:   unconfiguredReviewer{},
+		Git:      validate.GitCLI{MirrorPath: func(_ context.Context, r domain.Repository) (string, error) { return wt.MirrorPath(r) }},
+		Checks:   validate.SandboxChecks{Checkout: h, Sandbox: h.CheckSandbox(sbx), Image: image},
+		Review:   rt.Reviewer(h),
 		Delivery: pipeline.FenceDelivery(store.Jobs(), gitDelivery), Authorizer: policy,
 		Redact: d.Secrets.redact, Clock: clock, IDs: ids, Logger: named("validate"),
 	}
 	pl, err := pipeline.New(pipeline.Dependencies{
-		Store: store, Queue: q, Gates: lc, Base: wt, Planning: unconfiguredPlanning{}, Dispatch: disp,
-		Phases: val, Quota: tracker, Authorize: policy,
+		Store: store, Queue: q, Gates: lc, Base: wt, Planning: h, Dispatch: disp,
+		Phases: val, Quota: tracker, Stop: h.ConfirmStopped, Authorize: policy,
 		Notify: jobNotifier(store, notif), Chat: chatSvc.HandleWakeup,
 		Clock: clock, IDs: ids, Logger: named("pipeline"),
 	}, pipeline.Options{Holder: holder("pipeline")})
@@ -360,14 +446,21 @@ func Build(ctx context.Context, d Deps) (*Graph, error) {
 
 	rec, err := recovery.New(recovery.Dependencies{
 		Store: store, Scanner: store.Recovery(), Queue: q, Sandboxes: sbx, Worktrees: wt, Preserver: wt,
-		Slots: d.Slots,
+		Sessions: h.Sessions(), Slots: d.Slots,
 		Clock: clock, Logger: named("recovery"),
 	}, recovery.Options{Holder: holder("recovery"), Boot: boot, Interval: recoveryInterval})
 	if err != nil {
 		return nil, fmt.Errorf("recovery: %w", err)
 	}
 
-	links, err := link.New(link.Config{Store: store, Clock: clock, IDs: ids, Logger: named("link")})
+	linkCfg := link.Config{
+		Store: store, Clock: clock, IDs: ids, Logger: named("link"),
+		GitHub: link.GitHubConfig{ClientID: cfg.GitHub.OAuthClientID},
+	}
+	if dis, ok := store.Principals().(link.PrincipalDisabler); ok {
+		linkCfg.Disabler = dis
+	}
+	links, err := link.New(linkCfg)
 	if err != nil {
 		return nil, fmt.Errorf("link: %w", err)
 	}
@@ -379,6 +472,11 @@ func Build(ctx context.Context, d Deps) (*Graph, error) {
 		return nil, fmt.Errorf("console auth: %w", err)
 	}
 	settings := &fileSettings{path: d.ConfigPath}
+	accounts := enabledAccounts(cfg.Workers)
+	homeRoot := loginHomeRoot(accounts)
+	if len(accounts) > 0 && homeRoot == "" {
+		log.Warn("provider login terminal disabled: account home_dirs share no parent directory")
+	}
 	enroll, err := console.NewEnrollment(console.EnrollmentConfig{
 		InTx: store.InTx, Users: store.Users(), Principals: store.Principals(), Workspaces: store.Workspaces(),
 		Memberships: store.Memberships(), Audit: store.Audit(), Dir: filepath.Join(d.StateDir, "enrollment"), Clock: clock,
@@ -390,7 +488,7 @@ func Build(ctx context.Context, d Deps) (*Graph, error) {
 		console.NewJobs(jobsReader{store}, cp),
 		console.NewChatModule(consoleChat{cp: cp, chat: chatSvc, broker: broker, timeout: chatReplyTimeout}, named("console")),
 		console.NewSettingsModule(settings, fileSecrets{settings: settings}, named("console")),
-		console.NewTerminal(console.TerminalConfig{Logins: logins{enabled: providers, homeRoot: homeRoot, lookPath: d.LookPath}, Audit: store.Audit(), Logger: named("terminal"), HomeRoot: homeRoot}),
+		console.NewTerminal(console.TerminalConfig{Logins: logins{accounts: accounts}, Audit: store.Audit(), Logger: named("terminal"), HomeRoot: homeRoot}),
 		&console.LinkModule{Links: links, Logger: named("console")},
 		enroll,
 	}
@@ -425,8 +523,11 @@ func Build(ctx context.Context, d Deps) (*Graph, error) {
 	// Discord starts before and stops after the queue, so status wake-ups
 	// drained on shutdown can still be delivered.
 	if cfg.Discord.Enabled {
+		if d.DiscordStatus == nil {
+			return nil, errors.New("app: discord status store is required when discord is enabled")
+		}
 		g.Discord = true
-		g.components = append(g.components, discordComponent(discordToken, cfg.Discord.AllowedChannelIDs, store, cp, links, binds, notif, clock, named("discord")))
+		g.components = append(g.components, discordComponent(discordToken, cfg.Discord.AllowedChannelIDs, d.DiscordStatus, store, cp, links, binds, notif, clock, named("discord")))
 	}
 	g.components = append(g.components,
 		component{name: "recovery.startup", start: func(ctx context.Context) error {
@@ -492,9 +593,8 @@ func githubConfigured(c config.GitHub) bool {
 	return c.AppID != 0 && c.InstallationID != 0 && c.PrivateKey.IsSet()
 }
 
-func discordComponent(token string, channels []string, store ports.Store, cp ports.ControlPlane, links *link.Service,
+func discordComponent(token string, channels []string, threads DiscordStatus, store ports.Store, cp ports.ControlPlane, links *link.Service,
 	binds bindings, notif *notifier, clock ports.Clock, log *slog.Logger) component {
-	threads := newMemStatusStore(store.Jobs(), store.Requests(), channels)
 	gs := gates{jobs: store.Jobs(), bindings: binds}
 	return component{name: "discord", run: func(ctx context.Context) error {
 		rest, err := discordgo.New("Bot " + token)

@@ -7,6 +7,9 @@ import (
 	"strings"
 )
 
+// digestImage matches an image reference pinned by content digest.
+var digestImage = regexp.MustCompile(`^[a-z0-9][a-z0-9._/:-]*@sha256:[a-f0-9]{64}$`)
+
 // knownProviders lists the native worker CLIs named in docs/specs/workers.md.
 var knownProviders = map[string]bool{
 	"claude":   true,
@@ -71,6 +74,12 @@ func (c *Config) Validate() error {
 	v.absPath("sandbox.root", c.Sandbox.Root)
 	if c.Sandbox.SessionTimeout <= 0 {
 		v.add("sandbox.session_timeout", "must be a positive duration")
+	}
+	switch {
+	case c.Sandbox.Image != "" && !digestImage.MatchString(c.Sandbox.Image):
+		v.add("sandbox.image", "must be pinned by digest (name@sha256:<64 hex>)")
+	case c.Sandbox.Image == "" && c.Workers.Routes.Configured():
+		v.add("sandbox.image", "is required when worker routes are configured")
 	}
 
 	v.policyMode("policy.default", c.Policy.Default)

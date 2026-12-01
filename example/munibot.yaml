@@ -111,6 +111,8 @@ workers:
 sandbox:
   root: /var/lib/munibot/worktrees
   session_timeout: 1h
+  # Digest-pinned worker image (deploy/worker-image); required with routes.
+  image: ghcr.io/example-org/munibot-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000
 
 # Job policy: none (run without approval), plan (approve the plan first), or
 # plan_and_publish (approve the plan and the publish step). MuniBot opens draft

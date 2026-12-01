@@ -3,11 +3,13 @@ package app
 import (
 	"fmt"
 	"log/slog"
-	"os/exec"
+	"os"
 	"path/filepath"
 	"slices"
 
 	"github.com/muniperez/munibot/internal/config"
+	"github.com/muniperez/munibot/internal/orchestrator/routing"
+	"github.com/muniperez/munibot/internal/sandbox/docker"
 	"github.com/muniperez/munibot/internal/workers"
 	"github.com/muniperez/munibot/internal/workers/providers/claude"
 	"github.com/muniperez/munibot/internal/workers/providers/codex"
@@ -18,81 +20,131 @@ import (
 	"github.com/muniperez/munibot/internal/workers/providers/opencode"
 )
 
-// defaultAccount is the only credential account per provider until config
-// grows an accounts section.
-const defaultAccount workers.CredentialRef = "default"
+const (
+	// sandboxCLIDir is where the worker image (deploy/worker-image) installs
+	// the pinned provider CLIs.
+	sandboxCLIDir = "/opt/worker-clis/node_modules/.bin"
+	// sandboxHome is the docker manager's default tmpfs home, used as the
+	// provider home inside sandboxes for accounts without a credential mount.
+	sandboxHome = "/home/worker"
+	// sandboxWorkDir is the docker manager's default checkout mount.
+	sandboxWorkDir = "/workspace"
+)
 
-func absLookPath(name string) (string, error) {
-	p, err := exec.LookPath(name)
-	if err != nil {
-		return "", err
-	}
-	return filepath.Abs(p)
+// providerSpec describes one provider CLI: its binary name, login args and
+// the transport its adapter registers.
+type providerSpec struct {
+	bin       string
+	login     []string
+	transport workers.Transport
 }
 
-// buildRegistry registers a worker for each enabled provider whose CLI is
-// installed and whose adapter accepts the configuration. Disabled providers
-// are never constructed. Providers that fail are skipped with a warning, so
-// the registry fails closed for them.
-func buildRegistry(cfg config.Workers, homeRoot string, lookPath func(string) (string, error), log *slog.Logger) (*workers.Registry, []string, error) {
-	var regs []workers.Registration
+var providerSpecs = map[string]providerSpec{
+	"claude":   {"claude", []string{"auth", "login"}, claude.Transport},
+	"codex":    {"codex", []string{"login"}, codex.Transport},
+	"copilot":  {"copilot", []string{"login"}, workers.ACP},
+	"gemini":   {"gemini", nil, gemini.Transport},
+	"grok":     {"grok", []string{"login"}, grok.Transport},
+	"muse":     {"muse", []string{"login"}, muse.Transport},
+	"opencode": {"opencode", []string{"auth", "login"}, opencode.Transport},
+}
+
+// runtimeProvider maps a configured provider name to its runtime worker ID.
+func runtimeProvider(p string) workers.ProviderID {
+	if p == "claude" {
+		return workers.ProviderClaudeCode
+	}
+	return workers.ProviderID(p)
+}
+
+// enabledAccounts returns the configured accounts whose provider is enabled
+// and known.
+func enabledAccounts(cfg config.Workers) []config.Account {
+	var out []config.Account
+	for _, a := range cfg.Accounts {
+		if _, ok := providerSpecs[a.Provider]; ok && slices.Contains(cfg.Enabled, a.Provider) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// buildRegistrations registers one adapter per enabled account whose pinned
+// CLI is installed. The probe runs on the daemon with the account's home_dir;
+// Build reconstructs the adapter for a sandbox, with the image's CLI and the
+// account's credential mount (or the sandbox's tmpfs home when none).
+// Accounts whose adapter cannot be built are skipped with a warning, so their
+// routes stay unavailable.
+func buildRegistrations(cfg config.Workers, log *slog.Logger) ([]routing.Registration, []string) {
+	var regs []routing.Registration
 	var wired []string
-	for _, p := range cfg.Enabled {
-		reg, err := providerWorker(p, cfg.Versions[p], providerHome(homeRoot, p), lookPath, log)
-		if err != nil {
-			log.Warn("worker provider not available", slog.String("provider", p), slog.Any("error", err))
+	for _, a := range enabledAccounts(cfg) {
+		l := log.With(slog.String("provider", a.Provider), slog.String("account", a.ID))
+		if fi, err := os.Stat(a.Executable); err != nil || fi.IsDir() {
+			l.Warn("worker account not available: provider CLI not found")
 			continue
 		}
-		regs = append(regs, reg)
-		wired = append(wired, p)
+		host := accountWorker{Account: a, executable: a.Executable, home: a.HomeDir}
+		probe, err := host.build(nil, l)
+		if err != nil {
+			l.Warn("worker account not available", slog.Any("error", err))
+			continue
+		}
+		box := accountWorker{Account: a, executable: filepath.Join(sandboxCLIDir, providerSpecs[a.Provider].bin), home: a.CredentialMount, probeDir: sandboxWorkDir}
+		if box.home == "" {
+			box.home = sandboxHome
+		}
+		regs = append(regs, routing.Registration{
+			Account: a.ID, Transport: providerSpecs[a.Provider].transport, Probe: probe,
+			Build: func(launch workers.Launcher) (workers.Worker, error) { return box.build(launch, l) },
+		})
+		if !slices.Contains(wired, a.Provider) {
+			wired = append(wired, a.Provider)
+		}
 	}
 	slices.Sort(wired)
-	r, err := workers.NewRegistry(regs...)
-	return r, wired, err
+	return regs, wired
 }
 
-func providerWorker(p, version, home string, lookPath func(string) (string, error), log *slog.Logger) (workers.Registration, error) {
-	spec, ok := providerLogins[p]
-	if !ok {
-		return workers.Registration{}, fmt.Errorf("unknown provider %q", p)
-	}
-	exe, err := lookPath(spec.bin)
-	if err != nil {
-		return workers.Registration{}, fmt.Errorf("provider CLI not found: %w", err)
-	}
-	l := log.With(slog.String("provider", p))
-	var w workers.Worker
-	var transport workers.Transport
-	switch p {
+// accountWorker is one account's adapter configuration for a location (the
+// daemon host or a sandbox).
+type accountWorker struct {
+	config.Account
+	executable, home, probeDir string
+}
+
+func (a accountWorker) build(launch workers.Launcher, log *slog.Logger) (workers.Worker, error) {
+	ref := workers.CredentialRef(a.ID)
+	switch a.Provider {
 	case "claude":
-		transport = claude.Transport
-		w, err = claude.New(claude.Config{Executable: exe, CLIVersions: nonEmpty(version), CredentialRef: defaultAccount, ConfigDir: home, Logger: l})
+		return asWorker(claude.New(claude.Config{Executable: a.executable, CLIVersions: nonEmpty(a.Version), CredentialRef: ref, ConfigDir: a.home, Launcher: launch, ProbeDir: a.probeDir, Logger: log}))
 	case "codex":
-		transport = codex.Transport
-		w, err = asWorker(codex.New(codex.Config{Executable: exe, CLIVersion: version, CredentialRef: defaultAccount, Logger: l}))
+		return asWorker(codex.New(codex.Config{Executable: a.executable, CLIVersion: a.Version, CredentialRef: ref, Launcher: launch, ProbeDir: a.probeDir, Logger: log}))
 	case "copilot":
-		transport = workers.ACP
-		w, err = asWorker(copilot.New(copilot.Config{Executable: exe, CredentialRef: defaultAccount, Home: home, Logger: l}))
+		return asWorker(copilot.New(copilot.Config{Executable: a.executable, CredentialRef: ref, Home: a.home, Launcher: launch, ProbeDir: a.probeDir, Logger: log}))
 	case "gemini":
-		transport = gemini.Transport
-		w, err = asWorker(gemini.New(gemini.Config{Executable: exe, CredentialRef: defaultAccount, ProviderHome: home}))
+		return asWorker(gemini.New(gemini.Config{Executable: a.executable, CredentialRef: ref, ProviderHome: a.home, Launcher: launch, ProbeDir: a.probeDir, Logger: log}))
 	case "grok":
-		transport = grok.Transport
-		w, err = asWorker(grok.New(grok.Config{Executable: exe, CLIVersion: version, CredentialRef: defaultAccount, Logger: l}))
+		return asWorker(grok.New(grok.Config{Executable: a.executable, CLIVersion: a.Version, CredentialRef: ref, Launcher: launch, ProbeDir: a.probeDir, Logger: log}))
 	case "muse":
-		transport = muse.Transport
-		w, err = asWorker(muse.New(muse.Config{Executable: exe, CLIVersion: version, CredentialRef: defaultAccount, Logger: l}))
+		return asWorker(muse.New(muse.Config{Executable: a.executable, CLIVersion: a.Version, CredentialRef: ref, Launcher: launch, ProbeDir: a.probeDir, Logger: log}))
 	case "opencode":
-		transport = opencode.Transport
-		w, err = asWorker(opencode.New(opencode.Config{
-			Executable: exe, CredentialRef: defaultAccount, HomeDir: home,
-			XDGConfigHome: filepath.Join(home, ".config"), XDGDataHome: filepath.Join(home, ".local", "share"), Logger: l,
+		return asWorker(opencode.New(opencode.Config{
+			Executable: a.executable, CredentialRef: ref, HomeDir: a.home, Launcher: launch, ProbeDir: a.probeDir,
+			XDGConfigHome: filepath.Join(a.home, ".config"), XDGDataHome: filepath.Join(a.home, ".local", "share"), Logger: log,
 		}))
 	}
-	if err != nil {
-		return workers.Registration{}, err
+	return nil, fmt.Errorf("unknown provider %q", a.Provider)
+}
+
+// accountCredentials maps every enabled account to its sandbox credential
+// mount (docs/operations.md: credential_mount, empty for none).
+func accountCredentials(cfg config.Workers) map[string]docker.AccountCredential {
+	out := map[string]docker.AccountCredential{}
+	for _, a := range enabledAccounts(cfg) {
+		out[a.ID] = docker.AccountCredential{Provider: string(runtimeProvider(a.Provider)), Home: a.HomeDir, Target: a.CredentialMount}
 	}
-	return workers.Registration{Transport: transport, Worker: w}, nil
+	return out
 }
 
 func asWorker[W workers.Worker](w W, err error) (workers.Worker, error) {

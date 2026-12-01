@@ -17,6 +17,7 @@ tailscale:
   state_dir: /var/lib/munibot/tsnet
 sandbox:
   root: /var/lib/munibot/worktrees
+  image: ghcr.io/example/worker@sha256:0000000000000000000000000000000000000000000000000000000000000000
 `
 
 // writeConfig writes synthetic YAML to a temporary file and returns its path.
@@ -241,6 +242,7 @@ workers:
   versions: {}
 sandbox:
   root: relative/worktrees
+  image: worker:latest
 policy:
   default: always
 projects:
@@ -269,6 +271,7 @@ projects:
 		"workers.enabled[2]",
 		"workers.versions.claude",
 		"sandbox.root",
+		"sandbox.image",
 		"policy.default",
 		"projects[0].repo",
 		"projects[0].policy",
@@ -422,5 +425,15 @@ func TestInvalidEnabledProviderIsNotEchoedViaVersions(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "sekrit-provider") {
 		t.Fatalf("error echoes a configured value: %v", err)
+	}
+}
+
+func TestSandboxImageRequiredWithRoutes(t *testing.T) {
+	isolateEnv(t)
+	noImage := strings.Replace(workersYAML, "  image: ghcr.io/example/worker@sha256:0000000000000000000000000000000000000000000000000000000000000000\n", "", 1)
+	_, err := Load(writeConfig(t, noImage))
+	var verr *ValidationError
+	if !errors.As(err, &verr) || len(verr.Issues) != 1 || verr.Issues[0].Path != "sandbox.image" {
+		t.Fatalf("Load = %v, want only a sandbox.image issue", err)
 	}
 }

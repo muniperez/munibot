@@ -128,6 +128,10 @@ type Pool struct {
 type Sandbox struct {
 	Root           string        `koanf:"root"`
 	SessionTimeout time.Duration `koanf:"session_timeout"`
+	// Image is the digest-pinned worker image (name@sha256:...) for planner,
+	// implementer, reviewer and check sandboxes. Required when routes are
+	// configured.
+	Image string `koanf:"image"`
 }
 
 type Policy struct {
