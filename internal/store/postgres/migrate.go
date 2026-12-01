@@ -25,9 +25,15 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	if err != nil {
 		return fmt.Errorf("open embedded migrations: %w", err)
 	}
+	return MigrateFS(ctx, pool, sub)
+}
+
+// MigrateFS applies the goose SQL migrations found at the root of migrations.
+// It is idempotent; Migrate uses it with the embedded migrations.
+func MigrateFS(ctx context.Context, pool *pgxpool.Pool, migrations fs.FS) error {
 	sqlDB := stdlib.OpenDBFromPool(pool)
 	defer func() { _ = sqlDB.Close() }()
-	return migrateUp(ctx, sqlDB, sub)
+	return migrateUp(ctx, sqlDB, migrations)
 }
 
 func migrateUp(ctx context.Context, db *sql.DB, migrations fs.FS) error {

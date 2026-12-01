@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -19,7 +21,10 @@ type Querier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-type txKey struct{}
+// txKey scopes an ambient transaction to the pool that owns it.
+type txKey struct{ pool *pgxpool.Pool }
+
+const rollbackTimeout = 5 * time.Second
 
 // DB wraps a pgx pool and runs work inside transactions.
 type DB struct {
@@ -31,7 +36,8 @@ type DB struct {
 func NewPool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
-		return nil, fmt.Errorf("parse postgres config: %w", err)
+		// pgx errors can echo parts of the DSN, which may hold a password.
+		return nil, errors.New("parse postgres config: invalid connection string")
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
@@ -56,7 +62,7 @@ func (d *DB) Close() { d.pool.Close() }
 // Querier returns the transaction carried by ctx when called inside WithTx,
 // and the pool otherwise. Repositories use it so they join ambient transactions.
 func (d *DB) Querier(ctx context.Context) Querier {
-	if tx, ok := ctx.Value(txKey{}).(pgx.Tx); ok {
+	if tx, ok := ctx.Value(txKey{d.pool}).(pgx.Tx); ok {
 		return tx
 	}
 	return d.pool
@@ -66,21 +72,30 @@ func (d *DB) Querier(ctx context.Context) Querier {
 // back otherwise. The ctx passed to fn carries the transaction; nested calls
 // join the outer transaction.
 func (d *DB) WithTx(ctx context.Context, fn func(ctx context.Context) error) error {
-	if _, ok := ctx.Value(txKey{}).(pgx.Tx); ok {
+	if _, ok := ctx.Value(txKey{d.pool}).(pgx.Tx); ok {
 		return fn(ctx)
 	}
 	tx, err := d.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin transaction: %w", err)
 	}
-	if err := fn(context.WithValue(ctx, txKey{}, tx)); err != nil {
-		if rbErr := tx.Rollback(context.WithoutCancel(ctx)); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
-			return fmt.Errorf("%w (rollback: %v)", err, rbErr)
+	committed := false
+	defer func() {
+		if committed {
+			return
 		}
+		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+		defer cancel()
+		if rbErr := tx.Rollback(rbCtx); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
+			slog.Error("rollback transaction", "error", rbErr)
+		}
+	}()
+	if err := fn(context.WithValue(ctx, txKey{d.pool}, tx)); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit transaction: %w", err)
 	}
+	committed = true
 	return nil
 }

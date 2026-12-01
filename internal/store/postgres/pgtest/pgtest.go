@@ -28,9 +28,10 @@ func New(t *testing.T) *pgxpool.Pool {
 		tcpostgres.WithDatabase("munibot"),
 		tcpostgres.WithUsername("munibot"),
 		tcpostgres.WithPassword("munibot"),
-		tcpostgres.BasicWaitStrategies(),
-		testcontainers.WithWaitStrategy(wait.ForLog("database system is ready to accept connections").
-			WithOccurrence(2).WithStartupTimeout(90*time.Second)),
+		testcontainers.WithWaitStrategy(wait.ForAll(
+			wait.ForLog("database system is ready to accept connections").WithOccurrence(2),
+			wait.ForListeningPort("5432/tcp"),
+		).WithStartupTimeoutDefault(90*time.Second)),
 	)
 	if ctr != nil {
 		testcontainers.CleanupContainer(t, ctr)
