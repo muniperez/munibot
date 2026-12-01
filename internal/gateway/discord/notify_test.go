@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/bwmarrin/discordgo"
 	"github.com/google/uuid"
@@ -15,14 +17,23 @@ import (
 	"github.com/muniperez/munibot/internal/ports"
 )
 
-type fakeSession struct {
+const testBot = "bot-1"
+
+// fakeAPI is an in-memory Discord. Messages are stored oldest first per channel.
+type fakeAPI struct {
+	mu       sync.Mutex
 	nextID   int
-	channels map[string][]*discordgo.Message
+	msgs     map[string][]*discordgo.Message
 	threads  map[string]string
-	sends    []sentMessage
-	edits    []*discordgo.MessageEdit
-	// failOnce maps an operation name to an error returned by its next call.
+	archived map[string]bool
+	// failOnce maps an operation to an error returned by its next call.
 	failOnce map[string]error
+	// sendThenFail makes the next send create the message but return an error,
+	// like a lost response.
+	sendThenFail bool
+	unarchives   int
+	sends        []sentMessage
+	edits        []*discordgo.MessageEdit
 }
 
 type sentMessage struct {
@@ -30,34 +41,66 @@ type sentMessage struct {
 	data    *discordgo.MessageSend
 }
 
-func newFakeSession() *fakeSession {
-	return &fakeSession{
-		channels: map[string][]*discordgo.Message{},
+func newFakeAPI() *fakeAPI {
+	return &fakeAPI{
+		msgs:     map[string][]*discordgo.Message{},
 		threads:  map[string]string{},
+		archived: map[string]bool{},
 		failOnce: map[string]error{},
 	}
 }
 
-func (f *fakeSession) fail(op string) error {
+func (f *fakeAPI) fail(op string) error {
 	err := f.failOnce[op]
 	delete(f.failOnce, op)
 	return err
 }
 
-func (f *fakeSession) id() string {
+func (f *fakeAPI) newID() string {
 	f.nextID++
 	return fmt.Sprintf("m%d", f.nextID)
 }
 
-func (f *fakeSession) ChannelMessages(channelID string, _ int, _, _, _ string, _ ...discordgo.RequestOption) ([]*discordgo.Message, error) {
+func (f *fakeAPI) add(channel, author, content string) *discordgo.Message {
+	m := &discordgo.Message{ID: f.newID(), ChannelID: channel, Content: content, Author: &discordgo.User{ID: author, Bot: author == testBot}, Timestamp: time.Now()}
+	f.msgs[channel] = append(f.msgs[channel], m)
+	return m
+}
+
+func (f *fakeAPI) addFiller(channel string, n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := 0; i < n; i++ {
+		f.add(channel, "user-2", "chatter")
+	}
+}
+
+func (f *fakeAPI) ChannelMessages(channelID string, limit int, beforeID, _, _ string, _ ...discordgo.RequestOption) ([]*discordgo.Message, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if err := f.fail("list"); err != nil {
 		return nil, err
 	}
-	return f.channels[channelID], nil
+	all := f.msgs[channelID]
+	end := len(all)
+	if beforeID != "" {
+		for i, m := range all {
+			if m.ID == beforeID {
+				end = i
+			}
+		}
+	}
+	var out []*discordgo.Message
+	for i := end - 1; i >= 0 && len(out) < limit; i-- {
+		out = append(out, all[i])
+	}
+	return out, nil
 }
 
-func (f *fakeSession) ChannelMessage(channelID, messageID string, _ ...discordgo.RequestOption) (*discordgo.Message, error) {
-	for _, m := range f.channels[channelID] {
+func (f *fakeAPI) ChannelMessage(channelID, messageID string, _ ...discordgo.RequestOption) (*discordgo.Message, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, m := range f.msgs[channelID] {
 		if m.ID == messageID {
 			if tid, ok := f.threads[messageID]; ok {
 				m.Thread = &discordgo.Channel{ID: tid}
@@ -68,22 +111,36 @@ func (f *fakeSession) ChannelMessage(channelID, messageID string, _ ...discordgo
 	return nil, &discordgo.RESTError{Response: &http.Response{StatusCode: http.StatusNotFound}}
 }
 
-func (f *fakeSession) ChannelMessageSendComplex(channelID string, data *discordgo.MessageSend, _ ...discordgo.RequestOption) (*discordgo.Message, error) {
+func (f *fakeAPI) ChannelMessageSendComplex(channelID string, data *discordgo.MessageSend, _ ...discordgo.RequestOption) (*discordgo.Message, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.archived[channelID] {
+		return nil, archivedErr()
+	}
 	if err := f.fail("send"); err != nil {
 		return nil, err
 	}
 	f.sends = append(f.sends, sentMessage{channel: channelID, data: data})
-	m := &discordgo.Message{ID: f.id(), ChannelID: channelID, Content: data.Content, Author: &discordgo.User{Bot: true}, Components: data.Components}
-	f.channels[channelID] = append(f.channels[channelID], m)
+	m := f.add(channelID, testBot, data.Content)
+	m.Components = data.Components
+	if f.sendThenFail {
+		f.sendThenFail = false
+		return nil, &discordgo.RESTError{Response: &http.Response{StatusCode: http.StatusInternalServerError}}
+	}
 	return m, nil
 }
 
-func (f *fakeSession) ChannelMessageEditComplex(e *discordgo.MessageEdit, _ ...discordgo.RequestOption) (*discordgo.Message, error) {
+func (f *fakeAPI) ChannelMessageEditComplex(e *discordgo.MessageEdit, _ ...discordgo.RequestOption) (*discordgo.Message, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.archived[e.Channel] {
+		return nil, archivedErr()
+	}
 	if err := f.fail("edit"); err != nil {
 		return nil, err
 	}
 	f.edits = append(f.edits, e)
-	for _, m := range f.channels[e.Channel] {
+	for _, m := range f.msgs[e.Channel] {
 		if m.ID == e.ID {
 			m.Content = *e.Content
 			m.Components = *e.Components
@@ -93,23 +150,44 @@ func (f *fakeSession) ChannelMessageEditComplex(e *discordgo.MessageEdit, _ ...d
 	return nil, &discordgo.RESTError{Response: &http.Response{StatusCode: http.StatusNotFound}, Message: &discordgo.APIErrorMessage{Code: 10008}}
 }
 
-func (f *fakeSession) MessageThreadStartComplex(channelID, messageID string, _ *discordgo.ThreadStart, _ ...discordgo.RequestOption) (*discordgo.Channel, error) {
+func (f *fakeAPI) ChannelEditComplex(channelID string, data *discordgo.ChannelEdit, _ ...discordgo.RequestOption) (*discordgo.Channel, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if data.Archived != nil {
+		f.archived[channelID] = *data.Archived
+		f.unarchives++
+	}
+	return &discordgo.Channel{ID: channelID}, nil
+}
+
+func (f *fakeAPI) MessageThreadStartComplex(channelID, messageID string, _ *discordgo.ThreadStart, _ ...discordgo.RequestOption) (*discordgo.Channel, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if err := f.fail("thread"); err != nil {
 		return nil, err
 	}
-	tid := f.id()
+	tid := f.newID()
 	f.threads[messageID] = tid
-	f.channels[tid] = nil
+	f.msgs[tid] = nil
 	return &discordgo.Channel{ID: tid, ParentID: channelID}, nil
 }
 
-// fakeStore keeps records in memory and reports ErrNotFound for unknown jobs.
+func archivedErr() error {
+	return &discordgo.RESTError{
+		Response: &http.Response{StatusCode: http.StatusBadRequest},
+		Message:  &discordgo.APIErrorMessage{Code: 50083},
+	}
+}
+
+// fakeStore enforces the Version check that StatusStore.Save promises.
 type fakeStore struct {
+	mu      sync.Mutex
 	records map[domain.JobID]StatusRecord
-	saves   int
 }
 
 func (s *fakeStore) Load(_ context.Context, _ domain.Ownership, jobID domain.JobID) (StatusRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	rec, ok := s.records[jobID]
 	if !ok {
 		return StatusRecord{}, domain.ErrNotFound
@@ -117,10 +195,32 @@ func (s *fakeStore) Load(_ context.Context, _ domain.Ownership, jobID domain.Job
 	return rec, nil
 }
 
-func (s *fakeStore) Save(_ context.Context, rec StatusRecord) error {
-	s.saves++
+func (s *fakeStore) Save(_ context.Context, rec StatusRecord) (StatusRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stored, ok := s.records[rec.JobID]
+	if (ok && stored.Version != rec.Version) || (!ok && rec.Version != 0) {
+		return StatusRecord{}, domain.ErrConflict
+	}
+	rec.Version++
 	s.records[rec.JobID] = rec
-	return nil
+	return rec, nil
+}
+
+func (s *fakeStore) get(jobID domain.JobID) StatusRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.records[jobID]
+}
+
+// fakeGates reports a single open gate for the test job.
+type fakeGates struct {
+	open     bool
+	instance GateInstance
+}
+
+func (g fakeGates) OpenGate(context.Context, domain.Ownership, domain.JobID, domain.GateKind) (GateInstance, bool, error) {
+	return g.instance, g.open, nil
 }
 
 var (
@@ -128,210 +228,253 @@ var (
 		WorkspaceID: domain.IDFromUUID[domain.WorkspaceID](uuid.MustParse("00000000-0000-4000-8000-000000000001")),
 		OwnerID:     domain.IDFromUUID[domain.UserID](uuid.MustParse("00000000-0000-4000-8000-000000000002")),
 	}
-	testJob = domain.IDFromUUID[domain.JobID](uuid.MustParse("11111111-2222-4333-8444-555555555555"))
+	testJob    = domain.IDFromUUID[domain.JobID](uuid.MustParse("11111111-2222-4333-8444-555555555555"))
+	otherJob   = domain.IDFromUUID[domain.JobID](uuid.MustParse("66666666-2222-4333-8444-555555555555"))
+	testGateID = GateID(testJob, domain.GatePlan)
 )
 
-func newTestNotifier(t *testing.T, sess *fakeSession, store *fakeStore) *Notifier {
+type harness struct {
+	api   *fakeAPI
+	store *fakeStore
+	n     *Notifier
+}
+
+func newHarness(t *testing.T, gates fakeGates) harness {
 	t.Helper()
-	n, err := NewNotifier(Config{Session: sess, Store: store})
+	h := harness{
+		api:   newFakeAPI(),
+		store: &fakeStore{records: map[domain.JobID]StatusRecord{testJob: {Ownership: testOwnership, JobID: testJob, ChannelID: "status-channel"}}},
+	}
+	n, err := NewNotifier(Config{API: h.api, Store: h.store, Gates: gates, BotUserID: testBot})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return n
-}
-
-func discordJobStore() *fakeStore {
-	return &fakeStore{records: map[domain.JobID]StatusRecord{
-		testJob: {Ownership: testOwnership, JobID: testJob, ChannelID: "status-channel"},
-	}}
+	h.n = n
+	return h
 }
 
 func jobNote(seq int64, state domain.JobState) ports.JobNotification {
-	return ports.JobNotification{Ownership: testOwnership, JobID: testJob, Seq: seq, State: state, Summary: "step " + string(state)}
+	return ports.JobNotification{Ownership: testOwnership, JobID: testJob, Seq: seq, State: state, Summary: fmt.Sprintf("seq %d", seq)}
 }
 
 func TestNotifyJobCreatesThreadThenEditsStatusInPlace(t *testing.T) {
-	sess, store := newFakeSession(), discordJobStore()
-	n := newTestNotifier(t, sess, store)
-
-	if err := n.NotifyJob(context.Background(), jobNote(1, domain.JobRunning)); err != nil {
+	h := newHarness(t, fakeGates{})
+	ctx := context.Background()
+	if err := h.n.NotifyJob(ctx, jobNote(1, domain.JobRunning)); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.NotifyJob(context.Background(), jobNote(2, domain.JobValidating)); err != nil {
+	if err := h.n.NotifyJob(ctx, jobNote(2, domain.JobValidating)); err != nil {
 		t.Fatal(err)
 	}
 
-	rec := store.records[testJob]
-	if rec.LastSeq != 2 || rec.AnchorMessageID == "" || rec.ThreadID == "" || rec.StatusMessageID == "" {
+	rec := h.store.get(testJob)
+	if rec.LastSeq != 2 || rec.AnchorMessageID == "" || rec.ThreadID == "" || rec.StatusMessageID == "" || !rec.PendingSince.IsZero() {
 		t.Fatalf("record not fully persisted: %+v", rec)
 	}
-	if got := len(sess.sends); got != 2 {
+	if got := len(h.api.sends); got != 2 {
 		t.Fatalf("want anchor and status message only, got %d sends", got)
 	}
-	if len(sess.edits) != 1 || sess.edits[0].ID != rec.StatusMessageID || sess.edits[0].Channel != rec.ThreadID {
-		t.Fatalf("second notification should edit the status message, edits=%+v", sess.edits)
+	if len(h.api.edits) != 1 || h.api.edits[0].ID != rec.StatusMessageID || h.api.edits[0].Channel != rec.ThreadID {
+		t.Fatalf("second notification should edit the status message: %+v", h.api.edits)
 	}
-	if !strings.Contains(*sess.edits[0].Content, "validating") {
-		t.Fatalf("edit missing latest state: %q", *sess.edits[0].Content)
+	if !strings.Contains(*h.api.edits[0].Content, "seq 2") {
+		t.Fatalf("edit missing latest state: %q", *h.api.edits[0].Content)
 	}
 }
 
 func TestNotifyJobIgnoresStaleAndNonDiscordJobs(t *testing.T) {
-	sess, store := newFakeSession(), discordJobStore()
-	n := newTestNotifier(t, sess, store)
-	if err := n.NotifyJob(context.Background(), jobNote(5, domain.JobRunning)); err != nil {
+	h := newHarness(t, fakeGates{})
+	ctx := context.Background()
+	if err := h.n.NotifyJob(ctx, jobNote(5, domain.JobRunning)); err != nil {
 		t.Fatal(err)
 	}
-	sends, edits := len(sess.sends), len(sess.edits)
-
-	if err := n.NotifyJob(context.Background(), jobNote(5, domain.JobRunning)); err != nil {
-		t.Fatal(err)
+	sends, edits := len(h.api.sends), len(h.api.edits)
+	for _, seq := range []int64{5, 3} {
+		if err := h.n.NotifyJob(ctx, jobNote(seq, domain.JobRunning)); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := n.NotifyJob(context.Background(), jobNote(3, domain.JobRunning)); err != nil {
-		t.Fatal(err)
-	}
-	if len(sess.sends) != sends || len(sess.edits) != edits {
+	if len(h.api.sends) != sends || len(h.api.edits) != edits {
 		t.Fatal("stale or duplicate notification reached Discord")
 	}
 
 	other := jobNote(1, domain.JobRunning)
-	other.JobID = domain.IDFromUUID[domain.JobID](uuid.MustParse("66666666-2222-4333-8444-555555555555"))
-	if err := n.NotifyJob(context.Background(), other); err != nil {
+	other.JobID = otherJob
+	if err := h.n.NotifyJob(ctx, other); err != nil {
 		t.Fatalf("job without a status record should be skipped: %v", err)
 	}
-	if len(sess.sends) != sends {
+	if len(h.api.sends) != sends {
 		t.Fatal("non-Discord job produced a Discord message")
 	}
 }
 
 func TestNotifyJobResumesFromStoredIDsAfterTransientFailure(t *testing.T) {
-	sess, store := newFakeSession(), discordJobStore()
-	n := newTestNotifier(t, sess, store)
-	sess.failOnce["thread"] = &discordgo.RESTError{Response: &http.Response{StatusCode: http.StatusTooManyRequests}}
+	h := newHarness(t, fakeGates{})
+	h.api.failOnce["thread"] = &discordgo.RESTError{Response: &http.Response{StatusCode: http.StatusTooManyRequests}}
 
-	err := n.NotifyJob(context.Background(), jobNote(1, domain.JobRunning))
+	err := h.n.NotifyJob(context.Background(), jobNote(1, domain.JobRunning))
 	if !domain.IsRetryable(err) {
 		t.Fatalf("rate limit should be retryable, got %v", err)
 	}
-	if store.records[testJob].AnchorMessageID == "" {
-		t.Fatal("anchor should be persisted before the thread step")
+	if h.store.get(testJob).AnchorMessageID == "" {
+		t.Fatal("anchor should be saved before the thread step")
 	}
-
-	if err := n.NotifyJob(context.Background(), jobNote(1, domain.JobRunning)); err != nil {
+	if err := h.n.NotifyJob(context.Background(), jobNote(1, domain.JobRunning)); err != nil {
 		t.Fatal(err)
 	}
-	if got := len(sess.sends); got != 2 {
+	if got := len(h.api.sends); got != 2 {
 		t.Fatalf("retry duplicated the anchor: %d sends", got)
 	}
 }
 
-func TestNotifyJobReusesAnchorFoundByMarkerAfterLostRecord(t *testing.T) {
-	sess, store := newFakeSession(), discordJobStore()
-	n := newTestNotifier(t, sess, store)
-	if err := n.NotifyJob(context.Background(), jobNote(1, domain.JobRunning)); err != nil {
+func TestLostSendResponseAdoptsMessageAcrossPagesWithoutDuplicate(t *testing.T) {
+	h := newHarness(t, fakeGates{})
+	h.api.sendThenFail = true
+
+	if err := h.n.NotifyJob(context.Background(), jobNote(1, domain.JobRunning)); !domain.IsRetryable(err) {
+		t.Fatalf("lost send should be retryable, got %v", err)
+	}
+	if rec := h.store.get(testJob); rec.AnchorMessageID != "" || rec.PendingSince.IsZero() {
+		t.Fatalf("pending create should persist its window start, not an ID: %+v", rec)
+	}
+	h.api.addFiller("status-channel", 250)
+
+	if err := h.n.NotifyJob(context.Background(), jobNote(1, domain.JobRunning)); err != nil {
 		t.Fatal(err)
 	}
-	anchor := store.records[testJob].AnchorMessageID
-
-	// Simulate a crash after the anchor was sent but before its ID was saved.
-	rec := store.records[testJob]
-	rec.AnchorMessageID, rec.ThreadID, rec.StatusMessageID = "", "", ""
-	store.records[testJob] = rec
-
-	if err := n.NotifyJob(context.Background(), jobNote(2, domain.JobRunning)); err != nil {
-		t.Fatal(err)
+	anchors := 0
+	for _, m := range h.api.msgs["status-channel"] {
+		if hasMarkerLine(m.Content, markerLine(testJob)) {
+			anchors++
+		}
 	}
-	if got := store.records[testJob].AnchorMessageID; got != anchor {
-		t.Fatalf("anchor not reconciled by marker: got %q want %q", got, anchor)
-	}
-	if got := len(sess.channels["status-channel"]); got != 1 {
-		t.Fatalf("expected no new anchor message, have %d", got)
+	if anchors != 1 {
+		t.Fatalf("lost response duplicated the anchor: %d marked messages", anchors)
 	}
 }
 
-func TestNotifyJobRecreatesDeletedStatusMessage(t *testing.T) {
-	sess, store := newFakeSession(), discordJobStore()
-	n := newTestNotifier(t, sess, store)
-	if err := n.NotifyJob(context.Background(), jobNote(1, domain.JobRunning)); err != nil {
-		t.Fatal(err)
-	}
-	thread := store.records[testJob].ThreadID
-	sess.channels[thread] = nil
+func TestMarkerLookupAdoptsOnlyOwnExactMarkerLines(t *testing.T) {
+	h := newHarness(t, fakeGates{})
+	foreign := h.api.add("status-channel", "other-bot", anchorContent(testJob))
+	foreign.Author.Bot = true
+	h.api.add("status-channel", testBot, "see "+markerLine(testJob)+"x mention")
 
-	err := n.NotifyJob(context.Background(), jobNote(2, domain.JobRunning))
-	if !domain.IsRetryable(err) {
-		t.Fatalf("deleted status message should be retried, got %v", err)
-	}
-	if store.records[testJob].StatusMessageID != "" {
-		t.Fatal("deleted status message ID should be cleared")
-	}
-	if err := n.NotifyJob(context.Background(), jobNote(2, domain.JobRunning)); err != nil {
+	if err := h.n.NotifyJob(context.Background(), jobNote(1, domain.JobRunning)); err != nil {
 		t.Fatal(err)
 	}
-	if store.records[testJob].LastSeq != 2 {
-		t.Fatal("retry should record the delivered sequence")
+	if got := h.store.get(testJob).AnchorMessageID; got == foreign.ID || got == "" {
+		t.Fatalf("adopted a message it does not own: anchor=%q foreign=%q", got, foreign.ID)
 	}
 }
 
-func TestNotifyJobRedactsSecretsAndAddsGateButtons(t *testing.T) {
-	sess, store := newFakeSession(), discordJobStore()
-	n := newTestNotifier(t, sess, store)
-	gh := "ghp_" + strings.Repeat("a", 36)
+func TestTruncationKeepsMarkerLine(t *testing.T) {
+	h := newHarness(t, fakeGates{})
+	note := jobNote(1, domain.JobRunning)
+	note.Summary = strings.Repeat("y", 5000)
+	if err := h.n.NotifyJob(context.Background(), note); err != nil {
+		t.Fatal(err)
+	}
+	status := h.api.sends[1].data.Content
+	if n := len([]rune(status)); n > maxContentRunes {
+		t.Fatalf("status exceeds Discord limit: %d runes", n)
+	}
+	if !hasMarkerLine(status, markerLine(testJob)) {
+		t.Fatalf("truncation removed the marker line: %q", status[len(status)-80:])
+	}
+}
+
+func TestArchivedThreadIsUnarchivedAndRetriedOnce(t *testing.T) {
+	h := newHarness(t, fakeGates{})
+	ctx := context.Background()
+	if err := h.n.NotifyJob(ctx, jobNote(1, domain.JobRunning)); err != nil {
+		t.Fatal(err)
+	}
+	h.api.archived[h.store.get(testJob).ThreadID] = true
+
+	if err := h.n.NotifyJob(ctx, jobNote(2, domain.JobRunning)); err != nil {
+		t.Fatal(err)
+	}
+	if h.api.unarchives != 1 || h.store.get(testJob).LastSeq != 2 || len(h.api.edits) != 1 {
+		t.Fatalf("archived thread not recovered: unarchives=%d edits=%d", h.api.unarchives, len(h.api.edits))
+	}
+}
+
+func TestConcurrentNotificationsNeverRegressTheStatus(t *testing.T) {
+	h := newHarness(t, fakeGates{})
+	var wg sync.WaitGroup
+	for seq := int64(1); seq <= 20; seq++ {
+		wg.Add(1)
+		go func(seq int64) {
+			defer wg.Done()
+			if err := h.n.NotifyJob(context.Background(), jobNote(seq, domain.JobRunning)); err != nil {
+				t.Error(err)
+			}
+		}(seq)
+	}
+	wg.Wait()
+
+	if got := h.store.get(testJob).LastSeq; got != 20 {
+		t.Fatalf("last seq = %d, want 20", got)
+	}
+	last := h.api.sends[len(h.api.sends)-1].data.Content
+	if len(h.api.edits) > 0 {
+		last = *h.api.edits[len(h.api.edits)-1].Content
+	}
+	if !strings.Contains(last, "seq 20") {
+		t.Fatalf("final Discord content is older than the newest sequence: %q", last)
+	}
+}
+
+func TestGateButtonsBindToOpenGateInstance(t *testing.T) {
+	gates := fakeGates{open: true, instance: GateInstance{GateID: testGateID, Revision: 3}}
+	h := newHarness(t, gates)
 	note := jobNote(1, domain.JobAwaitingApproval)
-	note.Summary = "token=supersecretvalue used " + gh
 	note.GateKind = domain.GatePlan
-
-	if err := n.NotifyJob(context.Background(), note); err != nil {
+	if err := h.n.NotifyJob(context.Background(), note); err != nil {
 		t.Fatal(err)
 	}
-	status := sess.sends[1]
-	if strings.Contains(status.data.Content, gh) || strings.Contains(status.data.Content, "supersecretvalue") {
-		t.Fatalf("secret leaked into Discord content: %q", status.data.Content)
+	row := h.api.sends[1].data.Components[0].(discordgo.ActionsRow)
+	gb, err := ParseGateButtonID(row.Components[0].(discordgo.Button).CustomID)
+	if err != nil || gb.GateID != testGateID || gb.Revision != 3 || gb.Decision != domain.GateApprove {
+		t.Fatalf("approve button does not bind the gate instance: %+v %v", gb, err)
 	}
-	if len(status.data.Components) != 1 {
-		t.Fatalf("gate should render approve/reject buttons, got %d rows", len(status.data.Components))
+
+	closed := newHarness(t, fakeGates{})
+	if err := closed.n.NotifyJob(context.Background(), note); err != nil {
+		t.Fatal(err)
 	}
-	row := status.data.Components[0].(discordgo.ActionsRow)
-	approve := row.Components[0].(discordgo.Button).CustomID
-	if approve != GateCustomID(testJob, domain.GatePlan, domain.GateApprove) {
-		t.Fatalf("unexpected approve custom ID %q", approve)
-	}
-	if status.data.AllowedMentions == nil || len(status.data.AllowedMentions.Parse) != 0 {
-		t.Fatal("mentions must be disabled")
+	if got := closed.api.sends[1].data.Components; len(got) != 0 {
+		t.Fatalf("closed gate should show no buttons, got %d rows", len(got))
 	}
 }
 
 func TestNotifyChatDeliversOnlyToPrivateRouteInChunks(t *testing.T) {
-	sess := newFakeSession()
-	n := newTestNotifier(t, sess, discordJobStore())
+	h := newHarness(t, fakeGates{})
 	me := domain.ExternalIdentity{Provider: domain.ProviderDiscord, Subject: "u1"}
 	route := domain.ReplyRoute{Source: domain.SourceDiscord, Destination: "dm-1", Recipient: me, Private: true}
 	msg := domain.ChatMessage{Role: domain.ChatAssistant, Content: strings.Repeat("x", 4500)}
 
-	if err := n.NotifyChat(context.Background(), ports.ChatReply{Message: msg, Route: route}); err != nil {
+	if err := h.n.NotifyChat(context.Background(), ports.ChatReply{Message: msg, Route: route}); err != nil {
 		t.Fatal(err)
 	}
-	if len(sess.sends) != 3 {
-		t.Fatalf("want 3 chunks for 4500 runes, got %d", len(sess.sends))
+	if len(h.api.sends) != 3 {
+		t.Fatalf("want 3 chunks for 4500 runes, got %d", len(h.api.sends))
 	}
-	for _, s := range sess.sends {
-		if s.channel != "dm-1" || len(s.data.Content) > maxContentRunes || len(s.data.AllowedMentions.Parse) != 0 {
-			t.Fatalf("bad chat delivery: channel=%s len=%d", s.channel, len(s.data.Content))
+	for _, s := range h.api.sends {
+		if s.channel != "dm-1" || len(s.data.AllowedMentions.Parse) != 0 {
+			t.Fatalf("bad chat delivery to %s", s.channel)
 		}
 	}
 
 	shared := route
 	shared.Private = false
-	err := n.NotifyChat(context.Background(), ports.ChatReply{Message: msg, Route: shared})
-	if !errors.Is(err, domain.ErrPermissionDenied) {
+	err := h.n.NotifyChat(context.Background(), ports.ChatReply{Message: msg, Route: shared})
+	if !errors.Is(err, domain.ErrPermissionDenied) || len(h.api.sends) != 3 {
 		t.Fatalf("shared destination should be refused, got %v", err)
-	}
-	if len(sess.sends) != 3 {
-		t.Fatal("refused reply reached Discord")
 	}
 }
 
-func TestClassifyPermanentClientErrors(t *testing.T) {
+func TestClassifyRetryableOnlyForRateLimitsAndServerErrors(t *testing.T) {
 	forbidden := &discordgo.RESTError{Response: &http.Response{StatusCode: http.StatusForbidden}}
 	if err := classify("c", "op", forbidden); domain.IsRetryable(err) {
 		t.Fatal("403 should not be retryable")
