@@ -181,6 +181,21 @@ func (f *termFixture) waitIdle(t *testing.T) {
 	t.Fatal("session still active")
 }
 
+// waitAudit waits for n audit events. The session slot is released before
+// the end audit is appended, so an idle terminal does not imply the audit
+// is written yet.
+func (f *termFixture) waitAudit(t *testing.T, n int) []string {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got := f.audit.reasons()
+		if len(got) >= n || time.Now().After(deadline) {
+			return got
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestTerminalOwnerOnly(t *testing.T) {
 	f := newTermFixture(t, LoginCommand{Executable: "/bin/echo"}, time.Minute)
 	f.authz.Allow(f.user.ID, f.ws, domain.ActionRead, domain.ActionSubmitWork) // operator-like
@@ -251,7 +266,7 @@ func TestTerminalFixedArgvAndEnv(t *testing.T) {
 			t.Fatalf("out=%q status=%v", out, status)
 		}
 		f.waitIdle(t)
-		if got := f.audit.reasons(); len(got) != 2 || got[0] != "provider.login.start:started" || got[1] != "provider.login.end:exited" {
+		if got := f.waitAudit(t, 2); len(got) != 2 || got[0] != "provider.login.start:started" || got[1] != "provider.login.end:exited" {
 			t.Errorf("audit = %v", got)
 		}
 	})
@@ -428,7 +443,7 @@ func TestTerminalKillsProcessGroupOnDisconnect(t *testing.T) {
 	if alive(leader) || alive(child) {
 		t.Fatalf("processes survived disconnect: leader=%v child=%v", alive(leader), alive(child))
 	}
-	if got := f.audit.reasons(); len(got) != 2 || got[1] != "provider.login.end:disconnected" {
+	if got := f.waitAudit(t, 2); len(got) != 2 || got[1] != "provider.login.end:disconnected" {
 		t.Errorf("audit = %v", got)
 	}
 }
@@ -446,7 +461,28 @@ func TestTerminalSessionTimeout(t *testing.T) {
 	if alive(pid) {
 		t.Error("process survived timeout")
 	}
-	if got := f.audit.reasons(); len(got) != 2 || got[1] != "provider.login.end:timeout" {
+	if got := f.waitAudit(t, 2); len(got) != 2 || got[1] != "provider.login.end:timeout" {
 		t.Errorf("audit = %v", got)
+	}
+}
+
+func TestTerminalKillsSameGroupChildAfterLeaderExit(t *testing.T) {
+	f := newTermFixture(t, LoginCommand{Executable: "/bin/sh", Args: []string{"-c", "trap '' HUP; sleep 60 & echo child=$!"}}, time.Minute)
+	f.owner()
+	out, status := readAll(t, f.dialOK(t))
+	m := regexp.MustCompile(`child=(\d+)`).FindStringSubmatch(out)
+	if m == nil || status != websocket.StatusNormalClosure {
+		t.Fatalf("out=%q status=%v", out, status)
+	}
+	child, _ := strconv.Atoi(m[1])
+	f.waitIdle(t)
+	f.waitAudit(t, 2)
+	deadline := time.Now().Add(5 * time.Second)
+	for alive(child) && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if alive(child) {
+		syscall.Kill(child, syscall.SIGKILL)
+		t.Fatal("same-group child survived leader exit")
 	}
 }
