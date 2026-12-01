@@ -55,7 +55,7 @@ func (h *Hosts) Plan(ctx context.Context, f domain.Fence, in planner.Input) (pla
 		AccountRef: string(in.Route.CredentialRef),
 	}
 	policy := workers.PolicyContext{
-		Role: workers.RoleManager, ApprovalMode: workers.ApprovalMode(approval(in.Job)), RequirePermissionMediation: true,
+		Role: workers.RoleManager, ApprovalMode: workers.ApprovalMode(approval(in.Job)), RequirePermissionMediation: in.Route.RequirePermissionMediation,
 	}
 	sel, err := h.d.Router.SelectPinned(ctx, route, policy)
 	if err != nil {

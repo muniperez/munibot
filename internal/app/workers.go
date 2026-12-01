@@ -146,10 +146,10 @@ func (a accountWorker) build(launch workers.Launcher, log *slog.Logger) (workers
 			Verification: codex.Verification{At: a.verifiedAt, TestedRange: a.Version},
 		}))
 	case "copilot":
-		return asWorker(copilot.New(copilot.Config{Executable: a.executable, CredentialRef: ref, Home: a.home, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log}))
+		return asWorker(copilot.New(copilot.Config{Executable: a.executable, CredentialRef: ref, Home: a.home, VerifyWithPrompt: true, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log}))
 	case "gemini":
 		return asWorker(gemini.New(gemini.Config{
-			Executable: a.executable, CredentialRef: ref, ProviderHome: a.home, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log,
+			Executable: a.executable, CredentialRef: ref, ProviderHome: a.home, VerifyWithPrompt: true, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log,
 			Verification: acp.Verification{CLIVersions: nonEmpty(a.Version), TestedRange: a.Version, At: a.verifiedAt},
 		}))
 	case "grok":

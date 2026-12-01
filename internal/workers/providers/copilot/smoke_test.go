@@ -14,7 +14,7 @@ import (
 // TestSmoke runs the installed Copilot CLI against a disposable account.
 // MUNIBOT_COPILOT_PATH must be the absolute path of the pinned binary (it
 // defaults to `copilot` on PATH). It makes one short model request and uses
-// quota. The operator is the account verifier here: only run it signed in.
+// quota in addition to the live sign-in check.
 func TestSmoke(t *testing.T) {
 	if os.Getenv("MUNIBOT_SMOKE") != "1" {
 		t.Skip("set MUNIBOT_SMOKE=1 to run against the real Copilot CLI")
@@ -33,7 +33,7 @@ func TestSmoke(t *testing.T) {
 	}
 	w, err := New(Config{
 		Executable: exe, CredentialRef: testRef, ProbeDir: dir, Home: home,
-		VerifyAccount: signedIn, SessionIDKey: []byte("synthetic-session-id-key-32-bytes!"),
+		VerifyWithPrompt: true, SessionIDKey: []byte("synthetic-session-id-key-32-bytes!"),
 	})
 	if err != nil {
 		t.Fatal(err)

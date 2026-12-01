@@ -90,6 +90,9 @@ func TestLoadAppliesDefaults(t *testing.T) {
 	if cfg.Policy.Default != PolicyNone {
 		t.Errorf("policy.default = %q, want %q", cfg.Policy.Default, PolicyNone)
 	}
+	if cfg.Policy.PermissionMediation != MediationSandbox {
+		t.Errorf("policy.permission_mediation = %q, want sandbox", cfg.Policy.PermissionMediation)
+	}
 	if got := cfg.Workers.Capacity.Work; got != (Pool{Global: 4, Workspace: 2, Provider: 4, Account: 2}) {
 		t.Errorf("work capacity = %+v, want spec defaults 4/2/4/2", got)
 	}
@@ -101,6 +104,24 @@ func TestLoadAppliesDefaults(t *testing.T) {
 	}
 	if cfg.Database.URL.File != "/etc/munibot/secrets/database-url" {
 		t.Errorf("database.url.file = %q", cfg.Database.URL.File)
+	}
+}
+
+func TestLoadPermissionMediation(t *testing.T) {
+	isolateEnv(t)
+	path := writeConfig(t, minimalYAML+"\npolicy:\n  permission_mediation: required\n")
+	if cfg, err := Load(path); err != nil || cfg.Policy.PermissionMediation != MediationRequired {
+		t.Fatalf("load required mediation: config=%v err=%v", cfg, err)
+	}
+	t.Setenv("MUNIBOT_POLICY__PERMISSION_MEDIATION", MediationSandbox)
+	if cfg, err := Load(path); err != nil || cfg.Policy.PermissionMediation != MediationSandbox {
+		t.Fatalf("override mediation: config=%v err=%v", cfg, err)
+	}
+	t.Setenv("MUNIBOT_POLICY__PERMISSION_MEDIATION", "invalid-mode")
+	_, err := Load(path)
+	var verr *ValidationError
+	if !errors.As(err, &verr) || len(verr.Issues) != 1 || verr.Issues[0].Path != "policy.permission_mediation" {
+		t.Fatalf("load invalid mediation: %v", err)
 	}
 }
 

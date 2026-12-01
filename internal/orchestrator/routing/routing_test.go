@@ -111,6 +111,10 @@ func (f *fixture) add(c config.Candidate, t workers.Transport) {
 		},
 	}
 	p.caps.Verification = workers.Verification{At: time.Unix(1, 0), Runtime: p.caps.Runtime, TestedRange: p.caps.Runtime.CLIVersion}
+	if t != workers.ACP {
+		p.caps.Features[workers.FeaturePermissionRequests] = workers.Unsupported
+		p.caps.Features[workers.FeaturePermissionPause] = workers.Unsupported
+	}
 	f.deps.Registrations = append(f.deps.Registrations, Registration{
 		Account: c.Account, Transport: t, Probe: p,
 		Build: func(l workers.Launcher) (workers.Worker, error) {
@@ -162,6 +166,7 @@ func TestResolveVerifiedAndPinnedWorkRoutes(t *testing.T) {
 			f.deps.Registrations = f.deps.Registrations[2:]
 		}, err: workers.ErrProviderUnavailable},
 		{name: "required permission mediation fails closed", change: func(f *fixture) {
+			f.opts.RequirePermissionMediation = true
 			delete(f.probes[key{primary.Account, workers.ACP}].caps.Features, workers.FeaturePermissionPause)
 		}, err: workers.ErrCapabilityUnsupported},
 	}
@@ -304,17 +309,63 @@ func TestChatReserveAndPlannerOverride(t *testing.T) {
 
 type reviewHost struct {
 	validate.ReviewerHost
-	selected workers.Selection
+	selected         workers.Selection
+	requireMediation bool
 }
 
 var errReviewStart = errors.New("stop after verifying review selection")
 
 func (h *reviewHost) StartReview(_ context.Context, _ validate.CheckRun, sel workers.Selection, req workers.StartRequest) (workers.Session, func(context.Context) error, error) {
 	h.selected = sel
-	if req.CredentialRef != sel.Capabilities.CredentialRef || !req.Policy.RequirePermissionMediation {
+	if req.CredentialRef != sel.Capabilities.CredentialRef || req.Policy.RequirePermissionMediation != h.requireMediation {
 		return nil, nil, errors.New("review did not propagate selected credential account or policy")
 	}
 	return nil, nil, errReviewStart
+}
+
+func TestWorkspaceMediationAcrossRoles(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		candidate config.Candidate
+		required  bool
+		wantErr   error
+	}{
+		{name: "default allows headless", candidate: primary},
+		{name: "required rejects headless", candidate: primary, required: true, wantErr: workers.ErrCapabilityUnsupported},
+		{name: "required allows verified ACP", candidate: other, required: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := setup()
+			f.cfg.Attestations = f.cfg.Attestations[1:] // no same-account ACP alternative for headless
+			candidates := []config.Candidate{tt.candidate}
+			f.cfg.Routes.Default = config.RoleRoutes{Planner: candidates, Implementer: candidates, Reviewer: candidates, Chat: candidates}
+			f.opts.RequirePermissionMediation = tt.required
+			s := f.service(t)
+			ctx := t.Context()
+			job, project := domain.Job{}, domain.Project{}
+			wantTransport := workers.Transport(tt.candidate.Transport)
+			check := func(role string, transport workers.Transport, required bool, err error) {
+				t.Helper()
+				if !errors.Is(err, tt.wantErr) || (err == nil && (transport != wantTransport || required != tt.required)) {
+					t.Errorf("%s: transport=%q mediation=%t err=%v; want transport=%q mediation=%t err=%v",
+						role, transport, required, err, wantTransport, tt.required, tt.wantErr)
+				}
+			}
+			p, err := s.Route(ctx, job, project)
+			check("planner", p.Transport, p.RequirePermissionMediation, err)
+			r, err := s.Resolve(ctx, job, project, domain.Subtask{}, domain.WorkerRoute{})
+			check("implementer", selectionTransport(r.Selection), r.Selection.Policy.RequirePermissionMediation, err)
+			c, err := s.ChatTarget(ctx, domain.WorkspaceID{})
+			check("chat", c.Request.Transport, c.Request.Policy.RequirePermissionMediation, err)
+			h := &reviewHost{requireMediation: tt.required}
+			out, err := s.Reviewer(h).Review(ctx, validate.ReviewInput{CheckRun: validate.CheckRun{Job: job, Project: project}})
+			if tt.wantErr != nil {
+				check("reviewer", out.Transport, false, err)
+			} else if !errors.Is(err, errReviewStart) || h.selected.Transport != wantTransport {
+				t.Errorf("reviewer: transport=%q err=%v", h.selected.Transport, err)
+			}
+		})
+	}
 }
 
 func TestReviewerPrefersAvailableDifferentProvider(t *testing.T) {

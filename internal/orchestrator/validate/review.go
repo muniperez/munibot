@@ -66,9 +66,8 @@ type RouteReviewer struct {
 
 func (r RouteReviewer) selectRoute(ctx context.Context, in ReviewInput) (workers.Selection, workers.SelectionRequest, string, error) {
 	primary := r.Primary
-	primary.Policy = workers.PolicyContext{
-		Role: workers.RoleManager, ApprovalMode: workers.ApprovalMode(in.Job.Policy.Approval), RequirePermissionMediation: true,
-	}
+	primary.Policy.Role = workers.RoleManager
+	primary.Policy.ApprovalMode = workers.ApprovalMode(in.Job.Policy.Approval)
 	candidates := append(slices.Clone(r.Alternates), primary)
 	for _, alt := range candidates {
 		if alt.Provider != "" && slices.Contains(in.ImplementationProviders, alt.Provider) {

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/muniperez/munibot/internal/config"
+	"github.com/muniperez/munibot/internal/domain"
 	"github.com/muniperez/munibot/internal/ports"
 	"github.com/muniperez/munibot/internal/workers"
 	"github.com/muniperez/munibot/internal/workers/providers/claude"
@@ -65,7 +67,8 @@ func TestRouteModelSelectsClaudeRegistration(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := config.Candidate{Provider: "claude", Transport: string(claude.Transport), Model: "claude-sonnet-4-5", Account: "c"}
-	cfg := config.Workers{
+	cfg := routedConfig(t)
+	cfg.Workers = config.Workers{
 		Enabled:  []string{"claude"},
 		Accounts: []config.Account{{ID: "c", Provider: "claude", Version: "2.1.0", Executable: exe, HomeDir: home, Concurrency: 1}},
 		Attestations: []config.Attestation{{
@@ -74,24 +77,17 @@ func TestRouteModelSelectsClaudeRegistration(t *testing.T) {
 		Capacity: config.Capacity{Work: config.Pool{Global: 1, Workspace: 1, Provider: 1, Account: 1}, Chat: config.Pool{Global: 1, Workspace: 1, Provider: 1, Account: 1}},
 		Routes:   config.Routes{Default: config.RoleRoutes{Planner: []config.Candidate{c}}},
 	}
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	regs, wired := buildRegistrations(cfg, log)
-	if len(regs) != 1 || !slices.Equal(wired, []string{"claude"}) {
-		t.Fatalf("registrations = %d, wired %v", len(regs), wired)
+	g, _ := build(t, cfg, nil)
+	route, err := g.routing.Route(t.Context(), domain.Job{}, domain.Project{})
+	if err != nil || route.Model != c.Model || route.Transport != claude.Transport ||
+		route.Provider != workers.ProviderClaudeCode || route.CredentialRef != "c" || route.RequirePermissionMediation {
+		t.Fatalf("route = %+v, %v", route, err)
 	}
-	// Routing currently requires permission mediation for every role, which
-	// headless adapters cannot provide, so select through the registry
-	// routing builds per candidate, with the candidate's model and account.
-	reg, err := workers.NewRegistry(workers.Registration{Transport: regs[0].Transport, Worker: regs[0].Probe})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sel, err := reg.Select(context.Background(), workers.SelectionRequest{
-		Provider: workers.ProviderClaudeCode, Model: c.Model, Headless: claude.Transport, CredentialRef: "c",
-		Policy: workers.PolicyContext{Role: workers.RoleManager},
-	})
-	if err != nil || sel.Model != c.Model || sel.Transport != claude.Transport {
-		t.Fatalf("selection = %+v, %v", sel, err)
+
+	cfg.Policy.PermissionMediation = config.MediationRequired
+	g, _ = build(t, cfg, nil)
+	if _, err := g.routing.Route(t.Context(), domain.Job{}, domain.Project{}); !errors.Is(err, workers.ErrCapabilityUnsupported) {
+		t.Fatalf("required mediation with headless route: %v", err)
 	}
 }
 

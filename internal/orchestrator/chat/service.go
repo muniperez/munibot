@@ -75,8 +75,11 @@ type Target struct {
 	Worker workers.Worker
 	// Request is the start template: provider, transport, model, credential
 	// reference, env allowlist, limits and an absolute, empty scratch
-	// WorkingDir. The service sets identity, prompt and policy.
+	// WorkingDir and mediation policy. The service sets identity and prompt.
 	Request workers.StartRequest
+	// Sandboxed may be set only when Worker is bound to an isolated launcher.
+	// A scratch working directory is not sufficient.
+	Sandboxed bool
 	// Limits are the effective chat-pool caps at each capacity scope.
 	Limits ports.SlotLimits
 	Route  domain.WorkerRoute

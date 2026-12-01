@@ -324,6 +324,29 @@ func TestDispatchBlocksUnavailableOrUnshareableRoutes(t *testing.T) {
 	}
 }
 
+func TestDispatchStartsSandboxedHeadlessRouteWithoutMediation(t *testing.T) {
+	f := setup(t, spec("a", "src/"))
+	caps := fake.DefaultCapabilities(fake.Headless)
+	caps.CredentialRef = "test-account"
+	caps.Features[workers.FeaturePermissionRequests] = workers.Unsupported
+	caps.Features[workers.FeaturePermissionPause] = workers.Unsupported
+	w := fake.New(fake.Options{Transport: fake.Headless, Capabilities: &caps})
+	reg, err := workers.NewRegistry(workers.Registration{Transport: fake.Headless, Worker: w})
+	must(t, err)
+	f.d.Selector = reg
+	f.f.headless = fake.Headless
+	start := make(chan workers.StartRequest, 1)
+	f.f.start = func(ctx context.Context, w workers.Worker, req workers.StartRequest) (workers.Session, error) {
+		start <- req
+		return w.Start(ctx, req)
+	}
+	f.dispatch(t)
+	req := recv(t, f, start)
+	if req.Transport != fake.Headless || req.Policy.RequirePermissionMediation || req.Policy.Role != workers.RoleDelegated {
+		t.Fatalf("start request = %+v", req)
+	}
+}
+
 func TestDispatchStopsBeforeReleasingCapacity(t *testing.T) {
 	for _, scenario := range []string{"cancelled", "uncertain-stop", "lease-lost"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -555,6 +578,7 @@ type adapters struct {
 	stop            func(context.Context) error
 	routeError      func(domain.Subtask) error
 	provider        workers.ProviderID
+	headless        workers.Transport
 	accountCapacity int
 	shareChat       bool
 }
@@ -636,7 +660,7 @@ func (a *adapters) Resolve(_ context.Context, _ domain.Job, _ domain.Project, ta
 		}
 	}
 	return Route{
-		Selection:  workers.SelectionRequest{Provider: a.provider, CredentialRef: "test-account"},
+		Selection:  workers.SelectionRequest{Provider: a.provider, CredentialRef: "test-account", Headless: a.headless},
 		WorkingDir: "/workspace", VerifiedProvider: 4, VerifiedAccount: a.accountCapacity, SharedChatAccount: a.shareChat,
 	}, nil
 }

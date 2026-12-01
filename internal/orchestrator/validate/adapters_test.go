@@ -103,7 +103,9 @@ func TestReviewSelectsBeforeStartAndNeverFallsBackAfterError(t *testing.T) {
 		return session, func(context.Context) error { return nil }, err
 	})
 	r := RouteReviewer{
-		Registry: reg, Host: host, Primary: workers.SelectionRequest{Provider: workers.ProviderCopilot, Model: "test-model"},
+		Registry: reg, Host: host, Primary: workers.SelectionRequest{
+			Provider: workers.ProviderCopilot, Model: "test-model", Policy: workers.PolicyContext{RequirePermissionMediation: true},
+		},
 		Alternates: []workers.SelectionRequest{{Provider: workers.ProviderCodex, Model: "test-model"}},
 	}
 	in := ReviewInput{CheckRun: CheckRun{Job: f.job}, ImplementationProviders: []workers.ProviderID{workers.ProviderCopilot}}

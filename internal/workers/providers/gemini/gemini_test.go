@@ -294,7 +294,8 @@ func TestNewRequiresDedicatedProviderHome(t *testing.T) {
 	}
 	for name, path := range tests {
 		t.Run(name, func(t *testing.T) {
-			c := config(t, acptest.New(acptest.Options{AgentVersion: version}))
+			c := config(t, nil)
+			c.Launcher = nil
 			c.ProviderHome = path
 			_, err := gemini.New(c)
 			var typed *workers.Error

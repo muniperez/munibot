@@ -57,11 +57,15 @@ type Config struct {
 	// HOME. Every launch sets HOME to it, so Gemini's settings and cached
 	// credentials stay in the provider home rather than the daemon's HOME.
 	// It must be dedicated to CredentialRef and must not be the repository.
+	// With a custom launcher it is a path in that launcher's filesystem.
 	ProviderHome string
 	// AuthCheck reports whether the configured account is signed in. It must
 	// return Supported only after a positive check, and must not return or log
 	// credential material. Nil reports Unknown, which fails closed.
 	AuthCheck func(ctx context.Context, ref workers.CredentialRef) (workers.Support, error)
+	// VerifyWithPrompt checks this isolated account with a live model request
+	// when no explicit verifier is supplied.
+	VerifyWithPrompt bool
 	// EnvAllowlist names host variables the CLI needs (never values). Add API
 	// key variables only for an intentionally metered route. The default is
 	// PATH; HOME is always set from ProviderHome.
@@ -95,11 +99,14 @@ func New(cfg Config) (*acp.Worker, error) {
 		cfg.Verification.At.IsZero() {
 		return nil, fail("pin the verified Gemini CLI versions and test range")
 	}
-	if !filepath.IsAbs(cfg.ProviderHome) {
+	if !filepath.IsAbs(cfg.ProviderHome) || filepath.Clean(cfg.ProviderHome) != cfg.ProviderHome ||
+		cfg.ProviderHome == string(filepath.Separator) || strings.ContainsRune(cfg.ProviderHome, 0) {
 		return nil, fail("provider home must be an absolute path dedicated to the configured account")
 	}
-	if info, err := os.Stat(cfg.ProviderHome); err != nil || !info.IsDir() {
-		return nil, fail("provider home must be an existing directory dedicated to the configured account")
+	if cfg.Launcher == nil {
+		if info, err := os.Stat(cfg.ProviderHome); err != nil || !info.IsDir() {
+			return nil, fail("provider home must be an existing directory dedicated to the configured account")
+		}
 	}
 	env := []string{"PATH"}
 	if len(cfg.EnvAllowlist) > 0 {
@@ -114,6 +121,12 @@ func New(cfg Config) (*acp.Worker, error) {
 	if launcher == nil {
 		launcher = workers.LocalLauncher{}
 	}
+	isolated := homeLauncher{next: launcher, executable: cfg.Executable, home: cfg.ProviderHome}
+	if cfg.AuthCheck == nil && cfg.VerifyWithPrompt {
+		cfg.AuthCheck = func(ctx context.Context, _ workers.CredentialRef) (workers.Support, error) {
+			return verifyPrompt(ctx, isolated)
+		}
+	}
 	return acp.New(acp.Config{
 		Provider:      workers.ProviderGemini,
 		CredentialRef: cfg.CredentialRef,
@@ -122,7 +135,7 @@ func New(cfg Config) (*acp.Worker, error) {
 		RequestArgs:   requestArgs,
 		EnvAllowlist:  env,
 		ProbeDir:      cfg.ProbeDir,
-		Launcher:      homeLauncher{next: launcher, executable: cfg.Executable, home: cfg.ProviderHome},
+		Launcher:      isolated,
 		Verification:  cfg.Verification,
 		Probe:         probe(cfg),
 		SessionIDKey:  cfg.SessionIDKey,

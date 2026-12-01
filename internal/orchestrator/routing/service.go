@@ -43,6 +43,9 @@ type Dependencies struct {
 
 // Options are trusted daemon settings, not job or plan inputs.
 type Options struct {
+	// RequirePermissionMediation applies the workspace policy to selection.
+	RequirePermissionMediation bool
+
 	WorkSandbox      ports.SandboxSpec
 	WorkWorkingDir   string // Defaults to /workspace, the container checkout.
 	WorkPolicy       policy.ProjectPolicy

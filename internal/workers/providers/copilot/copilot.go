@@ -1,9 +1,8 @@
 // Package copilot adapts GitHub Copilot CLI through its Agent Client Protocol
 // server (`copilot --acp --stdio`) using the generic ACP adapter.
 //
-// Copilot CLI has no read-only authentication status command, so the account
-// check is an operator-supplied hook (Config.VerifyAccount). Without it the
-// worker fails closed: authentication stays unknown and sessions are refused.
+// Copilot CLI has no read-only authentication status command, so serve
+// verifies sign-in with a short, tool-denied, non-interactive prompt.
 // See docs/providers/copilot.md for verified facts and open questions.
 package copilot
 
@@ -51,8 +50,11 @@ type Config struct {
 	// Executable is the absolute path of the pinned `copilot` binary.
 	Executable    string
 	CredentialRef workers.CredentialRef
-	// VerifyAccount is required for the worker to report authentication.
+	// VerifyAccount overrides the optional live prompt check.
 	VerifyAccount AccountVerifier
+	// VerifyWithPrompt checks this isolated account with a live model request
+	// when no explicit verifier is supplied.
+	VerifyWithPrompt bool
 	// SessionIDKey (32+ bytes) enables resumable opaque session IDs.
 	SessionIDKey []byte
 	// Home is the account's isolated, absolute home directory. Copilot runs
@@ -106,6 +108,7 @@ func (l *isolatedLauncher) Start(ctx context.Context, req workers.LaunchRequest)
 	req.Args = append([]string{
 		"HOME=" + l.home,
 		"COPILOT_HOME=" + filepath.Join(l.home, ".copilot"),
+		"COPILOT_DISABLE_LOGIN_SHELL_ENV=1",
 		req.Executable,
 	}, req.Args...)
 	req.Executable = envBinary
@@ -194,10 +197,15 @@ func (p *prober) probe(ctx context.Context, in acp.ProbeInput) (acp.ProbeResult,
 		return acp.ProbeResult{}, err
 	}
 	res := acp.ProbeResult{CLIVersion: version, Authentication: workers.Unknown}
-	if p.cfg.VerifyAccount == nil {
+	var ok bool
+	switch {
+	case p.cfg.VerifyAccount != nil:
+		ok, err = p.cfg.VerifyAccount(ctx, in.CredentialRef)
+	case p.cfg.VerifyWithPrompt:
+		ok, err = p.verifyPrompt(ctx)
+	default:
 		return res, nil
 	}
-	ok, err := p.cfg.VerifyAccount(ctx, in.CredentialRef)
 	switch {
 	case err != nil:
 		return acp.ProbeResult{}, &workers.Error{
@@ -218,46 +226,71 @@ func (p *prober) probe(ctx context.Context, in acp.ProbeInput) (acp.ProbeResult,
 // version runs `copilot version` through the launcher and parses its first
 // line, which is "GitHub Copilot CLI X.Y.Z".
 func (p *prober) version(ctx context.Context, dir string) (string, error) {
+	out, err := p.capture(ctx, dir, "version")
+	if err != nil {
+		return "", p.unavailable("Copilot version probe failed", err)
+	}
+	line, _, _ := strings.Cut(strings.TrimSpace(out), "\n")
+	m := versionPattern.FindStringSubmatch(strings.TrimSpace(line))
+	if m == nil {
+		return "", p.unavailable("Copilot version output was not recognized", fmt.Errorf("unexpected version output"))
+	}
+	return m[1], nil
+}
+
+func (p *prober) verifyPrompt(ctx context.Context) (bool, error) {
+	out, err := p.capture(ctx, p.cfg.Home, "--no-auto-update", "--disable-builtin-mcps", "--no-custom-instructions",
+		"--deny-tool=*", "--silent", "--prompt", "Respond with exactly MUNIBOT_AUTH_OK. Do not use any tools.")
+	return strings.TrimSpace(out) == "MUNIBOT_AUTH_OK", err
+}
+
+func (p *prober) capture(ctx context.Context, dir string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	if dir == "" {
 		dir = p.cfg.ProbeDir
 	}
 	proc, err := p.launcher.Start(ctx, workers.LaunchRequest{
-		Executable: p.cfg.Executable, Args: []string{"version"}, WorkingDir: dir, EnvAllowlist: p.env,
+		Executable: p.cfg.Executable, Args: args, WorkingDir: dir, EnvAllowlist: p.env,
 	})
 	if err != nil {
-		return "", p.unavailable("Copilot version probe could not start", err)
+		return "", errors.New("Copilot probe could not start")
 	}
 	_ = proc.Stdin().Close()
-	go func() { _, _ = io.Copy(io.Discard, proc.Stderr()) }()
+	stdout, stderr := proc.Stdout(), proc.Stderr()
+	stderrDone := make(chan struct{})
+	go func() {
+		defer close(stderrDone)
+		_, _ = io.Copy(io.Discard, stderr)
+	}()
 	done := make(chan struct{})
 	var out []byte
 	var readErr error
 	go func() {
 		defer close(done)
-		out, readErr = io.ReadAll(io.LimitReader(proc.Stdout(), maxProbeOutput))
+		out, readErr = io.ReadAll(io.LimitReader(stdout, maxProbeOutput+1))
+		_, _ = io.Copy(io.Discard, stdout)
+		<-stderrDone
 	}()
 	select {
 	case <-done:
 	case <-ctx.Done():
 		_ = proc.Kill()
-		_ = proc.Stdout().Close()
+		_ = stdout.Close()
+		_ = stderr.Close()
 		<-done
 	}
 	waitErr := proc.Wait()
 	if ctx.Err() != nil {
-		return "", p.unavailable("Copilot version probe timed out", ctx.Err())
+		return "", ctx.Err()
 	}
 	if err := errors.Join(readErr, waitErr); err != nil {
-		return "", p.unavailable("Copilot version probe failed", err)
+		return "", errors.New("Copilot probe did not exit successfully")
 	}
-	line, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
-	m := versionPattern.FindStringSubmatch(strings.TrimSpace(line))
-	if m == nil {
-		return "", p.unavailable("Copilot version output was not recognized", fmt.Errorf("unexpected version output"))
+	if len(out) > maxProbeOutput {
+		return "", errors.New("Copilot probe output limit exceeded")
 	}
-	return m[1], nil
+	return string(out), nil
 }
 
 func (p *prober) unavailable(diagnostic string, cause error) error {
