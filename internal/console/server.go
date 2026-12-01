@@ -107,11 +107,17 @@ func (s *Server) Register(m Module) { m.RegisterRoutes(s.router) }
 // Handler returns the full handler, including security middleware.
 func (s *Server) Handler() http.Handler { return s.secure(s.mux) }
 
+// Streaming routes (websocket, terminal) must clear the write and read
+// deadlines for their connection with [http.ResponseController]
+// (SetWriteDeadline / SetReadDeadline with a zero time).
+//
 // Serve serves on l until ctx is canceled, then shuts down gracefully.
 func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 	srv := &http.Server{
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		ErrorLog:          slog.NewLogLogger(s.cfg.Logger.Handler(), slog.LevelWarn),
 	}

@@ -2,9 +2,13 @@ package console
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
+	"os"
+	"path/filepath"
+	"regexp"
 
 	"tailscale.com/client/local"
 	"tailscale.com/tsnet"
@@ -13,14 +17,18 @@ import (
 // DefaultHostname is the tailnet machine name of the console.
 const DefaultHostname = "munibot"
 
-// TailnetConfig configures the embedded Tailscale node. The auth key is read
-// by tsnet from TS_AUTHKEY on first enrollment and is never part of config.
+// TailnetConfig configures the embedded Tailscale node.
 type TailnetConfig struct {
 	// Hostname defaults to [DefaultHostname].
 	Hostname string
 	// StateDir persists the node identity; required.
 	StateDir string
-	Logger   *slog.Logger
+	// AuthKey enrolls the node on first start. When empty, TS_AUTHKEY is
+	// used. It is required unless StateDir already holds an enrolled node;
+	// without it tsnet would print an interactive login URL, so the console
+	// fails closed instead.
+	AuthKey string
+	Logger  *slog.Logger
 }
 
 // Tailnet owns the tsnet server lifecycle.
@@ -28,20 +36,47 @@ type Tailnet struct {
 	srv *tsnet.Server
 }
 
+const stateFile = "tailscaled.state"
+
 // NewTailnet prepares (but does not start) the tsnet node.
 func NewTailnet(cfg TailnetConfig) (*Tailnet, error) {
 	if cfg.StateDir == "" {
-		return nil, fmt.Errorf("console: tailnet state dir is required")
+		return nil, errors.New("console: tailnet state dir is required")
 	}
 	if cfg.Hostname == "" {
 		cfg.Hostname = DefaultHostname
 	}
-	srv := &tsnet.Server{Hostname: cfg.Hostname, Dir: cfg.StateDir}
-	if cfg.Logger != nil {
-		srv.Logf = func(format string, args ...any) { cfg.Logger.Debug(fmt.Sprintf(format, args...)) }
-		srv.UserLogf = func(format string, args ...any) { cfg.Logger.Info(fmt.Sprintf(format, args...)) }
+	if cfg.AuthKey == "" {
+		cfg.AuthKey = os.Getenv("TS_AUTHKEY")
 	}
+	if cfg.AuthKey == "" {
+		if _, err := os.Stat(filepath.Join(cfg.StateDir, stateFile)); err != nil {
+			return nil, errors.New("console: tailnet auth key is required for first start")
+		}
+	}
+	srv := &tsnet.Server{Hostname: cfg.Hostname, Dir: cfg.StateDir, AuthKey: cfg.AuthKey}
+	logf := func(format string, args ...any) {}
+	userLogf := logf
+	if cfg.Logger != nil {
+		logf = func(format string, args ...any) {
+			logFiltered(cfg.Logger, slog.LevelDebug, fmt.Sprintf(format, args...))
+		}
+		userLogf = func(format string, args ...any) {
+			logFiltered(cfg.Logger, slog.LevelInfo, fmt.Sprintf(format, args...))
+		}
+	}
+	srv.Logf, srv.UserLogf = logf, userLogf
 	return &Tailnet{srv: srv}, nil
+}
+
+var sensitiveLog = regexp.MustCompile(`(?i)tskey-|login\.tailscale\.com|authurl|auth url|to authenticate|/a/[0-9a-f]{6,}`)
+
+// logFiltered drops tsnet lines that may carry enrollment URLs or auth keys.
+func logFiltered(l *slog.Logger, level slog.Level, msg string) {
+	if sensitiveLog.MatchString(msg) {
+		return
+	}
+	l.Log(context.Background(), level, msg)
 }
 
 // ListenTLS starts the node and listens for HTTPS on port 443 with a
