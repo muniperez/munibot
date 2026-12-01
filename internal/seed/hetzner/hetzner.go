@@ -1,0 +1,225 @@
+// Package hetzner implements the Hetzner Cloud provider adapter for
+// `munibot seed` as a set of [seed.Stage] values: an SSH key, a firewall, and
+// the server.
+//
+// Every resource is looked up by its planned name and must carry the
+// instance label before the adapter treats it as its own; a same-named
+// resource without it is reported as an operator-action conflict and never
+// adopted, replaced, or deleted. The run label records which run created a
+// resource so journal records can distinguish created from reused resources.
+// Servers are created without user-data: host configuration (and any
+// credentials) never travels through the provider bootstrap channel.
+//
+// The API token is resolved from the plan's declared secret reference with
+// [seed.StageContext.Secret] and is never logged or journaled.
+package hetzner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"regexp"
+	"time"
+
+	"github.com/hetznercloud/hcloud-go/v2/hcloud"
+
+	"github.com/muniperez/munibot/internal/seed"
+)
+
+// ProviderName is the value expected in seed.ProviderTarget.Name.
+const ProviderName = "hetzner"
+
+// TokenPurpose is the default secret purpose holding the Hetzner API token.
+const TokenPurpose = "hetzner_api_token"
+
+// Setting keys read from seed.Inputs.Settings.
+const (
+	SettingServerType   = "server_type"
+	SettingImage        = "image"
+	SettingServerName   = "server_name"
+	SettingSSHPublicKey = "ssh_public_key"
+)
+
+// Stage names.
+const (
+	StageSSHKey   = "hetzner.ssh_key"
+	StageFirewall = "hetzner.firewall"
+	StageServer   = "hetzner.server"
+)
+
+// Output keys recorded by the stages.
+const (
+	OutputSSHKeyID   = "hetzner.ssh_key_id"
+	OutputFirewallID = "hetzner.firewall_id"
+	OutputServerID   = "hetzner.server_id"
+	OutputServerIPv4 = "hetzner.server_ipv4"
+)
+
+// Labels applied to every resource the adapter creates.
+const (
+	LabelInstance = "munibot.dev/instance"
+	LabelRun      = "munibot.dev/run"
+	LabelManaged  = "managed-by"
+	managedValue  = "munibot"
+)
+
+// Config configures the adapter. The zero value talks to the real API.
+type Config struct {
+	// TokenPurpose overrides the secret purpose; defaults to [TokenPurpose].
+	TokenPurpose string
+	// Endpoint overrides the API endpoint (tests only).
+	Endpoint string
+	// HTTPClient overrides the HTTP client.
+	HTTPClient *http.Client
+	// PollInterval is the delay between status and action polls.
+	// Defaults to 3s.
+	PollInterval time.Duration
+	// ServerTimeout bounds waiting for a server to become running.
+	// Defaults to 5m.
+	ServerTimeout time.Duration
+}
+
+type adapter struct {
+	cfg Config
+}
+
+// Stages returns the ordered Hetzner stages: SSH key, firewall, server.
+func Stages(cfg Config) []seed.Stage {
+	if cfg.TokenPurpose == "" {
+		cfg.TokenPurpose = TokenPurpose
+	}
+	if cfg.PollInterval <= 0 {
+		cfg.PollInterval = 3 * time.Second
+	}
+	if cfg.ServerTimeout <= 0 {
+		cfg.ServerTimeout = 5 * time.Minute
+	}
+	a := &adapter{cfg: cfg}
+	return []seed.Stage{&sshKeyStage{a}, &firewallStage{a}, &serverStage{a}}
+}
+
+// names are the deterministic resource names for an instance.
+type names struct {
+	server, firewall, sshKey string
+}
+
+func resolveNames(in seed.Inputs) names {
+	server := in.Settings[SettingServerName]
+	if server == "" {
+		server = "munibot-" + in.InstanceID
+	}
+	return names{server: server, firewall: server + "-fw", sshKey: server + "-ssh"}
+}
+
+var labelValuePattern = regexp.MustCompile(`^(?:[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?)?$`)
+
+// validateInputs returns blocking checks for inputs the adapter cannot use.
+func (a *adapter) validateInputs(in seed.Inputs) []seed.Check {
+	var checks []seed.Check
+	fail := func(name, detail string) {
+		checks = append(checks, seed.Check{Name: name, Status: seed.CheckFailed, Blocking: true, Detail: detail})
+	}
+	if in.Provider.Name != ProviderName {
+		fail("provider", fmt.Sprintf("provider %q is not %q", in.Provider.Name, ProviderName))
+	}
+	if in.Settings[SettingServerType] == "" {
+		fail("server_type", "setting server_type is required")
+	}
+	if in.Settings[SettingImage] == "" {
+		fail("image", "setting image is required")
+	}
+	if in.Provider.Region == "" {
+		fail("location", "provider.region (Hetzner location) is required")
+	}
+	if !labelValuePattern.MatchString(in.InstanceID) || in.InstanceID == "" {
+		fail("instance_id", "instance_id is not a valid Hetzner label value (alphanumerics, '.', '_', '-', max 63)")
+	}
+	if key := in.Settings[SettingSSHPublicKey]; key != "" {
+		if _, err := fingerprint(key); err != nil {
+			fail("ssh_public_key", "setting ssh_public_key is not a valid SSH public key")
+		}
+	}
+	declared := false
+	for _, s := range in.Secrets {
+		declared = declared || s.Purpose == a.cfg.TokenPurpose
+	}
+	if !declared {
+		fail("hetzner_token", fmt.Sprintf("no secret declared for purpose %q", a.cfg.TokenPurpose))
+	}
+	return append(checks, seed.Check{
+		Name: "hetzner_access", Status: seed.CheckUnverifiable,
+		Detail: "planning is offline; token scope, quotas, and name conflicts are checked at apply",
+	})
+}
+
+// client builds an API client from the token declared in the plan.
+func (a *adapter) client(ctx context.Context, sc *seed.StageContext) (*hcloud.Client, error) {
+	tok, err := sc.Secret(ctx, a.cfg.TokenPurpose)
+	if err != nil {
+		return nil, err
+	}
+	if tok.Reveal() == "" {
+		return nil, seed.NeedsOperator(errors.New("hetzner API token is empty"))
+	}
+	opts := []hcloud.ClientOption{
+		hcloud.WithToken(tok.Reveal()),
+		hcloud.WithApplication("munibot-seed", ""),
+		hcloud.WithRetryOpts(hcloud.RetryOpts{MaxRetries: 0}),
+		hcloud.WithPollOpts(hcloud.PollOpts{BackoffFunc: hcloud.ConstantBackoff(a.cfg.PollInterval)}),
+	}
+	if a.cfg.Endpoint != "" {
+		opts = append(opts, hcloud.WithEndpoint(a.cfg.Endpoint))
+	}
+	if a.cfg.HTTPClient != nil {
+		opts = append(opts, hcloud.WithHTTPClient(a.cfg.HTTPClient))
+	}
+	return hcloud.NewClient(opts...), nil
+}
+
+func resourceLabels(instanceID, runID string) map[string]string {
+	return map[string]string{
+		LabelManaged:  managedValue,
+		LabelInstance: instanceID,
+		LabelRun:      runID,
+	}
+}
+
+func isOwned(labels map[string]string, instanceID string) bool {
+	return instanceID != "" && labels[LabelInstance] == instanceID
+}
+
+func createdByRun(labels map[string]string, runID string) bool {
+	return labels[LabelRun] == runID
+}
+
+func conflict(kind, name string) error {
+	return seed.NeedsOperator(fmt.Errorf("hetzner %s %q already exists but is not labeled for this MuniBot instance; rename or remove it, or choose another name", kind, name))
+}
+
+// classify maps provider errors to seed failure classes. mutation marks
+// create/update calls whose outcome is unknown after a lost response.
+func classify(op string, err error, mutation bool) error {
+	if err == nil {
+		return nil
+	}
+	err = fmt.Errorf("%s: %w", op, err)
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	switch {
+	case hcloud.IsError(err, hcloud.ErrorCodeUnauthorized, hcloud.ErrorCodeForbidden,
+		hcloud.ErrorCodeInvalidInput, hcloud.ErrorCodeInvalidServerType,
+		hcloud.ErrorCodeResourceLimitExceeded, hcloud.ErrorCodePlacementError,
+		hcloud.ErrorCodeProtected, hcloud.ErrorCodeJSONError):
+		return seed.NeedsOperator(err)
+	case hcloud.IsError(err, hcloud.ErrorCodeRateLimitExceeded, hcloud.ErrorCodeLocked,
+		hcloud.ErrorCodeConflict, hcloud.ErrorCodeMaintenance, hcloud.ErrorCodeResourceUnavailable):
+		return seed.Transient(err)
+	case mutation:
+		// Uniqueness errors, 5xx, and network failures may follow a create
+		// that took effect; Check reconciles by name before any retry.
+		return seed.Uncertain(err)
+	}
+	return seed.Transient(err)
+}
