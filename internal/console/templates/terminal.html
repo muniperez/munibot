@@ -1,0 +1,5 @@
+{{define "title"}}Provider login{{end}}
+{{define "content"}}<h1>Provider login</h1>
+<p class="muted">Run a provider CLI's own login command in its isolated account home. Sessions time out and end when you close the page.</p>
+{{if .Data}}<ul>{{range .Data}}<li><a href="/terminal/{{.ID}}">{{if .Label}}{{.Label}}{{else}}{{.ID}}{{end}}</a> <span class="muted">{{.Provider}}</span></li>{{end}}</ul>
+{{else}}<p>No provider accounts are configured.</p>{{end}}{{end}}
