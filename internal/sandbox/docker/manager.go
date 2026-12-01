@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -23,6 +24,9 @@ type Manager struct {
 	opts    Options
 	res     resolved
 	proxyMu sync.Mutex
+	// hostAddrs lists the host's interface addresses for the egress proxy
+	// to refuse; tests replace it.
+	hostAddrs func() ([]netip.Addr, error)
 }
 
 var _ ports.SandboxManager = (*Manager)(nil)
@@ -36,7 +40,7 @@ func NewManager(engine Engine, opts Options) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Manager{engine: engine, opts: o, res: res}, nil
+	return &Manager{engine: engine, opts: o, res: res, hostAddrs: interfaceAddrs}, nil
 }
 
 func newSuffix() string { return uuid.NewString() }

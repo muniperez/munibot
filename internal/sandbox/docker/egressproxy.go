@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
 	"slices"
@@ -34,6 +35,9 @@ var (
 	// probeTimeout bounds the readiness probe; a variable for tests.
 	probeTimeout = 15 * time.Second
 	probePoll    = 100 * time.Millisecond
+	// attachAttempts and attachBackoff bound retries of proxy attachment.
+	attachAttempts = 3
+	attachBackoff  = 200 * time.Millisecond
 )
 
 // egressProxyName is this instance's managed proxy container name.
@@ -65,13 +69,30 @@ func (m *Manager) CheckEgress(ctx context.Context) error {
 		}
 		return engineErr("inspect egress proxy image", err)
 	}
-	_, err := m.outboundDeny(ctx)
+	_, err := m.proxyDeny(ctx)
 	return err
 }
 
-// outboundDeny returns the outbound network's gateway addresses, which are
-// the Docker host's own addresses on it, for the proxy to refuse.
-func (m *Manager) outboundDeny(ctx context.Context) ([]string, error) {
+// interfaceAddrs returns the addresses of this host's network interfaces.
+func interfaceAddrs() ([]netip.Addr, error) {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, err
+	}
+	var out []netip.Addr
+	for _, a := range addrs {
+		if p, err := netip.ParsePrefix(a.String()); err == nil {
+			out = append(out, p.Addr())
+		}
+	}
+	return out, nil
+}
+
+// proxyDeny returns the addresses the proxy must refuse beyond its built-in
+// policy: the outbound network's gateways, which are the Docker host's own
+// addresses on it, and the host's interface addresses (MuniBot runs on the
+// Docker host). Loopback and link-local addresses are refused anyway.
+func (m *Manager) proxyDeny(ctx context.Context) ([]string, error) {
 	n := m.opts.Egress.OutboundNetwork
 	res, err := m.engine.NetworkInspect(ctx, n, client.NetworkInspectOptions{})
 	if err != nil {
@@ -87,6 +108,16 @@ func (m *Manager) outboundDeny(ctx context.Context) ([]string, error) {
 	for _, c := range res.Network.IPAM.Config {
 		if c.Gateway.IsValid() {
 			deny = append(deny, c.Gateway.Unmap().String())
+		}
+	}
+	host, err := m.hostAddrs()
+	if err != nil {
+		return nil, fmt.Errorf("list host addresses for the egress proxy: %w", errors.Join(err, domain.ErrUnavailable))
+	}
+	for _, a := range host {
+		a = a.Unmap().WithZone("")
+		if a.IsValid() && !a.IsLoopback() && !a.IsLinkLocalUnicast() && !a.IsUnspecified() {
+			deny = append(deny, a.String())
 		}
 	}
 	slices.Sort(deny)
@@ -126,6 +157,7 @@ func (m *Manager) prepareEgressNetwork(ctx context.Context, netName string) (err
 	if err != nil {
 		return err
 	}
+	m.reconcileProxyLocked(ctx, proxyID, netName)
 	if err := m.attachProxy(ctx, proxyID, netName); err != nil {
 		return err
 	}
@@ -194,15 +226,30 @@ func (m *Manager) pruneEgressNetworks(ctx context.Context) {
 	}
 }
 
+// attachProxy connects the proxy to netName under the proxy alias, retrying
+// transient failures. Already being attached is success.
 func (m *Manager) attachProxy(ctx context.Context, proxyID, netName string) error {
 	alias, _ := m.proxyAlias()
-	_, err := m.engine.NetworkConnect(ctx, netName, client.NetworkConnectOptions{
-		Container: proxyID, EndpointConfig: &network.EndpointSettings{Aliases: []string{alias}},
-	})
-	if err != nil && !cerrdefs.IsConflict(err) && !cerrdefs.IsPermissionDenied(err) {
-		return engineErr("connect egress proxy to the sandbox network", err)
+	var err error
+	for attempt := range attachAttempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return engineErr("connect egress proxy to the sandbox network", errors.Join(err, ctx.Err()))
+			case <-time.After(time.Duration(attempt) * attachBackoff):
+			}
+		}
+		_, err = m.engine.NetworkConnect(ctx, netName, client.NetworkConnectOptions{
+			Container: proxyID, EndpointConfig: &network.EndpointSettings{Aliases: []string{alias}},
+		})
+		if err == nil || cerrdefs.IsConflict(err) || cerrdefs.IsPermissionDenied(err) {
+			return nil
+		}
+		if cerrdefs.IsNotFound(err) {
+			break
+		}
 	}
-	return nil
+	return engineErr("connect egress proxy to the sandbox network", err)
 }
 
 // verifyEgressNetwork checks that netName is internal with only the proxy
@@ -295,9 +342,8 @@ func (m *Manager) probeEgress(ctx context.Context, img, netName string) error {
 // ensureEgressProxyLocked makes sure this instance's egress proxy is
 // running with the current configuration, (re)creating it when it is
 // missing, stopped, or was created from a different image or configuration.
-// A recreated proxy is reattached to every existing sandbox egress network,
-// so running sandboxes regain egress. It is on the outbound network for
-// upstream access, refuses the outbound gateways, and is not labeled as a
+// It is on the outbound network for
+// upstream access, refuses the host's addresses, and is not labeled as a
 // sandbox, so reconciliation never lists or removes it. It returns the proxy
 // container and image IDs. Callers hold proxyMu.
 func (m *Manager) ensureEgressProxyLocked(ctx context.Context) (string, string, error) {
@@ -309,7 +355,7 @@ func (m *Manager) ensureEgressProxyLocked(ctx context.Context) (string, string, 
 		}
 		return "", "", engineErr("inspect egress proxy image", err)
 	}
-	deny, err := m.outboundDeny(ctx)
+	deny, err := m.proxyDeny(ctx)
 	if err != nil {
 		return "", "", err
 	}
@@ -377,16 +423,38 @@ func (m *Manager) ensureEgressProxyLocked(ctx context.Context) (string, string, 
 		return "", "", engineErr("start egress proxy", err)
 	}
 	m.opts.Logger.Info("egress proxy started", "container", created.ID, "alias", alias,
-		"allowed_hosts", e.AllowedHosts, "denied_gateways", deny)
-	// Reattach to networks of sandboxes that outlived the previous proxy.
-	if nets, err := m.egressNetworks(ctx); err != nil {
+		"allowed_hosts", e.AllowedHosts, "denied_addresses", deny)
+	return created.ID, img.ID, nil
+}
+
+// reconcileProxyLocked attaches the proxy to every existing sandbox egress
+// network it is missing from, such as after the proxy was replaced or an
+// earlier attachment failed, so running sandboxes regain egress. It runs on
+// every allowlist create, which retries failures; skip is the network being
+// prepared, whose attachment the caller verifies. Callers hold proxyMu.
+func (m *Manager) reconcileProxyLocked(ctx context.Context, proxyID, skip string) {
+	nets, err := m.egressNetworks(ctx)
+	if err != nil {
 		m.opts.Logger.Warn("list egress networks to reattach the proxy", "error", err)
-	} else {
-		for _, n := range nets {
-			if err := m.attachProxy(ctx, created.ID, n.Name); err != nil {
-				m.opts.Logger.Warn("reattach egress proxy", "network", n.Name, "error", err)
-			}
+		return
+	}
+	res, err := m.engine.ContainerInspect(ctx, proxyID, client.ContainerInspectOptions{})
+	if err != nil {
+		m.opts.Logger.Warn("inspect egress proxy to reattach it", "error", err)
+		return
+	}
+	var attached map[string]*network.EndpointSettings
+	if res.Container.NetworkSettings != nil {
+		attached = res.Container.NetworkSettings.Networks
+	}
+	for _, n := range nets {
+		if n.Name == skip || attached[n.Name] != nil {
+			continue
+		}
+		if err := m.attachProxy(ctx, proxyID, n.Name); err != nil {
+			m.opts.Logger.Warn("reattach egress proxy", "network", n.Name, "error", err)
+		} else {
+			m.opts.Logger.Info("reattached egress proxy", "network", n.Name)
 		}
 	}
-	return created.ID, img.ID, nil
 }

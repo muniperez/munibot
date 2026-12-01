@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -66,7 +67,15 @@ func newTestManager(t *testing.T, engine Engine, opts Options) *Manager {
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.hostAddrs = testHostAddrs
 	return m
+}
+
+// testHostAddrs stands in for the host's interfaces: loopback and
+// link-local entries are dropped from the proxy's deny list.
+func testHostAddrs() ([]netip.Addr, error) {
+	return []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("192.0.2.10"),
+		netip.MustParseAddr("fe80::1%eth0"), netip.MustParseAddr("2001:db8::5")}, nil
 }
 
 func TestBuildCreateIsHardened(t *testing.T) {

@@ -68,8 +68,10 @@ exec with stdio attached (no shell, no TTY). Build the engine with
   dropped, and memory/PID/CPU limits. It is labeled `io.munibot.egress-proxy`
   (not `io.munibot.managed`), so reconciliation never lists or removes it,
   and `io.munibot.egress-config` records a hash of its image ID and
-  configuration: a missing, stopped, or outdated proxy is replaced and the
-  replacement is reattached to every existing sandbox network. A container
+  configuration: a missing, stopped, or outdated proxy is replaced. On
+  every allowlist create, the proxy (new or reused) is reattached to any
+  existing sandbox network it is missing from; attachment is retried, and
+  the new sandbox fails closed if its own attachment can't be verified. A container
   with that name that lacks this instance's label is never touched
   (`ErrFailedPrecondition`). `CheckEgress` reports a missing image or
   outbound network at startup.
@@ -80,7 +82,8 @@ exec with stdio attached (no shell, no TTY). Build the engine with
   ClientHello whose SNI equals the CONNECT host (none for a listed IP).
   Each dial resolves once and connects to the vetted address, refusing
   loopback, link-local (incl. metadata), multicast, unspecified, the
-  outbound network's gateways (`--deny`), and private, CGNAT/tailnet, or
+  outbound network's gateways and the host's interface addresses
+  (`--deny`, from `net.InterfaceAddrs` when the proxy is (re)created), and private, CGNAT/tailnet, or
   other non-public addresses. Each denial is logged with the client
   address, destination host:port, and SNI only. A sandbox's `AllowedHosts`
   (recorded as the `io.munibot.allowed-hosts` label) must be a subset of

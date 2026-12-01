@@ -30,6 +30,7 @@ type netEngine struct {
 	imageMissing bool
 	probeExit    int
 	noAlias      bool
+	connectErrs  int                                   // fail this many upcoming NetworkConnect calls
 	containers   map[string]*container.InspectResponse // by name
 	networks     map[string]*network.Inspect
 	netCreates   map[string]client.NetworkCreateOptions
@@ -117,6 +118,10 @@ func (e *netEngine) NetworkRemove(_ context.Context, n string, _ client.NetworkR
 func (e *netEngine) NetworkConnect(_ context.Context, n string, o client.NetworkConnectOptions) (client.NetworkConnectResult, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.connectErrs > 0 {
+		e.connectErrs--
+		return client.NetworkConnectResult{}, errors.New("engine hiccup")
+	}
 	c, nw := e.find(o.Container), e.networks[n]
 	if c == nil || nw == nil {
 		return client.NetworkConnectResult{}, cerrdefs.ErrNotFound
@@ -271,7 +276,7 @@ func TestAllowlistSandboxGetsPrivateEgressNetwork(t *testing.T) {
 	if p.Name != "munibot-i1-egress-proxy" || p.Config.Image != "sha256:proxyimg" {
 		t.Fatalf("proxy name = %q image = %q", p.Name, p.Config.Image)
 	}
-	if want := []string{"--listen", ":3128", "--allow", "api.example.com,*.example.org", "--deny", "172.17.0.1,fd00::1"}; !slices.Equal(p.Config.Cmd, want) {
+	if want := []string{"--listen", ":3128", "--allow", "api.example.com,*.example.org", "--deny", "172.17.0.1,192.0.2.10,2001:db8::5,fd00::1"}; !slices.Equal(p.Config.Cmd, want) {
 		t.Fatalf("proxy cmd = %v, want %v", p.Config.Cmd, want)
 	}
 	if p.Config.Labels[LabelManaged] != "" || p.Config.Labels[LabelEgressProxy] != "i1" {
@@ -353,7 +358,49 @@ func TestEgressProxyRecreateReattachesNetworks(t *testing.T) {
 	}
 }
 
+func TestEgressProxyReattachmentIsRetried(t *testing.T) {
+	attachBackoff = time.Millisecond
+	root := realDir(t)
+	e := newNetEngine()
+	m := newTestManager(t, e, Options{Instance: "i1", WorktreeRoot: root, Egress: testEgress})
+	ctx := context.Background()
+	sb, err := m.CreateSandbox(ctx, allowlistSpec(t, root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := e.find(sb.ID).Config.Labels[LabelEgressNetwork]
+
+	// The proxy is replaced and every attempt to reattach it to the old
+	// sandbox's network fails; the new sandbox still gets a verified proxy.
+	e.proxy().State = &container.State{Status: container.StateExited}
+	e.connectErrs = attachAttempts
+	if _, err := m.CreateSandbox(ctx, allowlistSpec(t, root)); err != nil {
+		t.Fatal(err)
+	}
+	if e.proxy().NetworkSettings.Networks[old] != nil {
+		t.Fatal("reattachment unexpectedly succeeded")
+	}
+
+	// The proxy is reused next time, and the missing attachment is retried.
+	if _, err := m.CreateSandbox(ctx, allowlistSpec(t, root)); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.proxyCreates()) != 2 {
+		t.Fatalf("proxy creates = %d, want reuse", len(e.proxyCreates()))
+	}
+	if ep := e.proxy().NetworkSettings.Networks[old]; ep == nil || !slices.Contains(ep.Aliases, "egress-proxy") {
+		t.Fatalf("reused proxy not reattached to %q", old)
+	}
+
+	// A transient failure on the new sandbox's own network is retried.
+	e.connectErrs = attachAttempts - 1
+	if _, err := m.CreateSandbox(ctx, allowlistSpec(t, root)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestAllowlistSandboxFailsClosed(t *testing.T) {
+	attachBackoff = time.Millisecond
 	root := realDir(t)
 	for name, tc := range map[string]struct {
 		setup func(*netEngine)
@@ -367,11 +414,17 @@ func TestAllowlistSandboxFailsClosed(t *testing.T) {
 				State: &container.State{Running: true}, NetworkSettings: &container.NetworkSettings{Networks: map[string]*network.EndpointSettings{}}}
 		}, domain.ErrFailedPrecondition},
 		"internal outbound": {func(e *netEngine) { e.networks["bridge"].Internal = true }, domain.ErrFailedPrecondition},
+		"attach fails":      {func(e *netEngine) { e.connectErrs = attachAttempts }, domain.ErrUnavailable},
+		"host addresses":    {nil, domain.ErrUnavailable},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newNetEngine()
-			tc.setup(e)
 			m := newTestManager(t, e, Options{Instance: "i1", WorktreeRoot: root, Egress: testEgress})
+			if tc.setup != nil {
+				tc.setup(e)
+			} else {
+				m.hostAddrs = func() ([]netip.Addr, error) { return nil, errors.New("no interfaces") }
+			}
 			if _, err := m.CreateSandbox(context.Background(), allowlistSpec(t, root)); !errors.Is(err, tc.want) {
 				t.Fatalf("err = %v, want %v", err, tc.want)
 			}

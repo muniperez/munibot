@@ -138,6 +138,20 @@ func TestDockerEgressAllowlist(t *testing.T) {
 	root := realDir(t)
 	proxyHost := "egress-proxy-" + sfx
 	allowed := []string{"allowed.test:8080", "allowed.test:8443", "169.254.169.254:80", outGW + ":" + hostPort}
+	// One of the host's own interface addresses, where the host-network
+	// listener is reachable on Linux.
+	var hostIP string
+	addrs, err := interfaceAddrs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range addrs {
+		if a.Is4() && !a.IsLoopback() && !a.IsLinkLocalUnicast() && a.String() != outGW {
+			hostIP = a.String()
+			allowed = append(allowed, hostIP+":"+hostPort)
+			break
+		}
+	}
 	m, err := NewManager(engine, Options{
 		WorktreeRoot: root, Instance: "test-" + sfx, Keepalive: []string{"sleep", "3600"},
 		Egress: Egress{
@@ -184,11 +198,15 @@ func TestDockerEgressAllowlist(t *testing.T) {
 	if got := connect(sb.ID, "allowed.test:8080"); !strings.Contains(got, " 200") {
 		t.Fatalf("CONNECT allowlisted host = %q, want 200", got)
 	}
-	for _, target := range []string{
+	refused := []string{
 		"denied.test:8080", upIP + ":8080", "allowed.test:9090",
 		"169.254.169.254:80",   // cloud metadata, even when allowlisted
 		outGW + ":" + hostPort, // Docker host gateway, even when allowlisted
-	} {
+	}
+	if hostIP != "" {
+		refused = append(refused, hostIP+":"+hostPort) // host interface, even when allowlisted
+	}
+	for _, target := range refused {
 		if got := connect(sb.ID, target); !strings.Contains(got, " 403") {
 			t.Errorf("CONNECT %s = %q, want 403", target, got)
 		}
