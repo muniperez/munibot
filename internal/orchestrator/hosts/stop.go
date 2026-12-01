@@ -108,7 +108,10 @@ func (s sessionStopper) ConfirmStopped(ctx context.Context, run domain.Run) erro
 	// during the scan must not read as quiescent: snapshot the registry
 	// before the first scan and recheck after the last.
 	track := s.h.d.Intents != nil
-	_, begun := s.h.launchState(run.WorkspaceID, run.JobID)
+	startInflight, begun := s.h.launchState(run.WorkspaceID, run.JobID)
+	if track && startInflight > 0 {
+		return errLaunchUnsettled("a sandbox creation is in flight")
+	}
 	if err := s.h.stopAll(ctx, match); err != nil {
 		return err
 	}

@@ -1118,3 +1118,15 @@ func (s *scanHookBoxes) ListSandboxes(ctx context.Context) ([]ports.Sandbox, err
 	}
 	return out, err
 }
+
+func TestSessionStopperRetriesWhenALaunchIsAlreadyActive(t *testing.T) {
+	f := newFixture(t, domain.JobValidating)
+	f.h.d.Intents = &memIntents{m: map[uuid.UUID]LaunchIntent{}}
+	end := f.h.launching(f.job.WorkspaceID, f.job.ID)
+	run := domain.Run{ID: ports.NewID[domain.RunID](f.ids), Ownership: f.job.Ownership, JobID: f.job.ID}
+	if err := f.h.Sessions().ConfirmStopped(f.ctx, run); domain.CodeOf(err) != "launch_unsettled" {
+		t.Fatalf("ConfirmStopped = %v, want launch_unsettled", err)
+	}
+	end()
+	f.must(f.h.Sessions().ConfirmStopped(f.ctx, run))
+}
