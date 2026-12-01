@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -71,7 +72,8 @@ type Config struct {
 	Launcher workers.Launcher
 	// SessionIDKey seals native session IDs so references survive restarts.
 	SessionIDKey []byte
-	// Models lists the operator-configured models this account may run.
+	// Models lists the operator-configured models this account may run. A
+	// session's model is passed to the CLI as --model.
 	Models []workers.ModelCapability
 	// StartupTimeout, CancelGrace and PermissionTimeout override the ACP
 	// adapter defaults when positive.
@@ -103,6 +105,11 @@ func New(cfg Config) (*acp.Worker, error) {
 	if len(cfg.EnvAllowlist) > 0 {
 		env = append([]string(nil), cfg.EnvAllowlist...)
 	}
+	for _, m := range cfg.Models {
+		if !modelPattern.MatchString(m.ID) {
+			return nil, fail("invalid Gemini model identifier")
+		}
+	}
 	launcher := cfg.Launcher
 	if launcher == nil {
 		launcher = workers.LocalLauncher{}
@@ -112,6 +119,7 @@ func New(cfg Config) (*acp.Worker, error) {
 		CredentialRef: cfg.CredentialRef,
 		Executable:    cfg.Executable,
 		Args:          slices.Clone(launchArgs),
+		RequestArgs:   requestArgs,
 		EnvAllowlist:  env,
 		ProbeDir:      cfg.ProbeDir,
 		Launcher:      homeLauncher{next: launcher, executable: cfg.Executable, home: cfg.ProviderHome},
@@ -132,6 +140,23 @@ func New(cfg Config) (*acp.Worker, error) {
 		ControlLimits:     "--approval-mode is fixed to default. Permission mediation, --sandbox behavior and their interaction with MuniBot policy are unverified on the pinned build.",
 		Logger:            cfg.Logger,
 	})
+}
+
+var modelPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$`)
+
+// requestArgs applies the session's model with the documented --model flag.
+// No model keeps the CLI default.
+func requestArgs(req workers.StartRequest) ([]string, error) {
+	if req.Model == "" {
+		return nil, nil
+	}
+	if !modelPattern.MatchString(req.Model) {
+		return nil, &workers.Error{
+			Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderGemini,
+			Transport: Transport, Diagnostic: "invalid Gemini model identifier",
+		}
+	}
+	return []string{"--model", req.Model}, nil
 }
 
 // homeLauncher starts the pinned CLI with HOME set to the account's provider

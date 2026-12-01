@@ -46,8 +46,18 @@ type Config struct {
 	// Home is the account's isolated CODEX_HOME. When set, every probe and
 	// session runs with CODEX_HOME=Home (through env(1)) and the variable is
 	// never taken from the launcher's environment.
-	Home   string
-	Logger *slog.Logger
+	Home string
+	// Verification records the operator's attestation of a live smoke run of
+	// CLIVersion with this adapter. While zero, the registry will not select
+	// this worker.
+	Verification Verification
+	Logger       *slog.Logger
+}
+
+// Verification is the evidence from a live smoke run of an exact CLI release.
+type Verification struct {
+	At          time.Time
+	TestedRange string
 }
 
 // New configures a Codex headless worker. The version and authentication probe
@@ -145,6 +155,8 @@ func New(cfg Config) (*headless.Worker, error) {
 		ControlLimits:     "Non-interactive mode does not mediate permission requests; execution uses the workspace-write sandbox and never approval.",
 		ResumeNote:        resumeNote(cfg.SessionIDKey),
 		AdapterVersion:    adapterVersion,
+		TestedRange:       cfg.Verification.TestedRange,
+		VerifiedAt:        cfg.Verification.At,
 		CancellationBound: 2 * time.Second,
 		Logger:            cfg.Logger,
 	})

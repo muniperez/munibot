@@ -143,6 +143,7 @@ func (a accountWorker) build(launch workers.Launcher, log *slog.Logger) (workers
 	case "codex":
 		return asWorker(codex.New(codex.Config{
 			Executable: a.executable, CLIVersion: a.Version, CredentialRef: ref, Home: a.home, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log,
+			Verification: codex.Verification{At: a.verifiedAt, TestedRange: a.Version},
 		}))
 	case "copilot":
 		return asWorker(copilot.New(copilot.Config{Executable: a.executable, CredentialRef: ref, Home: a.home, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log}))
@@ -152,9 +153,15 @@ func (a accountWorker) build(launch workers.Launcher, log *slog.Logger) (workers
 			Verification: acp.Verification{CLIVersions: nonEmpty(a.Version), TestedRange: a.Version, At: a.verifiedAt},
 		}))
 	case "grok":
-		return asWorker(grok.New(grok.Config{Executable: a.executable, CLIVersion: a.Version, CredentialRef: ref, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log}))
+		return asWorker(grok.New(grok.Config{
+			Executable: a.executable, CLIVersion: a.Version, CredentialRef: ref, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log,
+			Verification: grok.Verification{At: a.verifiedAt, TestedRange: a.Version},
+		}))
 	case "muse":
-		return asWorker(muse.New(muse.Config{Executable: a.executable, CLIVersion: a.Version, CredentialRef: ref, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log}))
+		return asWorker(muse.New(muse.Config{
+			Executable: a.executable, CLIVersion: a.Version, CredentialRef: ref, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log,
+			Verification: muse.Verification{At: a.verifiedAt, TestedRange: a.Version},
+		}))
 	}
 	return nil, fmt.Errorf("provider %q is not supported by munibot serve", a.Provider)
 }

@@ -47,7 +47,7 @@ after its JSONL schema is verified against a pinned build.
 | Auth status command | **Unverified.** Official docs describe no status command. A third-party page mentions `gemini auth status`, which is not an official source. | The probe cannot positively confirm sign-in. `AuthCheck` is nil by default, so authentication is Unknown and sessions fail with `auth_required`. |
 | Subscription vs metered billing for each sign-in mode, and for ACP runs | **Unverified** | Nothing is inferred. Subscription billing is not claimed. |
 | `GEMINI_API_KEY` in the allowlist | Routes to metered API billing if used | The default allowlist is `PATH` only. Add API key variables only for an intentionally metered route. |
-| ACP session model selection | `unstable_setSessionModel` is documented, but the mapping to MuniBot model IDs is unverified | No models are verified, so requests with a model are refused. |
+| ACP session model selection | `unstable_setSessionModel` is documented, but the mapping to MuniBot model IDs is unverified | Not used. Only models listed in `Config.Models` (from configured routes) are accepted, and the session's model is passed as `--model <id>` when the ACP process starts. Without `Models`, requests with a model are refused. |
 | Permission requests and pause in ACP | Unverified. Reported as `Unknown` on purpose. Policy that requires mediation fails closed. | The ACP adapter still pauses on permission requests, but MuniBot does not treat that as verified. |
 | Approval mode and sandbox under ACP | `--approval-mode default` is forced. Its ACP behavior and `--sandbox` are unverified. | Recorded as `ControlLimits`. |
 | Cancellation completion bound | Unverified | Uses the ACP adapter's cancel grace and teardown defaults. |

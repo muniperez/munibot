@@ -310,6 +310,29 @@ func TestConfiguredModelsRemainNonAuthoritativeWithoutLiveVerification(t *testin
 	}
 }
 
+func TestAttestedCodexIsSelectableByConfiguredModel(t *testing.T) {
+	at := time.Date(2026, 2, 3, 0, 0, 0, 0, time.UTC)
+	worker, err := New(Config{
+		Executable: "/synthetic/codex", CLIVersion: VerifiedCLIVersion, CredentialRef: testCredential,
+		Launcher:     &fakeLauncher{version: "codex-cli " + VerifiedCLIVersion, loginOutput: "Logged in using ChatGPT"},
+		Models:       []workers.ModelCapability{{ID: "gpt-5.5"}},
+		Verification: Verification{At: at, TestedRange: VerifiedCLIVersion},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry, err := workers.NewRegistry(workers.Registration{Transport: Transport, Worker: worker})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sel, err := registry.Select(context.Background(), workers.SelectionRequest{
+		Provider: workers.ProviderCodex, Model: "gpt-5.5", Headless: Transport, CredentialRef: testCredential,
+	})
+	if err != nil || sel.Model != "gpt-5.5" || !sel.Capabilities.Verification.At.Equal(at) {
+		t.Fatalf("selection = %+v, %v", sel, err)
+	}
+}
+
 func TestFailedTurnsUseDefaultClassification(t *testing.T) {
 	tests := []struct {
 		name string

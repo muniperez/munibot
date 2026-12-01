@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/muniperez/munibot/internal/workers"
 	"github.com/muniperez/munibot/internal/workers/headless"
@@ -34,9 +35,19 @@ type Config struct {
 	ProbeDir      string
 	// Models lists the operator-configured models this account may run,
 	// reported as non-authoritative capabilities.
-	Models       []workers.ModelCapability
+	Models []workers.ModelCapability
+	// Verification records the operator's attestation of a live smoke run of
+	// CLIVersion with this adapter. While zero, the registry will not select
+	// this worker.
+	Verification Verification
 	EnvAllowlist []string
 	Logger       *slog.Logger
+}
+
+// Verification is the evidence from a live smoke run of an exact CLI release.
+type Verification struct {
+	At          time.Time
+	TestedRange string
 }
 
 // New configures a Muse headless worker. Muse's documented command shape is
@@ -95,7 +106,9 @@ func New(cfg Config) (*headless.Worker, error) {
 		AdapterVersion: adapterVersion,
 		// Verification intentionally remains empty until a pinned CLI build is
 		// tested. The registry therefore cannot select this provider by default.
-		Logger: cfg.Logger,
+		Logger:      cfg.Logger,
+		TestedRange: cfg.Verification.TestedRange,
+		VerifiedAt:  cfg.Verification.At,
 	})
 }
 
