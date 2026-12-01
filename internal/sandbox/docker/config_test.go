@@ -204,7 +204,8 @@ func TestBuildCreateAllowlistUsesEgressNetwork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.HostConfig.NetworkMode != "munibot-egress" || got.Config.NetworkDisabled {
+	if n := string(got.HostConfig.NetworkMode); n != got.Config.Labels[LabelEgressNetwork] ||
+		n != "munibot-egress-"+strings.TrimPrefix(got.Name, "munibot-") || got.Config.NetworkDisabled {
 		t.Fatalf("network = %q", got.HostConfig.NetworkMode)
 	}
 	if got.Config.Labels[LabelAllowedHosts] != "github.com,*.npmjs.org:443" || !slices.Contains(got.Config.Env, "HTTPS_PROXY=http://proxy:3128") {
@@ -217,25 +218,6 @@ func TestBuildCreateAllowlistUsesEgressNetwork(t *testing.T) {
 	spec.AllowedHosts = []string{"evil.com"}
 	if _, err := m.buildCreate(spec); !errors.Is(err, domain.ErrFailedPrecondition) {
 		t.Fatalf("host outside the proxy allowlist err = %v", err)
-	}
-}
-
-func TestCreateSandboxRequiresInternalEgressNetwork(t *testing.T) {
-	root := realDir(t)
-	spec := ports.SandboxSpec{Owner: testOwner(), Image: testImageRef, WorktreePath: subdir(t, root, "w"), Network: ports.NetworkAllowlist}
-	for _, tc := range []struct {
-		name     string
-		internal bool
-		want     error
-	}{{"bridged network", false, domain.ErrFailedPrecondition}, {"internal network", true, nil}} {
-		t.Run(tc.name, func(t *testing.T) {
-			e := &createEngine{internal: tc.internal}
-			m := newTestManager(t, e, Options{WorktreeRoot: root, Egress: Egress{Network: "egress", ProxyURL: "http://proxy:3128"}})
-			_, err := m.CreateSandbox(context.Background(), spec)
-			if !errors.Is(err, tc.want) || (tc.want == nil) != e.created || e.created != (e.proxies == 1) {
-				t.Fatalf("err = %v created = %v proxies = %d", err, e.created, e.proxies)
-			}
-		})
 	}
 }
 

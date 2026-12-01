@@ -3,118 +3,407 @@ package docker
 import (
 	"context"
 	"errors"
+	"maps"
+	"net/netip"
 	"slices"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/image"
+	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
 
 	"github.com/muniperez/munibot/internal/domain"
+	"github.com/muniperez/munibot/internal/ports"
 )
 
-// proxyEngine fakes the engine calls made by ensureEgressProxy, keeping the
-// single proxy container it created.
-type proxyEngine struct {
+// netEngine is a small stateful Docker fake covering the egress path:
+// networks, the proxy, the readiness probe, and sandbox containers.
+type netEngine struct {
 	Engine
+	mu           sync.Mutex
 	imageMissing bool
-	existing     *container.InspectResponse
+	probeExit    int
+	noAlias      bool
+	containers   map[string]*container.InspectResponse // by name
+	networks     map[string]*network.Inspect
+	netCreates   map[string]client.NetworkCreateOptions
 	creates      []client.ContainerCreateOptions
-	connects     []client.NetworkConnectOptions
-	connectNet   string
-	removed      int
+	proxyRemoved int
+	nextID       int
 }
 
-func (e *proxyEngine) ImageInspect(context.Context, string, ...client.ImageInspectOption) (client.ImageInspectResult, error) {
+func newNetEngine() *netEngine {
+	e := &netEngine{containers: map[string]*container.InspectResponse{}, networks: map[string]*network.Inspect{}, netCreates: map[string]client.NetworkCreateOptions{}}
+	e.networks["bridge"] = &network.Inspect{Network: network.Network{Name: "bridge", ID: "bridge", IPAM: network.IPAM{Config: []network.IPAMConfig{
+		{Gateway: netip.MustParseAddr("172.17.0.1")}, {Gateway: netip.MustParseAddr("fd00::1")},
+	}}}, Containers: map[string]network.EndpointResource{}}
+	return e
+}
+
+func (e *netEngine) find(ref string) *container.InspectResponse {
+	if c, ok := e.containers[ref]; ok {
+		return c
+	}
+	for _, c := range e.containers {
+		if c.ID == ref {
+			return c
+		}
+	}
+	return nil
+}
+
+func (e *netEngine) ImageInspect(context.Context, string, ...client.ImageInspectOption) (client.ImageInspectResult, error) {
 	if e.imageMissing {
 		return client.ImageInspectResult{}, cerrdefs.ErrNotFound
 	}
 	return client.ImageInspectResult{InspectResponse: image.InspectResponse{ID: "sha256:proxyimg"}}, nil
 }
 
-func (e *proxyEngine) ContainerInspect(context.Context, string, client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
-	if e.existing == nil {
-		return client.ContainerInspectResult{}, cerrdefs.ErrNotFound
+func (e *netEngine) NetworkInspect(_ context.Context, n string, _ client.NetworkInspectOptions) (client.NetworkInspectResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, nw := range e.networks {
+		if nw.Name == n || nw.ID == n {
+			cp := *nw
+			cp.Containers = maps.Clone(nw.Containers)
+			return client.NetworkInspectResult{Network: cp}, nil
+		}
 	}
-	return client.ContainerInspectResult{Container: *e.existing}, nil
+	return client.NetworkInspectResult{}, cerrdefs.ErrNotFound
 }
 
-func (e *proxyEngine) ContainerCreate(_ context.Context, o client.ContainerCreateOptions) (client.ContainerCreateResult, error) {
-	e.creates = append(e.creates, o)
-	e.existing = &container.InspectResponse{ID: "p", Config: o.Config, State: &container.State{Running: true}}
-	return client.ContainerCreateResult{ID: "p"}, nil
+func (e *netEngine) NetworkCreate(_ context.Context, n string, o client.NetworkCreateOptions) (client.NetworkCreateResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if _, ok := e.networks[n]; ok {
+		return client.NetworkCreateResult{}, cerrdefs.ErrConflict
+	}
+	e.netCreates[n] = o
+	e.networks[n] = &network.Inspect{Network: network.Network{
+		Name: n, ID: "net-" + n, Internal: o.Internal, EnableIPv6: o.EnableIPv6 != nil && *o.EnableIPv6,
+		Labels: o.Labels, Created: time.Now(),
+	}, Containers: map[string]network.EndpointResource{}}
+	return client.NetworkCreateResult{ID: "net-" + n}, nil
 }
 
-func (e *proxyEngine) NetworkConnect(_ context.Context, n string, o client.NetworkConnectOptions) (client.NetworkConnectResult, error) {
-	e.connectNet = n
-	e.connects = append(e.connects, o)
+func (e *netEngine) NetworkList(_ context.Context, o client.NetworkListOptions) (client.NetworkListResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out client.NetworkListResult
+	for _, nw := range e.networks {
+		if nw.Labels[LabelEgressNetwork] != "" {
+			out.Items = append(out.Items, network.Summary{Network: nw.Network})
+		}
+	}
+	return out, nil
+}
+
+func (e *netEngine) NetworkRemove(_ context.Context, n string, _ client.NetworkRemoveOptions) (client.NetworkRemoveResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if _, ok := e.networks[n]; !ok {
+		return client.NetworkRemoveResult{}, cerrdefs.ErrNotFound
+	}
+	delete(e.networks, n)
+	return client.NetworkRemoveResult{}, nil
+}
+
+func (e *netEngine) NetworkConnect(_ context.Context, n string, o client.NetworkConnectOptions) (client.NetworkConnectResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	c, nw := e.find(o.Container), e.networks[n]
+	if c == nil || nw == nil {
+		return client.NetworkConnectResult{}, cerrdefs.ErrNotFound
+	}
+	if _, ok := nw.Containers[c.ID]; ok {
+		return client.NetworkConnectResult{}, cerrdefs.ErrConflict
+	}
+	e.attach(c, n, o.EndpointConfig.Aliases)
 	return client.NetworkConnectResult{}, nil
 }
 
-func (e *proxyEngine) ContainerStart(context.Context, string, client.ContainerStartOptions) (client.ContainerStartResult, error) {
+func (e *netEngine) attach(c *container.InspectResponse, n string, aliases []string) {
+	if e.noAlias {
+		aliases = nil
+	}
+	e.networks[n].Containers[c.ID] = network.EndpointResource{Name: strings.TrimPrefix(c.Name, "/")}
+	c.NetworkSettings.Networks[n] = &network.EndpointSettings{IPAddress: netip.MustParseAddr("10.9.0.2"), Aliases: aliases}
+}
+
+func (e *netEngine) NetworkDisconnect(_ context.Context, n string, o client.NetworkDisconnectOptions) (client.NetworkDisconnectResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	c, nw := e.find(o.Container), e.networks[n]
+	if c == nil || nw == nil {
+		return client.NetworkDisconnectResult{}, cerrdefs.ErrNotFound
+	}
+	delete(nw.Containers, c.ID)
+	delete(c.NetworkSettings.Networks, n)
+	return client.NetworkDisconnectResult{}, nil
+}
+
+func (e *netEngine) ContainerCreate(_ context.Context, o client.ContainerCreateOptions) (client.ContainerCreateResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.containers[o.Name] != nil {
+		return client.ContainerCreateResult{}, cerrdefs.ErrConflict
+	}
+	e.nextID++
+	id := "c" + strconv.Itoa(e.nextID)
+	c := &container.InspectResponse{ID: id, Name: "/" + o.Name, Config: o.Config, State: &container.State{Status: container.StateCreated},
+		NetworkSettings: &container.NetworkSettings{Networks: map[string]*network.EndpointSettings{}}}
+	e.containers[o.Name] = c
+	e.creates = append(e.creates, o)
+	if nm := string(o.HostConfig.NetworkMode); e.networks[nm] != nil {
+		e.attach(c, nm, nil)
+	}
+	return client.ContainerCreateResult{ID: id}, nil
+}
+
+func (e *netEngine) ContainerStart(_ context.Context, id string, _ client.ContainerStartOptions) (client.ContainerStartResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	c := e.find(id)
+	if c.Config.Labels[LabelEgressProbe] != "" {
+		c.State = &container.State{Status: container.StateExited, ExitCode: e.probeExit}
+	} else {
+		c.State = &container.State{Status: container.StateRunning, Running: true}
+	}
 	return client.ContainerStartResult{}, nil
 }
 
-func (e *proxyEngine) ContainerRemove(context.Context, string, client.ContainerRemoveOptions) (client.ContainerRemoveResult, error) {
-	e.removed++
-	e.existing = nil
+func (e *netEngine) ContainerInspect(_ context.Context, id string, _ client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	c := e.find(id)
+	if c == nil {
+		return client.ContainerInspectResult{}, cerrdefs.ErrNotFound
+	}
+	return client.ContainerInspectResult{Container: *c}, nil
+}
+
+func (e *netEngine) ContainerRemove(_ context.Context, id string, _ client.ContainerRemoveOptions) (client.ContainerRemoveResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for name, c := range e.containers {
+		if c.ID == id || name == id {
+			if c.Config.Labels[LabelEgressProxy] != "" {
+				e.proxyRemoved++
+			}
+			for _, nw := range e.networks {
+				delete(nw.Containers, c.ID)
+			}
+			delete(e.containers, name)
+		}
+	}
 	return client.ContainerRemoveResult{}, nil
 }
 
-func TestEnsureEgressProxy(t *testing.T) {
-	egress := Egress{Network: "munibot-egress", ProxyURL: "http://egress-proxy:3128", AllowedHosts: []string{"api.example.com", "*.example.org"}}
-	e := &proxyEngine{}
-	m := newTestManager(t, e, Options{Instance: "i1", Egress: egress})
+func (e *netEngine) proxy() *container.InspectResponse {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, c := range e.containers {
+		if c.Config.Labels[LabelEgressProxy] != "" {
+			return c
+		}
+	}
+	return nil
+}
+
+func (e *netEngine) proxyCreates() []client.ContainerCreateOptions {
+	var out []client.ContainerCreateOptions
+	for _, c := range e.creates {
+		if c.Config.Labels[LabelEgressProxy] != "" {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+var testEgress = Egress{Network: "munibot-egress", ProxyURL: "http://egress-proxy:3128", AllowedHosts: []string{"api.example.com", "*.example.org"}}
+
+func allowlistSpec(t *testing.T, root string) ports.SandboxSpec {
+	return ports.SandboxSpec{Owner: testOwner(), Image: testImageRef, WorktreePath: subdir(t, root, "w"), Network: ports.NetworkAllowlist}
+}
+
+func TestAllowlistSandboxGetsPrivateEgressNetwork(t *testing.T) {
+	root := realDir(t)
+	e := newNetEngine()
+	m := newTestManager(t, e, Options{Instance: "i1", WorktreeRoot: root, Egress: testEgress})
 	ctx := context.Background()
-	if err := m.ensureEgressProxy(ctx); err != nil {
+	sb, err := m.CreateSandbox(ctx, allowlistSpec(t, root))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if len(e.creates) != 1 {
-		t.Fatalf("creates = %d", len(e.creates))
+	sbx := e.find(sb.ID)
+	netName := sbx.Config.Labels[LabelEgressNetwork]
+	if !strings.HasPrefix(netName, "munibot-egress-") {
+		t.Fatalf("sandbox egress network label = %q", netName)
 	}
-	c := e.creates[0]
-	if c.Name != "munibot-i1-egress-proxy" || c.Config.Image != "sha256:proxyimg" {
-		t.Fatalf("name = %q image = %q", c.Name, c.Config.Image)
+	var create client.ContainerCreateOptions
+	for _, c := range e.creates {
+		if c.Name == strings.TrimPrefix(sbx.Name, "/") {
+			create = c
+		}
 	}
-	if want := []string{"--listen", ":3128", "--allow", "api.example.com,*.example.org"}; !slices.Equal(c.Config.Cmd, want) {
-		t.Fatalf("cmd = %v, want %v", c.Config.Cmd, want)
+	h := create.HostConfig
+	if string(h.NetworkMode) != netName || !slices.Equal(h.DNS, []netip.Addr{netip.MustParseAddr("127.0.0.1")}) ||
+		h.Sysctls["net.ipv6.conf.all.disable_ipv6"] != "1" {
+		t.Fatalf("sandbox host config: network=%q dns=%v sysctls=%v", h.NetworkMode, h.DNS, h.Sysctls)
 	}
-	if c.Config.Labels[LabelManaged] != "" || c.Config.Labels[LabelEgressProxy] != "i1" {
-		t.Fatalf("labels = %v (the proxy must not look like a sandbox)", c.Config.Labels)
-	}
-	if len(e.connects) != 1 || e.connectNet != "munibot-egress" || e.connects[0].Container != "p" ||
-		!slices.Equal(e.connects[0].EndpointConfig.Aliases, []string{"egress-proxy"}) {
-		t.Fatalf("egress network connect = %q %+v", e.connectNet, e.connects)
-	}
-	h := c.HostConfig
-	if h.NetworkMode != "bridge" || !h.ReadonlyRootfs || !slices.Equal(h.CapDrop, []string{"ALL"}) || h.Privileged ||
-		c.Config.User != "65534:65534" || h.Resources.Memory == 0 || h.Resources.PidsLimit == nil {
-		t.Fatalf("proxy not hardened: user=%q host=%+v", c.Config.User, h)
+	nc := e.netCreates[netName]
+	if !nc.Internal || nc.EnableIPv6 == nil || *nc.EnableIPv6 || nc.Options["com.docker.network.bridge.inhibit_ipv4"] != "true" ||
+		nc.Labels[LabelEgressNetwork] != "i1" {
+		t.Fatalf("egress network options = %+v", nc)
 	}
 
-	// Unchanged and running: reused.
-	if err := m.ensureEgressProxy(ctx); err != nil || len(e.creates) != 1 || e.removed != 0 {
-		t.Fatalf("reuse: err=%v creates=%d removed=%d", err, len(e.creates), e.removed)
+	proxies := e.proxyCreates()
+	if len(proxies) != 1 {
+		t.Fatalf("proxy creates = %d", len(proxies))
 	}
-	// Stopped: recreated.
-	e.existing.State = &container.State{Running: false}
-	if err := m.ensureEgressProxy(ctx); err != nil || len(e.creates) != 2 || e.removed != 1 {
-		t.Fatalf("stopped: err=%v creates=%d removed=%d", err, len(e.creates), e.removed)
+	p := proxies[0]
+	if p.Name != "munibot-i1-egress-proxy" || p.Config.Image != "sha256:proxyimg" {
+		t.Fatalf("proxy name = %q image = %q", p.Name, p.Config.Image)
 	}
+	if want := []string{"--listen", ":3128", "--allow", "api.example.com,*.example.org", "--deny", "172.17.0.1,fd00::1"}; !slices.Equal(p.Config.Cmd, want) {
+		t.Fatalf("proxy cmd = %v, want %v", p.Config.Cmd, want)
+	}
+	if p.Config.Labels[LabelManaged] != "" || p.Config.Labels[LabelEgressProxy] != "i1" {
+		t.Fatalf("proxy labels = %v (the proxy must not look like a sandbox)", p.Config.Labels)
+	}
+	ph := p.HostConfig
+	if ph.NetworkMode != "bridge" || !ph.ReadonlyRootfs || !slices.Equal(ph.CapDrop, []string{"ALL"}) || ph.Privileged ||
+		p.Config.User != "65534:65534" || ph.Resources.Memory == 0 || ph.Resources.PidsLimit == nil {
+		t.Fatalf("proxy not hardened: user=%q host=%+v", p.Config.User, ph)
+	}
+	if ep := e.proxy().NetworkSettings.Networks[netName]; ep == nil || !slices.Equal(ep.Aliases, []string{"egress-proxy"}) {
+		t.Fatalf("proxy endpoint on sandbox network = %+v", ep)
+	}
+	probes := 0
+	for _, c := range e.creates {
+		if c.Config.Labels[LabelEgressProbe] != "" {
+			probes++
+			if string(c.HostConfig.NetworkMode) != netName || !slices.Equal(c.Config.Cmd[:2], []string{"--probe", "egress-proxy:3128"}) {
+				t.Fatalf("probe = %+v %v", c.HostConfig.NetworkMode, c.Config.Cmd)
+			}
+		}
+	}
+	if probes != 1 || e.find(netName+"-probe") != nil {
+		t.Fatalf("probes = %d (and must be removed)", probes)
+	}
+
+	// A second sandbox gets its own network; the proxy is reused.
+	sb2, err := m.CreateSandbox(ctx, allowlistSpec(t, root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	net2 := e.find(sb2.ID).Config.Labels[LabelEgressNetwork]
+	if net2 == netName || len(e.proxyCreates()) != 1 || e.proxy().NetworkSettings.Networks[net2] == nil {
+		t.Fatalf("second sandbox network = %q proxies = %d", net2, len(e.proxyCreates()))
+	}
+
+	// Removing the sandbox removes its network and detaches the proxy.
+	if err := m.RemoveSandbox(ctx, sb.ID); err != nil {
+		t.Fatal(err)
+	}
+	if e.networks[netName] != nil || e.proxy().NetworkSettings.Networks[netName] != nil {
+		t.Fatal("sandbox egress network outlived the sandbox")
+	}
+}
+
+func TestEgressProxyRecreateReattachesNetworks(t *testing.T) {
+	root := realDir(t)
+	e := newNetEngine()
+	m := newTestManager(t, e, Options{Instance: "i1", WorktreeRoot: root, Egress: testEgress})
+	ctx := context.Background()
+	sb, err := m.CreateSandbox(ctx, allowlistSpec(t, root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := e.find(sb.ID).Config.Labels[LabelEgressNetwork]
+
+	// Proxy stopped: recreated and reattached to the surviving network.
+	e.proxy().State = &container.State{Status: container.StateExited}
+	if _, err := m.CreateSandbox(ctx, allowlistSpec(t, root)); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.proxyCreates()) != 2 || e.proxyRemoved != 1 {
+		t.Fatalf("stopped: creates=%d removed=%d", len(e.proxyCreates()), e.proxyRemoved)
+	}
+	if ep := e.proxy().NetworkSettings.Networks[old]; ep == nil || !slices.Contains(ep.Aliases, "egress-proxy") {
+		t.Fatalf("recreated proxy not reattached to %q", old)
+	}
+
 	// Allowlist changed: recreated with the new list.
-	egress.AllowedHosts = []string{"api.example.com"}
-	m2 := newTestManager(t, e, Options{Instance: "i1", Egress: egress})
-	if err := m2.ensureEgressProxy(ctx); err != nil || len(e.creates) != 3 || e.removed != 2 {
-		t.Fatalf("changed: err=%v creates=%d removed=%d", err, len(e.creates), e.removed)
+	changed := testEgress
+	changed.AllowedHosts = []string{"api.example.com"}
+	m2 := newTestManager(t, e, Options{Instance: "i1", WorktreeRoot: root, Egress: changed})
+	if _, err := m2.CreateSandbox(ctx, allowlistSpec(t, root)); err != nil {
+		t.Fatal(err)
 	}
-	// A foreign container under the proxy name is never replaced.
-	e.existing = &container.InspectResponse{ID: "x", Config: &container.Config{Labels: map[string]string{}}, State: &container.State{Running: true}}
-	if err := m2.ensureEgressProxy(ctx); !errors.Is(err, domain.ErrFailedPrecondition) || e.removed != 2 {
-		t.Fatalf("foreign: err=%v removed=%d", err, e.removed)
+	ps := e.proxyCreates()
+	if len(ps) != 3 || !slices.Contains(ps[2].Config.Cmd, "api.example.com") || slices.Contains(ps[2].Config.Cmd, "api.example.com,*.example.org") {
+		t.Fatalf("changed: creates=%d cmd=%v", len(ps), ps[len(ps)-1].Config.Cmd)
 	}
-	// A missing image fails closed without pulling.
-	if err := newTestManager(t, &proxyEngine{imageMissing: true}, Options{Egress: egress}).ensureEgressProxy(ctx); !errors.Is(err, domain.ErrFailedPrecondition) {
-		t.Fatalf("missing image: err=%v", err)
+}
+
+func TestAllowlistSandboxFailsClosed(t *testing.T) {
+	root := realDir(t)
+	for name, tc := range map[string]struct {
+		setup func(*netEngine)
+		want  error
+	}{
+		"missing image": {func(e *netEngine) { e.imageMissing = true }, domain.ErrFailedPrecondition},
+		"probe fails":   {func(e *netEngine) { e.probeExit = 1 }, domain.ErrUnavailable},
+		"no alias":      {func(e *netEngine) { e.noAlias = true }, domain.ErrUnavailable},
+		"foreign proxy name": {func(e *netEngine) {
+			e.containers["munibot-i1-egress-proxy"] = &container.InspectResponse{ID: "x", Config: &container.Config{Labels: map[string]string{}},
+				State: &container.State{Running: true}, NetworkSettings: &container.NetworkSettings{Networks: map[string]*network.EndpointSettings{}}}
+		}, domain.ErrFailedPrecondition},
+		"internal outbound": {func(e *netEngine) { e.networks["bridge"].Internal = true }, domain.ErrFailedPrecondition},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newNetEngine()
+			tc.setup(e)
+			m := newTestManager(t, e, Options{Instance: "i1", WorktreeRoot: root, Egress: testEgress})
+			if _, err := m.CreateSandbox(context.Background(), allowlistSpec(t, root)); !errors.Is(err, tc.want) {
+				t.Fatalf("err = %v, want %v", err, tc.want)
+			}
+			for n, nw := range e.networks {
+				if nw.Labels[LabelEgressNetwork] != "" {
+					t.Errorf("egress network %q left behind", n)
+				}
+			}
+			for n, c := range e.containers {
+				if c.Config.Labels[LabelManaged] != "" || c.Config.Labels[LabelEgressProbe] != "" {
+					t.Errorf("container %q left behind", n)
+				}
+			}
+			if name == "missing image" && !strings.Contains(m.CheckEgress(context.Background()).Error(), "docker build -f deploy/egress-proxy/Dockerfile") {
+				t.Error("CheckEgress does not explain how to build the image")
+			}
+		})
+	}
+}
+
+func TestPruneOrphanedEgressNetworks(t *testing.T) {
+	e := newNetEngine()
+	m := newTestManager(t, e, Options{Instance: "i1", Egress: testEgress})
+	ctx := context.Background()
+	for _, n := range []string{"old-orphan", "old-used", "fresh"} {
+		_, _ = e.NetworkCreate(ctx, n, client.NetworkCreateOptions{Labels: map[string]string{LabelEgressNetwork: "i1"}})
+	}
+	e.networks["old-orphan"].Created = time.Now().Add(-time.Hour)
+	e.networks["old-used"].Created = time.Now().Add(-time.Hour)
+	e.networks["old-used"].Containers["sb"] = network.EndpointResource{Name: "munibot-sb"}
+	m.pruneEgressNetworks(ctx)
+	if e.networks["old-orphan"] != nil || e.networks["old-used"] == nil || e.networks["fresh"] == nil {
+		t.Fatalf("networks after prune: %v", slices.Collect(maps.Keys(e.networks)))
 	}
 }

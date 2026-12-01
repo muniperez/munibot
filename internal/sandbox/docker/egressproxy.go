@@ -4,9 +4,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
+	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
@@ -19,6 +23,17 @@ import (
 const (
 	proxyMemory = 256 << 20
 	proxyPIDs   = 256
+	// proxyBinary is the proxy image's entrypoint, also used for probes.
+	proxyBinary = "/egress-proxy"
+	// orphanNetworkAge is how old an egress network with no sandbox must be
+	// before it is pruned, so networks being set up are never touched.
+	orphanNetworkAge = 5 * time.Minute
+)
+
+var (
+	// probeTimeout bounds the readiness probe; a variable for tests.
+	probeTimeout = 15 * time.Second
+	probePoll    = 100 * time.Millisecond
 )
 
 // egressProxyName is this instance's managed proxy container name.
@@ -26,34 +41,287 @@ func (m *Manager) egressProxyName() string {
 	return "munibot-" + m.opts.Instance + "-egress-proxy"
 }
 
-// ensureEgressProxy makes sure this instance's egress proxy is running with
-// the current configuration, (re)creating it when it is missing, stopped, or
-// was created from a different image or configuration. The proxy is the
-// sandboxes' only route out: it joins the internal egress network under the
-// ProxyURL host name and the outbound network for upstream access. It is not
-// labeled as a sandbox, so reconciliation never lists or removes it.
-func (m *Manager) ensureEgressProxy(ctx context.Context) error {
+func (m *Manager) proxyAlias() (alias, port string) {
+	u, _ := url.Parse(m.opts.Egress.ProxyURL) // validated by NewManager
+	return u.Hostname(), u.Port()
+}
+
+func proxyImageMissing(image string) error {
+	return fmt.Errorf("egress proxy image %q is not present; build it with "+
+		"\"docker build -f deploy/egress-proxy/Dockerfile -t %s .\": %w", image, image, domain.ErrFailedPrecondition)
+}
+
+// CheckEgress verifies that allowlist sandboxes can be served: the proxy
+// image is present and the outbound network exists. It is a no-op when
+// egress is not configured. Call it at startup to fail fast.
+func (m *Manager) CheckEgress(ctx context.Context) error {
+	e := m.opts.Egress
+	if e.Network == "" {
+		return nil
+	}
+	if _, err := m.engine.ImageInspect(ctx, e.ProxyImage); err != nil {
+		if cerrdefs.IsNotFound(err) {
+			return proxyImageMissing(e.ProxyImage)
+		}
+		return engineErr("inspect egress proxy image", err)
+	}
+	_, err := m.outboundDeny(ctx)
+	return err
+}
+
+// outboundDeny returns the outbound network's gateway addresses, which are
+// the Docker host's own addresses on it, for the proxy to refuse.
+func (m *Manager) outboundDeny(ctx context.Context) ([]string, error) {
+	n := m.opts.Egress.OutboundNetwork
+	res, err := m.engine.NetworkInspect(ctx, n, client.NetworkInspectOptions{})
+	if err != nil {
+		if cerrdefs.IsNotFound(err) {
+			return nil, fmt.Errorf("egress outbound network %q does not exist: %w", n, domain.ErrFailedPrecondition)
+		}
+		return nil, engineErr("inspect egress outbound network", err)
+	}
+	if res.Network.Internal {
+		return nil, fmt.Errorf("egress outbound network %q is internal and has no route out: %w", n, domain.ErrFailedPrecondition)
+	}
+	var deny []string
+	for _, c := range res.Network.IPAM.Config {
+		if c.Gateway.IsValid() {
+			deny = append(deny, c.Gateway.Unmap().String())
+		}
+	}
+	slices.Sort(deny)
+	return slices.Compact(deny), nil
+}
+
+// prepareEgressNetwork creates netName as a private internal network for one
+// allowlist sandbox, makes sure the proxy runs and is attached to it under
+// the proxy alias, and waits until the proxy accepts connections from that
+// network. On error, nothing is left behind.
+func (m *Manager) prepareEgressNetwork(ctx context.Context, netName string) (err error) {
 	m.proxyMu.Lock()
 	defer m.proxyMu.Unlock()
+	m.pruneEgressNetworks(ctx)
+
+	ipv6 := false
+	_, err = m.engine.NetworkCreate(ctx, netName, client.NetworkCreateOptions{
+		Driver:     "bridge",
+		Internal:   true,
+		EnableIPv6: &ipv6,
+		Options: map[string]string{
+			// No address on the host side of the bridge: nothing on the
+			// host is reachable from the sandbox.
+			"com.docker.network.bridge.inhibit_ipv4": "true",
+		},
+		Labels: map[string]string{LabelEgressNetwork: m.opts.Instance},
+	})
+	if err != nil {
+		return engineErr("create sandbox egress network", err)
+	}
+	defer func() {
+		if err != nil {
+			m.releaseEgressNetworkLocked(context.WithoutCancel(ctx), netName)
+		}
+	}()
+	proxyID, img, err := m.ensureEgressProxyLocked(ctx)
+	if err != nil {
+		return err
+	}
+	if err := m.attachProxy(ctx, proxyID, netName); err != nil {
+		return err
+	}
+	if err := m.verifyEgressNetwork(ctx, proxyID, netName); err != nil {
+		return err
+	}
+	return m.probeEgress(ctx, img, netName)
+}
+
+// releaseEgressNetwork detaches the proxy from netName and removes it.
+func (m *Manager) releaseEgressNetwork(ctx context.Context, netName string) {
+	m.proxyMu.Lock()
+	defer m.proxyMu.Unlock()
+	m.releaseEgressNetworkLocked(ctx, netName)
+}
+
+func (m *Manager) releaseEgressNetworkLocked(ctx context.Context, netName string) {
+	if _, err := m.engine.NetworkDisconnect(ctx, netName, client.NetworkDisconnectOptions{
+		Container: m.egressProxyName(), Force: true,
+	}); err != nil && !cerrdefs.IsNotFound(err) {
+		m.opts.Logger.Debug("detach egress proxy", "network", netName, "error", err)
+	}
+	if _, err := m.engine.NetworkRemove(ctx, netName, client.NetworkRemoveOptions{}); err != nil && !cerrdefs.IsNotFound(err) {
+		m.opts.Logger.Warn("remove sandbox egress network", "network", netName, "error", err)
+	}
+}
+
+// egressNetworks lists this instance's per-sandbox egress networks.
+func (m *Manager) egressNetworks(ctx context.Context) ([]network.Summary, error) {
+	res, err := m.engine.NetworkList(ctx, client.NetworkListOptions{
+		Filters: make(client.Filters).Add("label", LabelEgressNetwork+"="+m.opts.Instance),
+	})
+	if err != nil {
+		return nil, engineErr("list sandbox egress networks", err)
+	}
+	return res.Items, nil
+}
+
+// pruneEgressNetworks removes egress networks left without a sandbox, for
+// example after a crash between creating a network and its sandbox.
+func (m *Manager) pruneEgressNetworks(ctx context.Context) {
+	nets, err := m.egressNetworks(ctx)
+	if err != nil {
+		m.opts.Logger.Warn("list egress networks for pruning", "error", err)
+		return
+	}
+	proxy := m.egressProxyName()
+	for _, n := range nets {
+		if time.Since(n.Created) < orphanNetworkAge {
+			continue
+		}
+		res, err := m.engine.NetworkInspect(ctx, n.ID, client.NetworkInspectOptions{})
+		if err != nil {
+			continue
+		}
+		inUse := false
+		for _, ep := range res.Network.Containers {
+			if ep.Name != proxy {
+				inUse = true
+			}
+		}
+		if !inUse {
+			m.opts.Logger.Info("pruning orphaned egress network", "network", n.Name)
+			m.releaseEgressNetworkLocked(ctx, n.Name)
+		}
+	}
+}
+
+func (m *Manager) attachProxy(ctx context.Context, proxyID, netName string) error {
+	alias, _ := m.proxyAlias()
+	_, err := m.engine.NetworkConnect(ctx, netName, client.NetworkConnectOptions{
+		Container: proxyID, EndpointConfig: &network.EndpointSettings{Aliases: []string{alias}},
+	})
+	if err != nil && !cerrdefs.IsConflict(err) && !cerrdefs.IsPermissionDenied(err) {
+		return engineErr("connect egress proxy to the sandbox network", err)
+	}
+	return nil
+}
+
+// verifyEgressNetwork checks that netName is internal with only the proxy
+// attached, and that the proxy is running on both it (under the alias) and
+// the outbound network.
+func (m *Manager) verifyEgressNetwork(ctx context.Context, proxyID, netName string) error {
+	nres, err := m.engine.NetworkInspect(ctx, netName, client.NetworkInspectOptions{})
+	if err != nil {
+		return engineErr("inspect sandbox egress network", err)
+	}
+	if !nres.Network.Internal || nres.Network.EnableIPv6 {
+		return fmt.Errorf("sandbox egress network %q is not internal IPv4-only: %w", netName, domain.ErrFailedPrecondition)
+	}
+	for id := range nres.Network.Containers {
+		if id != proxyID {
+			return fmt.Errorf("sandbox egress network %q has unexpected endpoints: %w", netName, domain.ErrFailedPrecondition)
+		}
+	}
+	cres, err := m.engine.ContainerInspect(ctx, proxyID, client.ContainerInspectOptions{})
+	if err != nil {
+		return engineErr("inspect egress proxy", err)
+	}
+	c := cres.Container
+	if c.State == nil || !c.State.Running || c.NetworkSettings == nil {
+		return fmt.Errorf("egress proxy is not running: %w", domain.ErrUnavailable)
+	}
+	alias, _ := m.proxyAlias()
+	ep := c.NetworkSettings.Networks[netName]
+	if ep == nil || !ep.IPAddress.IsValid() || !(slices.Contains(ep.Aliases, alias) || slices.Contains(ep.DNSNames, alias)) {
+		return fmt.Errorf("egress proxy is not reachable as %q on %q: %w", alias, netName, domain.ErrUnavailable)
+	}
+	if out := c.NetworkSettings.Networks[m.opts.Egress.OutboundNetwork]; out == nil || !out.IPAddress.IsValid() {
+		return fmt.Errorf("egress proxy is not attached to outbound network %q: %w", m.opts.Egress.OutboundNetwork, domain.ErrUnavailable)
+	}
+	return nil
+}
+
+// probeEgress runs a short-lived probe on netName, configured like a
+// sandbox, that must resolve the proxy alias and connect to its port.
+func (m *Manager) probeEgress(ctx context.Context, img, netName string) error {
+	alias, port := m.proxyAlias()
+	init := false
+	created, err := m.engine.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Name: netName + "-probe",
+		Config: &container.Config{
+			Image:  img,
+			Cmd:    []string{"--probe", alias + ":" + port, "--probe-timeout", probeTimeout.String()},
+			User:   "65534:65534",
+			Labels: map[string]string{LabelEgressProbe: m.opts.Instance},
+		},
+		HostConfig: &container.HostConfig{
+			NetworkMode:    container.NetworkMode(netName),
+			DNS:            []netip.Addr{netip.MustParseAddr("127.0.0.1")},
+			CapDrop:        []string{"ALL"},
+			SecurityOpt:    []string{"no-new-privileges:true"},
+			ReadonlyRootfs: true,
+			Init:           &init,
+		},
+	})
+	if err != nil {
+		return engineErr("create egress probe", err)
+	}
+	defer func() {
+		_, _ = m.engine.ContainerRemove(context.WithoutCancel(ctx), created.ID, client.ContainerRemoveOptions{Force: true})
+	}()
+	if _, err := m.engine.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
+		return engineErr("start egress probe", err)
+	}
+	wctx, cancel := context.WithTimeout(ctx, probeTimeout+5*time.Second)
+	defer cancel()
+	for {
+		res, err := m.engine.ContainerInspect(wctx, created.ID, client.ContainerInspectOptions{})
+		if err != nil {
+			return engineErr("inspect egress probe", err)
+		}
+		if st := res.Container.State; st != nil && !st.Running && st.Status != container.StateCreated {
+			if st.ExitCode != 0 {
+				return fmt.Errorf("egress proxy did not accept connections from the sandbox network (probe exit %d): %w", st.ExitCode, domain.ErrUnavailable)
+			}
+			return nil
+		}
+		select {
+		case <-wctx.Done():
+			return fmt.Errorf("wait for egress probe: %w", errors.Join(wctx.Err(), domain.ErrUnavailable))
+		case <-time.After(probePoll):
+		}
+	}
+}
+
+// ensureEgressProxyLocked makes sure this instance's egress proxy is
+// running with the current configuration, (re)creating it when it is
+// missing, stopped, or was created from a different image or configuration.
+// A recreated proxy is reattached to every existing sandbox egress network,
+// so running sandboxes regain egress. It is on the outbound network for
+// upstream access, refuses the outbound gateways, and is not labeled as a
+// sandbox, so reconciliation never lists or removes it. It returns the proxy
+// container and image IDs. Callers hold proxyMu.
+func (m *Manager) ensureEgressProxyLocked(ctx context.Context) (string, string, error) {
 	e := m.opts.Egress
 	img, err := m.engine.ImageInspect(ctx, e.ProxyImage)
 	if err != nil {
 		if cerrdefs.IsNotFound(err) {
-			return fmt.Errorf("egress proxy image %q is not present; build it with "+
-				"\"docker build -f deploy/egress-proxy/Dockerfile -t %s .\": %w", e.ProxyImage, e.ProxyImage, domain.ErrFailedPrecondition)
+			return "", "", proxyImageMissing(e.ProxyImage)
 		}
-		return engineErr("inspect egress proxy image", err)
+		return "", "", engineErr("inspect egress proxy image", err)
 	}
-	u, err := url.Parse(e.ProxyURL)
+	deny, err := m.outboundDeny(ctx)
 	if err != nil {
-		return fmt.Errorf("egress proxy URL: %w", domain.ErrInvalid)
+		return "", "", err
 	}
-	alias := u.Hostname()
-	args := []string{"--listen", ":" + u.Port(), "--allow", strings.Join(e.AllowedHosts, ",")}
+	alias, port := m.proxyAlias()
+	args := []string{"--listen", ":" + port, "--allow", strings.Join(e.AllowedHosts, ",")}
+	if len(deny) > 0 {
+		args = append(args, "--deny", strings.Join(deny, ","))
+	}
 	if e.AllowPrivateDestinations {
 		args = append(args, "--allow-private")
 	}
-	sum := sha256.Sum256([]byte(strings.Join(append([]string{img.ID, e.Network, e.OutboundNetwork, alias}, args...), "\x00")))
+	sum := sha256.Sum256([]byte(strings.Join(append([]string{img.ID, e.OutboundNetwork, alias}, args...), "\x00")))
 	hash := hex.EncodeToString(sum[:])
 	name := m.egressProxyName()
 
@@ -65,16 +333,16 @@ func (m *Manager) ensureEgressProxy(ctx context.Context) error {
 			labels = res.Container.Config.Labels
 		}
 		if labels[LabelEgressProxy] != m.opts.Instance {
-			return fmt.Errorf("container %q exists but is not this instance's egress proxy: %w", name, domain.ErrFailedPrecondition)
+			return "", "", fmt.Errorf("container %q exists but is not this instance's egress proxy: %w", name, domain.ErrFailedPrecondition)
 		}
 		if labels[LabelEgressConfig] == hash && res.Container.State != nil && res.Container.State.Running {
-			return nil
+			return res.Container.ID, img.ID, nil
 		}
 		if _, err := m.engine.ContainerRemove(ctx, res.Container.ID, client.ContainerRemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
-			return engineErr("remove stale egress proxy", err)
+			return "", "", engineErr("remove stale egress proxy", err)
 		}
 	case !cerrdefs.IsNotFound(err):
-		return engineErr("inspect egress proxy", err)
+		return "", "", engineErr("inspect egress proxy", err)
 	}
 
 	memory, pids, restart := int64(proxyMemory), int64(proxyPIDs), container.RestartPolicy{Name: container.RestartPolicyUnlessStopped}
@@ -102,23 +370,23 @@ func (m *Manager) ensureEgressProxy(ctx context.Context) error {
 		},
 	})
 	if err != nil {
-		return engineErr("create egress proxy", err)
+		return "", "", engineErr("create egress proxy", err)
 	}
-	// Joined after create: Docker refuses to create a container on the
-	// default bridge and a user-defined network at once.
-	_, err = m.engine.NetworkConnect(ctx, e.Network, client.NetworkConnectOptions{
-		Container: created.ID, EndpointConfig: &network.EndpointSettings{Aliases: []string{alias}},
-	})
-	if err != nil {
-		err = engineErr("connect egress proxy to the egress network", err)
-	} else if _, startErr := m.engine.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); startErr != nil {
-		err = engineErr("start egress proxy", startErr)
-	}
-	if err != nil {
+	if _, err := m.engine.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
 		_, _ = m.engine.ContainerRemove(context.WithoutCancel(ctx), created.ID, client.ContainerRemoveOptions{Force: true})
-		return err
+		return "", "", engineErr("start egress proxy", err)
 	}
-	m.opts.Logger.Info("egress proxy started", "container", created.ID, "network", e.Network,
-		"alias", alias, "allowed_hosts", e.AllowedHosts)
-	return nil
+	m.opts.Logger.Info("egress proxy started", "container", created.ID, "alias", alias,
+		"allowed_hosts", e.AllowedHosts, "denied_gateways", deny)
+	// Reattach to networks of sandboxes that outlived the previous proxy.
+	if nets, err := m.egressNetworks(ctx); err != nil {
+		m.opts.Logger.Warn("list egress networks to reattach the proxy", "error", err)
+	} else {
+		for _, n := range nets {
+			if err := m.attachProxy(ctx, created.ID, n.Name); err != nil {
+				m.opts.Logger.Warn("reattach egress proxy", "network", n.Name, "error", err)
+			}
+		}
+	}
+	return created.ID, img.ID, nil
 }

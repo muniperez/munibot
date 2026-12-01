@@ -350,6 +350,11 @@ func Build(ctx context.Context, d Deps) (*Graph, error) {
 		if err != nil {
 			return nil, fmt.Errorf("sandbox: %w", err)
 		}
+		if cfg.Workers.Routes.Configured() {
+			if err := m.CheckEgress(ctx); err != nil {
+				return nil, fmt.Errorf("sandbox egress: %w", err)
+			}
+		}
 		sbx = dockerSandboxes{m}
 	}
 

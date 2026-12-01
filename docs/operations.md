@@ -78,12 +78,15 @@ This fragment is valid together with the required `database`, `tailscale.state_d
 
 ### Sandbox egress
 
-Planner, implementer, and reviewer sandboxes must reach their provider's API; check sandboxes get no network. Docker cannot filter by host name, so MuniBot attaches these sandboxes to an operator-created **internal** network, which has no route out, and sets `HTTP(S)_PROXY` to `proxy_url`. The only thing they can reach there is MuniBot's egress proxy, which permits only `allowed_hosts`. MuniBot refuses to start a sandbox unless the network exists and is `--internal`.
+Planner, implementer, and reviewer sandboxes must reach their provider's API; check sandboxes get no network. Docker cannot filter by host name, so MuniBot gives each of these sandboxes its own **internal** Docker network, which has no route out, and sets `HTTP(S)_PROXY` to `proxy_url`. The only other thing on that network is MuniBot's egress proxy, which permits only `allowed_hosts`.
 
-MuniBot runs the proxy itself. Before each such sandbox starts, it makes sure the container `munibot-<instance>-egress-proxy` is running with the current allowlist, replacing it if it's missing, stopped, or out of date. The proxy is on Docker's default `bridge` network for its own outbound access, and joins the egress network under the `proxy_url` host name. It runs unprivileged with a read-only root filesystem. It's never pulled, so build its image on the host once, and again after upgrading MuniBot:
+Each sandbox network is named `<network>-<sandbox id>`, created when the sandbox is and removed with it. It has IPv6 disabled and no address on the host side of the bridge (`com.docker.network.bridge.inhibit_ipv4`), so a sandbox can't reach other sandboxes, the Docker host, or anything else on the host's networks. Inside the sandbox, IPv6 is turned off, and Docker's embedded DNS answers only for the proxy name: other lookups fail, so DNS can't carry data out. Networks left behind by a crash are pruned after five minutes. Each concurrent allowlist sandbox uses one address pool from Docker's `default-address-pools`. The stock pools allow about 30 networks; widen them in `/etc/docker/daemon.json` if you run more sandboxes at once.
+
+MuniBot runs the proxy itself. Before each such sandbox starts, it makes sure the container `munibot-<instance>-egress-proxy` is running with the current allowlist, replacing it if it's missing, stopped, or out of date, and reattaching a replacement to the networks of running sandboxes. It then attaches the proxy to the new sandbox's network under the `proxy_url` host name, and starts the sandbox only after a short-lived probe on that network has resolved the name and connected to the proxy. The proxy is on Docker's default `bridge` network for its own outbound access. It runs unprivileged with a read-only root filesystem.
+
+The proxy image is never pulled. Build it on the host once, and again after upgrading MuniBot. With worker routes configured, `munibot serve` refuses to start until the image is present (seed provisioning is tracked in #156):
 
 ```sh
-docker network create --internal munibot-egress
 # From a MuniBot source checkout at the installed version:
 docker build -f deploy/egress-proxy/Dockerfile -t munibot-egress-proxy:local .
 ```
@@ -91,16 +94,20 @@ docker build -f deploy/egress-proxy/Dockerfile -t munibot-egress-proxy:local .
 ```yaml
 sandbox:
   egress:
-    network: munibot-egress
+    network: munibot-egress   # name prefix for the per-sandbox networks
     proxy_url: http://munibot-egress-proxy:3128
     allowed_hosts: [api.anthropic.com, api.openai.com, chatgpt.com]
 ```
 
-- **`proxy_url`** must be `http://<name>:<port>`. `<name>` becomes the proxy's alias on the egress network, so it must not be an IP address. The proxy serves plain HTTP; HTTPS traffic is tunneled through `CONNECT` and stays end-to-end encrypted.
-- **`allowed_hosts`** (at most 64) is enforced. An entry is a host (`api.openai.com`), a wildcard (`*.githubusercontent.com`, which matches subdomains but not the bare domain), and optionally a `:port`. Without a port, only 443 is allowed, so plain `http://` needs an explicit `:80` entry. Everything else is denied with `403`, including IP addresses that aren't listed, and allowlisted names that resolve to private, loopback, link-local, or tailnet (`100.64.0.0/10`) addresses. An empty list denies all egress.
-- **Bypass.** Sandboxes have no route out of the internal network, so connecting directly to an address, or resolving a host without the proxy, fails.
-- **Logs.** The proxy logs each denial as JSON with the client address and destination `host:port`, never paths, queries, or headers. Read them with `docker logs munibot-<instance>-egress-proxy`. If an agent fails to reach a host it needs, add the host to `allowed_hosts` and restart MuniBot.
-- **Migrating from an operator-run proxy.** Remove your own proxy container first, because MuniBot's proxy takes over the `proxy_url` alias on the network.
+- **`network`** is a name prefix, not an existing network. MuniBot creates and removes the networks itself.
+- **`proxy_url`** must be `http://<name>:<port>`. `<name>` becomes the proxy's alias on each sandbox network, so it must not be an IP address. The proxy serves plain HTTP; HTTPS traffic is tunneled through `CONNECT` and stays end-to-end encrypted.
+- **`allowed_hosts`** (at most 64) is enforced. An entry is a host (`api.openai.com`), a wildcard (`*.githubusercontent.com`, which matches subdomains but not the bare domain), and optionally a `:port`. Without a port, only 443 is allowed, so plain `http://` needs an explicit `:80` entry. Everything else is denied with `403`, including IP addresses that aren't listed. An empty list denies all egress.
+- **Tunnels must be TLS for the named host.** After `CONNECT`, the first bytes must be a TLS ClientHello whose server name (SNI) equals the `CONNECT` host, so a tunnel to an allowed name can't reach another site sharing its address. A listed IP address must be tunneled without a server name. Other tunnels are closed and logged.
+- **Destination addresses.** The proxy resolves each allowed name once and connects to the address it checked, so DNS rebinding can't redirect it. It refuses loopback, link-local (including the `169.254.169.254` cloud metadata service and `fe80::/10`), multicast, unspecified, and broadcast addresses, the Docker host's gateway addresses on the proxy's outbound network, and private (RFC 1918, IPv6 ULA), CGNAT/tailnet (`100.64.0.0/10`), and other non-public ranges. This applies even to IP addresses listed in `allowed_hosts`.
+- **Bypass.** Sandboxes have no route out of their network, so connecting directly to an address, or resolving a host without the proxy, fails.
+- **Logs.** The proxy logs each denial as JSON with the client address, destination `host:port`, and any TLS server name, never paths, queries, or headers. Read them with `docker logs munibot-<instance>-egress-proxy`. If an agent fails to reach a host it needs, add the host to `allowed_hosts` and restart MuniBot.
+- **Docker version.** Requires Docker Engine 25 or newer; tested with Docker Engine 29.
+- **Migrating from an earlier setup.** Remove any proxy container you ran yourself. The internal network you created for egress is no longer used and can be removed with `docker network rm`.
 
 ### Sandbox commits
 

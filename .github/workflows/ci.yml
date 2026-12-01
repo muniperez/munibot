@@ -32,3 +32,6 @@ jobs:
 
       - name: Test
         run: go test -race ./...
+        env:
+          # Docker is available on the runner: fail, don't skip, Docker tests. Not MUNIBOT_-prefixed, which config loading reserves.
+          REQUIRE_DOCKER_TESTS: "1"

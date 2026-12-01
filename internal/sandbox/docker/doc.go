@@ -7,7 +7,7 @@
 // capabilities dropped, no-new-privileges, a read-only root filesystem,
 // private IPC, tmpfs-backed /tmp and home, CPU/memory/PID limits, no swap,
 // and no network unless the allowlist policy is selected, in which case the
-// container joins an operator-created internal network whose only route out
+// container joins its own internal network whose only other member
 // is the manager's allowlisting egress proxy (see Egress).
 // Only the task worktree is bind-mounted read-write. The Docker socket is
 // never mounted, nor is any host directory containing it.

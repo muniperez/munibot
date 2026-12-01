@@ -9,7 +9,9 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"strings"
@@ -30,9 +32,30 @@ func run(args []string) error {
 	fs := flag.NewFlagSet("egress-proxy", flag.ContinueOnError)
 	listen := fs.String("listen", ":3128", "listen address")
 	allow := fs.String("allow", "", "comma-separated allowlist: host, *.domain, optionally :port (default port 443)")
-	allowPrivate := fs.Bool("allow-private", false, "permit destinations that resolve to non-public addresses (tests only)")
+	allowPrivate := fs.Bool("allow-private", false, "permit destinations in private ranges (tests only); loopback, link-local and --deny stay refused")
+	deny := fs.String("deny", "", "comma-separated extra refused destination IPs or CIDRs, such as Docker gateways")
+	probe := fs.String("probe", "", "connect to this host:port and exit 0 on success (readiness check)")
+	probeTimeout := fs.Duration("probe-timeout", 2*time.Second, "keep retrying --probe until this deadline")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *probe != "" {
+		return probeAddr(*probe, *probeTimeout)
+	}
+	var denied []netip.Prefix
+	for e := range strings.SplitSeq(*deny, ",") {
+		if e = strings.TrimSpace(e); e == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(e)
+		if err != nil {
+			a, aerr := netip.ParseAddr(e)
+			if aerr != nil {
+				return fmt.Errorf("invalid --deny entry %q", e)
+			}
+			p = netip.PrefixFrom(a, a.BitLen())
+		}
+		denied = append(denied, p.Masked())
 	}
 	var entries []string
 	for e := range strings.SplitSeq(*allow, ",") {
@@ -47,7 +70,7 @@ func run(args []string) error {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	srv := &http.Server{
 		Addr:              *listen,
-		Handler:           egress.New(egress.Options{Allow: list, AllowPrivate: *allowPrivate, Logger: log}),
+		Handler:           egress.New(egress.Options{Allow: list, AllowPrivate: *allowPrivate, Deny: denied, Logger: log}),
 		ReadHeaderTimeout: 30 * time.Second,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -58,9 +81,24 @@ func run(args []string) error {
 		defer cancel()
 		_ = srv.Shutdown(sctx)
 	}()
-	log.Info("egress proxy listening", "addr", *listen, "allowed_hosts", list.Entries(), "allow_private", *allowPrivate)
+	log.Info("egress proxy listening", "addr", *listen, "allowed_hosts", list.Entries(), "allow_private", *allowPrivate, "deny", denied)
 	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil
+}
+
+// probeAddr dials addr until it accepts a connection or timeout elapses.
+func probeAddr(addr string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		c, err := net.DialTimeout("tcp", addr, time.Second)
+		if err == nil {
+			return c.Close()
+		}
+		if time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }

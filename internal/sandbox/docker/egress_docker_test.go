@@ -6,13 +6,14 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/network"
@@ -21,15 +22,15 @@ import (
 	"github.com/muniperez/munibot/internal/ports"
 )
 
-// buildProxyImage cross-compiles deploy/egress-proxy and imports it as a
-// single-file image, avoiding a registry pull or a Docker build.
-func buildProxyImage(t *testing.T, engine *client.Client, ref string) {
+// importBinaryImage cross-compiles pkg and imports it as a single-file image
+// with the binary as entrypoint, avoiding a registry pull or a Docker build.
+func importBinaryImage(t *testing.T, engine *client.Client, ref, pkg string) {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "egress-proxy")
-	cmd := exec.Command("go", "build", "-trimpath", "-o", bin, "github.com/muniperez/munibot/deploy/egress-proxy")
+	bin := filepath.Join(t.TempDir(), "bin")
+	cmd := exec.Command("go", "build", "-trimpath", "-o", bin, pkg)
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+runtime.GOARCH)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build egress proxy: %v\n%s", err, out)
+		t.Fatalf("build %s: %v\n%s", pkg, err, out)
 	}
 	data, err := os.ReadFile(bin)
 	if err != nil {
@@ -37,165 +38,297 @@ func buildProxyImage(t *testing.T, engine *client.Client, ref string) {
 	}
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
-	if err := tw.WriteHeader(&tar.Header{Name: "egress-proxy", Mode: 0o755, Size: int64(len(data))}); err != nil {
+	if err := tw.WriteHeader(&tar.Header{Name: strings.TrimPrefix(proxyBinary, "/"), Mode: 0o755, Size: int64(len(data))}); err != nil {
 		t.Fatal(err)
 	}
 	_, _ = tw.Write(data)
 	_ = tw.Close()
 	ctx := context.Background()
 	rc, err := engine.ImageImport(ctx, client.ImageImportSource{Source: &buf, SourceName: "-"}, ref,
-		client.ImageImportOptions{Changes: []string{`ENTRYPOINT ["/egress-proxy"]`, "USER 65534:65534"}})
+		client.ImageImportOptions{Changes: []string{`ENTRYPOINT ["` + proxyBinary + `"]`, "USER 65534:65534"}})
 	if err != nil {
-		t.Fatalf("import proxy image: %v", err)
+		t.Fatalf("import %s: %v", ref, err)
 	}
 	out, _ := io.ReadAll(rc)
 	_ = rc.Close()
 	if strings.Contains(string(out), `"error"`) {
-		t.Fatalf("import proxy image: %s", out)
+		t.Fatalf("import %s: %s", ref, out)
 	}
 	t.Cleanup(func() { _, _ = engine.ImageRemove(context.Background(), ref, client.ImageRemoveOptions{Force: true}) })
 }
 
-func createNetwork(t *testing.T, engine *client.Client, name string, internal bool) {
+func createNetwork(t *testing.T, engine *client.Client, name string) {
 	t.Helper()
-	if _, err := engine.NetworkCreate(context.Background(), name, client.NetworkCreateOptions{Driver: "bridge", Internal: internal}); err != nil {
+	if _, err := engine.NetworkCreate(context.Background(), name, client.NetworkCreateOptions{Driver: "bridge"}); err != nil {
 		t.Fatalf("create network %s: %v", name, err)
 	}
 	t.Cleanup(func() { _, _ = engine.NetworkRemove(context.Background(), name, client.NetworkRemoveOptions{}) })
 }
 
-// TestDockerEgressAllowlist runs a real sandbox on an internal network behind
-// the managed proxy. The upstream is another container on the proxy's
-// outbound network, reachable as allowed.test and denied.test, so the test
-// needs no internet access.
+func startContainer(t *testing.T, engine *client.Client, opts client.ContainerCreateOptions) string {
+	t.Helper()
+	ctx := context.Background()
+	c, err := engine.ContainerCreate(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = engine.ContainerRemove(context.Background(), c.ID, client.ContainerRemoveOptions{Force: true})
+	})
+	if _, err := engine.ContainerStart(ctx, c.ID, client.ContainerStartOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	return c.ID
+}
+
+// cleanupInstance removes an instance's proxy and any egress networks left
+// behind, after its sandboxes are removed.
+func cleanupInstance(t *testing.T, engine *client.Client, m *Manager) {
+	t.Cleanup(func() {
+		ctx := context.Background()
+		_, _ = engine.ContainerRemove(ctx, m.egressProxyName(), client.ContainerRemoveOptions{Force: true})
+		nets, _ := m.egressNetworks(ctx)
+		for _, n := range nets {
+			_, _ = engine.NetworkRemove(ctx, n.ID, client.NetworkRemoveOptions{})
+		}
+	})
+}
+
+// TestDockerEgressAllowlist runs real sandboxes, each on its own internal
+// network behind the managed proxy. The upstream is a container on the
+// proxy's outbound network, reachable as allowed.test and denied.test, so
+// the test needs no internet access. A host-network listener stands in for
+// services on the Docker host.
 func TestDockerEgressAllowlist(t *testing.T) {
 	engine := dockerEngine(t)
 	image := testImageDigest(t, engine)
 	ctx := context.Background()
 	sfx := newSuffix()[:8]
-	proxyImage := "munibot-egress-proxy:test-" + sfx
-	buildProxyImage(t, engine, proxyImage)
-	internalNet, outNet := "munibot-egress-"+sfx, "munibot-out-"+sfx
-	createNetwork(t, engine, outNet, false)
-	createNetwork(t, engine, internalNet, true)
+	proxyImage, upImage := "munibot-egress-proxy:test-"+sfx, "munibot-egress-upstream:test-"+sfx
+	importBinaryImage(t, engine, proxyImage, "github.com/muniperez/munibot/deploy/egress-proxy")
+	importBinaryImage(t, engine, upImage, "./testdata/upstream")
+	outNet := "munibot-out-" + sfx
+	createNetwork(t, engine, outNet)
 
-	// The upstream is the proxy binary itself; any HTTP reply proves a connection.
-	up, err := engine.ContainerCreate(ctx, client.ContainerCreateOptions{
+	up := startContainer(t, engine, client.ContainerCreateOptions{
 		Name:       "munibot-upstream-" + sfx,
-		Config:     &container.Config{Image: proxyImage, Cmd: []string{"--listen", ":8080"}},
+		Config:     &container.Config{Image: upImage},
 		HostConfig: &container.HostConfig{NetworkMode: container.NetworkMode(outNet)},
 		NetworkingConfig: &network.NetworkingConfig{EndpointsConfig: map[string]*network.EndpointSettings{
 			outNet: {Aliases: []string{"allowed.test", "denied.test"}},
 		}},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_, _ = engine.ContainerRemove(context.Background(), up.ID, client.ContainerRemoveOptions{Force: true})
-	})
-	if _, err := engine.ContainerStart(ctx, up.ID, client.ContainerStartOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	ins, err := engine.ContainerInspect(ctx, up.ID, client.ContainerInspectOptions{})
+	ins, err := engine.ContainerInspect(ctx, up, client.ContainerInspectOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	upIP := ins.Container.NetworkSettings.Networks[outNet].IPAddress.String()
+	outIns, err := engine.NetworkInspect(ctx, outNet, client.NetworkInspectOptions{})
+	if err != nil || len(outIns.Network.IPAM.Config) == 0 {
+		t.Fatalf("inspect %s: %v", outNet, err)
+	}
+	outGW := outIns.Network.IPAM.Config[0].Gateway.String()
+	hostPort := strconv.Itoa(20000 + rand.IntN(20000))
+	startContainer(t, engine, client.ContainerCreateOptions{
+		Name:       "munibot-hostsvc-" + sfx,
+		Config:     &container.Config{Image: upImage, Cmd: []string{"-http", ":" + hostPort, "-https", ""}},
+		HostConfig: &container.HostConfig{NetworkMode: "host"},
+	})
 
 	root := realDir(t)
 	proxyHost := "egress-proxy-" + sfx
+	allowed := []string{"allowed.test:8080", "allowed.test:8443", "169.254.169.254:80", outGW + ":" + hostPort}
 	m, err := NewManager(engine, Options{
 		WorktreeRoot: root, Instance: "test-" + sfx, Keepalive: []string{"sleep", "3600"},
 		Egress: Egress{
-			Network: internalNet, ProxyURL: "http://" + proxyHost + ":3128",
-			AllowedHosts: []string{"allowed.test:8080"}, ProxyImage: proxyImage,
+			Network: "munibot-egress-" + sfx, ProxyURL: "http://" + proxyHost + ":3128",
+			AllowedHosts: allowed, ProxyImage: proxyImage,
 			OutboundNetwork: outNet, AllowPrivateDestinations: true, // the upstream has a private bridge address
 		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := m.CheckEgress(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cleanupInstance(t, engine, m)
 	t.Cleanup(func() {
-		_, _ = engine.ContainerRemove(context.Background(), m.egressProxyName(), client.ContainerRemoveOptions{Force: true})
+		if t.Failed() {
+			out, _ := exec.Command("docker", "logs", "--tail", "50", m.egressProxyName()).CombinedOutput()
+			t.Logf("proxy logs:\n%s", out)
+		}
 	})
-	sb := createSandbox(t, m, ports.SandboxSpec{
-		Owner: testOwner(), Image: image, WorktreePath: writableWorktree(t, root),
-		Network: ports.NetworkAllowlist, AllowedHosts: []string{"allowed.test:8080"},
-	})
+	newSandbox := func() ports.Sandbox {
+		return createSandbox(t, m, ports.SandboxSpec{
+			Owner: testOwner(), Image: image, WorktreePath: writableWorktree(t, root),
+			Network: ports.NetworkAllowlist, AllowedHosts: []string{"allowed.test:8080"},
+		})
+	}
+	sb := newSandbox()
+	sbNet := egressNetworkOf(t, engine, sb.ID)
 
-	// connect issues CONNECT target through the proxy, retrying while the
-	// proxy starts, and returns the proxy's status line.
-	connect := func(target string) string {
-		script := fmt.Sprintf(`for i in $(seq 1 50); do
-  out=$(printf 'CONNECT %[1]s HTTP/1.1\r\nHost: %[1]s\r\n\r\n' | nc -w 3 %[2]s 3128 | head -n 1)
-  [ -n "$out" ] && { echo "$out"; exit 0; }
-  sleep 0.2
-done`, target, proxyHost)
-		out := strings.TrimSpace(run(t, m, sb.ID, "sh", "-c", script).Output)
+	// connect issues one CONNECT through the proxy and returns its status
+	// line. No retries: the sandbox must be usable as soon as it exists.
+	connect := func(id, target string) string {
+		script := fmt.Sprintf(`printf 'CONNECT %[1]s HTTP/1.1\r\nHost: %[1]s\r\n\r\n' | nc -w 3 %[2]s 3128 | head -n 1`, target, proxyHost)
+		out := strings.TrimSpace(run(t, m, id, "sh", "-c", script).Output)
 		t.Logf("CONNECT %s -> %q", target, out)
 		return out
 	}
-	if got := connect("allowed.test:8080"); !strings.Contains(got, " 200") {
+	sh := func(id, script string) ports.ExecResult {
+		res := run(t, m, id, "sh", "-c", script+" 2>&1")
+		t.Logf("%s -> exit %d %q", script, res.ExitCode, res.Output)
+		return res
+	}
+	if got := connect(sb.ID, "allowed.test:8080"); !strings.Contains(got, " 200") {
 		t.Fatalf("CONNECT allowlisted host = %q, want 200", got)
 	}
-	for _, target := range []string{"denied.test:8080", upIP + ":8080", "allowed.test:9090"} {
-		if got := connect(target); !strings.Contains(got, " 403") {
+	for _, target := range []string{
+		"denied.test:8080", upIP + ":8080", "allowed.test:9090",
+		"169.254.169.254:80",   // cloud metadata, even when allowlisted
+		outGW + ":" + hostPort, // Docker host gateway, even when allowlisted
+	} {
+		if got := connect(sb.ID, target); !strings.Contains(got, " 403") {
 			t.Errorf("CONNECT %s = %q, want 403", target, got)
 		}
 	}
-	// Plain HTTP through HTTP_PROXY: the upstream (itself a proxy) answers a
-	// non-proxy request with 500, which proves the request reached it.
-	if got := run(t, m, sb.ID, "sh", "-c", "wget -q -O- http://allowed.test:8080/ 2>&1").Output; !strings.Contains(got, "500") {
-		t.Errorf("GET allowlisted host via HTTP_PROXY = %q, want the upstream's 500", got)
+	// HTTPS end to end: git honors HTTPS_PROXY, the proxy checks the SNI,
+	// and the upstream's 418 proves the TLS session reached it.
+	if got := sh(sb.ID, "git -c http.sslVerify=false ls-remote https://allowed.test:8443/r").Output; !strings.Contains(got, "418") {
+		t.Errorf("HTTPS to allowlisted host = %q, want the upstream's 418", got)
 	}
-	if got := run(t, m, sb.ID, "sh", "-c", "wget -q -O- http://denied.test:8080/ 2>&1").Output; !strings.Contains(got, "403") {
+	if got := sh(sb.ID, "git -c http.sslVerify=false ls-remote https://denied.test:8443/r").Output; !strings.Contains(got, "403") {
+		t.Errorf("HTTPS to unlisted host = %q, want 403", got)
+	}
+	// A tunnel that does not start with TLS is closed.
+	if got := sh(sb.ID, fmt.Sprintf(`printf 'CONNECT allowed.test:8443 HTTP/1.1\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n' | nc -w 3 %s 3128`, proxyHost)).Output; strings.Contains(got, "418") || strings.Contains(got, "400") {
+		t.Errorf("non-TLS tunnel reached the upstream: %q", got)
+	}
+	// Plain HTTP through HTTP_PROXY.
+	if got := sh(sb.ID, "wget -q -O- http://allowed.test:8080/").Output; !strings.Contains(got, "418") {
+		t.Errorf("GET allowlisted host via HTTP_PROXY = %q, want the upstream's 418", got)
+	}
+	if got := sh(sb.ID, "wget -q -O- http://denied.test:8080/").Output; !strings.Contains(got, "403") {
 		t.Errorf("GET unlisted host via HTTP_PROXY = %q, want 403", got)
 	}
-	// Bypassing the proxy: no route out of the internal network, even to an
-	// address the proxy itself can reach.
-	for _, target := range []string{upIP + " 8080", "allowed.test 8080", "1.1.1.1 443"} {
-		res := run(t, m, sb.ID, "sh", "-c", "nc -z -w 3 "+target+" 2>&1")
-		t.Logf("direct %s -> exit %d %q", target, res.ExitCode, res.Output)
-		if res.ExitCode == 0 {
+
+	// Bypassing the proxy: no route out, to the upstream, the internet, the
+	// host's gateways, or cloud metadata.
+	sbIns, err := engine.NetworkInspect(ctx, sbNet, client.NetworkInspectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets := []string{upIP + " 8080", "allowed.test 8080", "1.1.1.1 443", "169.254.169.254 80",
+		outGW + " " + hostPort, "172.17.0.1 " + hostPort}
+	for _, c := range sbIns.Network.IPAM.Config {
+		if c.Gateway.IsValid() {
+			targets = append(targets, c.Gateway.String()+" "+hostPort)
+		}
+	}
+	for _, target := range targets {
+		if res := sh(sb.ID, "nc -z -w 3 "+target); res.ExitCode == 0 {
 			t.Errorf("direct connect to %s succeeded; the sandbox bypassed the proxy", target)
 		}
 	}
-
-	// The proxy is reused across sandboxes and never listed as one.
-	start := time.Now()
-	list, err := m.ListSandboxes(ctx)
-	if err != nil || len(list) != 1 || list[0].ID != sb.ID {
-		t.Fatalf("list = %+v, %v", list, err)
+	// DNS: only Docker's embedded resolver for the proxy alias; nothing else
+	// resolves, so DNS cannot carry data out.
+	if res := sh(sb.ID, "nslookup "+proxyHost); res.ExitCode != 0 {
+		t.Errorf("proxy alias does not resolve: %q", res.Output)
 	}
-	if err := m.ensureEgressProxy(ctx); err != nil {
+	for _, name := range []string{"example.com", "allowed.test"} {
+		if res := sh(sb.ID, "nslookup "+name); res.ExitCode == 0 && !strings.Contains(res.Output, "can't find") && !strings.Contains(res.Output, "SERVFAIL") {
+			t.Errorf("sandbox resolved %s: %q", name, res.Output)
+		}
+	}
+	// IPv6 is off: no addresses at all, not even link-local.
+	if got := strings.TrimSpace(sh(sb.ID, "cat /proc/sys/net/ipv6/conf/all/disable_ipv6; wc -l < /proc/net/if_inet6 || echo 0").Output); !strings.HasPrefix(got, "1") || !strings.HasSuffix(got, "0") {
+		t.Errorf("IPv6 state = %q, want disabled with no addresses", got)
+	}
+
+	// Sandboxes cannot reach each other.
+	sb2 := newSandbox()
+	sh(sb2.ID, "(while true; do nc -l -p 9000 </dev/null; done) >/dev/null 2>&1 &")
+	sb2Ins, err := engine.ContainerInspect(ctx, sb2.ID, client.ContainerInspectOptions{})
+	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := engine.ContainerInspect(ctx, m.egressProxyName(), client.ContainerInspectOptions{})
-	if err != nil || !p.Container.State.Running || p.Container.State.StartedAt == "" {
-		t.Fatalf("proxy: %+v, %v", p.Container.State, err)
+	sb2IP := sb2Ins.Container.NetworkSettings.Networks[egressNetworkOf(t, engine, sb2.ID)].IPAddress.String()
+	if res := sh(sb2.ID, "sleep 0.5; nc -z -w 3 "+sb2IP+" 9000"); res.ExitCode != 0 {
+		t.Fatalf("listener in second sandbox not up")
 	}
-	if started, _ := time.Parse(time.RFC3339Nano, p.Container.State.StartedAt); started.After(start) {
-		t.Fatal("unchanged proxy was recreated")
+	if res := sh(sb.ID, "nc -z -w 3 "+sb2IP+" 9000"); res.ExitCode == 0 {
+		t.Error("one sandbox reached another")
+	}
+
+	// The proxy is reused across sandboxes and never listed as one.
+	list, err := m.ListSandboxes(ctx)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("list = %+v, %v", list, err)
+	}
+	p, err := engine.ContainerInspect(ctx, m.egressProxyName(), client.ContainerInspectOptions{})
+	if err != nil || p.Container.NetworkSettings.Networks[sbNet] == nil {
+		t.Fatalf("proxy: %v", err)
+	}
+	proxyID := p.Container.ID
+
+	// Proxy restart recovery: an engine restart keeps its attachments, and
+	// a removed proxy is recreated and reattached to surviving sandboxes'
+	// networks by the next allowlist sandbox.
+	if _, err := engine.ContainerRestart(ctx, proxyID, client.ContainerRestartOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if res := sh(sb.ID, fmt.Sprintf("for i in $(seq 1 50); do nc -z -w 1 %s 3128 && exit 0; sleep 0.2; done; exit 1", proxyHost)); res.ExitCode != 0 {
+		t.Fatal("proxy unreachable after restart")
+	}
+	if got := connect(sb.ID, "allowed.test:8080"); !strings.Contains(got, " 200") {
+		t.Errorf("CONNECT after proxy restart = %q, want 200", got)
+	}
+	if _, err := engine.ContainerRemove(ctx, proxyID, client.ContainerRemoveOptions{Force: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := connect(sb.ID, "allowed.test:8080"); strings.Contains(got, " 200") {
+		t.Fatalf("CONNECT with the proxy removed = %q", got)
+	}
+	newSandbox()
+	if got := connect(sb.ID, "allowed.test:8080"); !strings.Contains(got, " 200") {
+		t.Errorf("CONNECT from an existing sandbox after proxy recreation = %q, want 200", got)
+	}
+
+	// Removing a sandbox removes its network.
+	if err := m.RemoveSandbox(ctx, sb.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.NetworkInspect(ctx, sbNet, client.NetworkInspectOptions{}); err == nil {
+		t.Errorf("egress network %s outlived its sandbox", sbNet)
 	}
 
 	// The default outbound network is Docker's default bridge, which cannot
 	// be combined with a user-defined network at create.
 	m2, err := NewManager(engine, Options{
-		WorktreeRoot: root, Instance: "test-bridge-" + sfx,
-		Egress: Egress{Network: internalNet, ProxyURL: "http://bridge-proxy-" + sfx + ":3128", ProxyImage: proxyImage},
+		WorktreeRoot: root, Instance: "test-bridge-" + sfx, Keepalive: []string{"sleep", "3600"},
+		Egress: Egress{Network: "munibot-egress-b-" + sfx, ProxyURL: "http://bridge-proxy-" + sfx + ":3128", ProxyImage: proxyImage},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		_, _ = engine.ContainerRemove(context.Background(), m2.egressProxyName(), client.ContainerRemoveOptions{Force: true})
-	})
-	if err := m2.ensureEgressProxy(ctx); err != nil {
-		t.Fatalf("proxy on the default bridge: %v", err)
-	}
+	cleanupInstance(t, engine, m2)
+	sb3 := createSandbox(t, m2, ports.SandboxSpec{Owner: testOwner(), Image: image, WorktreePath: writableWorktree(t, root), Network: ports.NetworkAllowlist})
 	p, err = engine.ContainerInspect(ctx, m2.egressProxyName(), client.ContainerInspectOptions{})
-	if err != nil || p.Container.NetworkSettings.Networks["bridge"] == nil || p.Container.NetworkSettings.Networks[internalNet] == nil {
+	if err != nil || p.Container.NetworkSettings.Networks["bridge"] == nil || p.Container.NetworkSettings.Networks[egressNetworkOf(t, engine, sb3.ID)] == nil {
 		t.Fatalf("proxy networks = %+v, %v", p.Container.NetworkSettings, err)
 	}
+}
+
+func egressNetworkOf(t *testing.T, engine *client.Client, id string) string {
+	t.Helper()
+	res, err := engine.ContainerInspect(context.Background(), id, client.ContainerInspectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := res.Container.Config.Labels[LabelEgressNetwork]
+	if n == "" || res.Container.NetworkSettings.Networks[n] == nil {
+		t.Fatalf("sandbox %s is not on its egress network %q", id, n)
+	}
+	return n
 }
