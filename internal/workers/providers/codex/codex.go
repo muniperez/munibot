@@ -32,7 +32,7 @@ var (
 )
 
 // Config selects one installed Codex CLI and account. CLIVersion must be the
-// exact release this adapter has verified.
+// pinned release; transport verification remains unset until a live smoke.
 type Config struct {
 	Executable    string
 	CLIVersion    string
@@ -51,7 +51,7 @@ func New(cfg Config) (*headless.Worker, error) {
 	if cfg.CLIVersion != VerifiedCLIVersion {
 		return nil, &workers.Error{
 			Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderCodex,
-			Transport: Transport, Diagnostic: "pin the verified Codex CLI version " + VerifiedCLIVersion,
+			Transport: Transport, Diagnostic: "pin the supported Codex CLI version " + VerifiedCLIVersion,
 		}
 	}
 	if cfg.CredentialRef == "" {
@@ -129,8 +129,6 @@ func New(cfg Config) (*headless.Worker, error) {
 		ControlLimits:     "Non-interactive mode does not mediate permission requests; execution uses the workspace-write sandbox and never approval.",
 		ResumeNote:        resumeNote(cfg.SessionIDKey),
 		AdapterVersion:    adapterVersion,
-		VerifiedAt:        time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC),
-		TestedRange:       VerifiedCLIVersion,
 		CancellationBound: 2 * time.Second,
 		Logger:            cfg.Logger,
 	})
@@ -238,7 +236,7 @@ func (l probeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (wo
 	if err != nil {
 		return nil, err
 	}
-	version, ok := parseVersion(versionOut.stdout)
+	version, ok := parseVersion(versionOut.text())
 	if !ok || versionOut.waitErr != nil {
 		return nil, &workers.Error{
 			Kind: workers.ErrProviderUnavailable, Provider: workers.ProviderCodex,
@@ -252,7 +250,7 @@ func (l probeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (wo
 	if err != nil {
 		return nil, err
 	}
-	authenticated := authOut.waitErr == nil && isChatGPTLogin(authOut.stdout)
+	authenticated := authOut.waitErr == nil && isChatGPTLogin(authOut.text())
 	data, err := json.Marshal(probeStatus{Version: version, Authenticated: &authenticated})
 	if err != nil {
 		return nil, fmt.Errorf("encode Codex probe result: %w", err)
@@ -273,8 +271,11 @@ func isChatGPTLogin(output string) bool {
 
 type probeCapture struct {
 	stdout  string
+	stderr  string
 	waitErr error
 }
+
+func (c probeCapture) text() string { return c.stdout + "\n" + c.stderr }
 
 func captureProbe(ctx context.Context, launcher workers.Launcher, req workers.LaunchRequest) (probeCapture, error) {
 	proc, err := launcher.Start(ctx, req)
@@ -300,7 +301,7 @@ func captureProbe(ctx context.Context, launcher workers.Launcher, req workers.La
 		_ = proc.Kill()
 		return probeCapture{}, err
 	}
-	return probeCapture{stdout: stdout.String(), waitErr: waitErr}, nil
+	return probeCapture{stdout: stdout.String(), stderr: stderr.String(), waitErr: waitErr}, nil
 }
 
 type boundedCapture struct{ bytes.Buffer }
@@ -356,7 +357,7 @@ func buildCommand(req headless.CommandRequest) (headless.Command, error) {
 			Transport: Transport, Diagnostic: "Codex task prompt is empty",
 		}
 	}
-	args := []string{"exec", "--json", "--sandbox", "workspace-write", "--ask-for-approval", "never"}
+	args := []string{"exec", "--json", "--sandbox", "workspace-write", "-c", `approval_policy="never"`}
 	if req.Model != "" {
 		if !modelPattern.MatchString(req.Model) {
 			return headless.Command{}, &workers.Error{
@@ -377,10 +378,14 @@ func buildCommand(req headless.CommandRequest) (headless.Command, error) {
 type codexEvent struct {
 	Type     string `json:"type"`
 	ThreadID string `json:"thread_id"`
+	Message  string `json:"message"`
 	Item     struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 	} `json:"item"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error"`
 	Usage *struct {
 		InputTokens  *int64 `json:"input_tokens"`
 		OutputTokens *int64 `json:"output_tokens"`
@@ -414,12 +419,20 @@ func codexMapper(raw json.RawMessage) ([]headless.Item, error) {
 		items := usageItems(line.Usage)
 		return append(items, headless.Item{Finish: &workers.SessionResult{Outcome: workers.OutcomeSuccess}}), nil
 	case "turn.failed", "error":
+		message := line.Message
+		if line.Error != nil && line.Error.Message != "" {
+			message = line.Error.Message
+		}
+		failure := headless.ClassifyText(headless.DefaultRules, message)
+		if failure == nil {
+			failure = &workers.Error{
+				Kind: workers.ErrSessionFailed, Diagnostic: "Codex reported a failed turn",
+			}
+		}
+		failure.Provider, failure.Transport = workers.ProviderCodex, Transport
 		return []headless.Item{{Finish: &workers.SessionResult{
 			Outcome: workers.OutcomeFailed,
-			Error: &workers.Error{
-				Kind: workers.ErrSessionFailed, Provider: workers.ProviderCodex,
-				Transport: Transport, Diagnostic: "Codex reported a failed turn",
-			},
+			Error:   failure,
 		}}}, nil
 	}
 	return nil, nil

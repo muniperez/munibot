@@ -6,9 +6,11 @@ import (
 	"errors"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/muniperez/munibot/internal/workers"
 	"github.com/muniperez/munibot/internal/workers/headless"
@@ -22,11 +24,12 @@ func TestNewRequiresPinnedVerifiedRelease(t *testing.T) {
 	}
 }
 
-func TestCapabilitiesRequireAuthAndExactVersionAndAreRegistrySelectable(t *testing.T) {
+func TestCapabilitiesRequireAuthAndExactVersionAndRemainUnverified(t *testing.T) {
 	tests := []struct {
 		name        string
 		version     string
 		loginOutput string
+		loginStderr string
 		loginErr    error
 		wantErr     workers.ErrorKind
 	}{
@@ -34,6 +37,11 @@ func TestCapabilitiesRequireAuthAndExactVersionAndAreRegistrySelectable(t *testi
 			name:        "authenticated",
 			version:     "codex-cli " + VerifiedCLIVersion,
 			loginOutput: "Logged in using ChatGPT",
+		},
+		{
+			name:        "authentication status on stderr",
+			version:     "codex-cli " + VerifiedCLIVersion,
+			loginStderr: "Logged in using ChatGPT",
 		},
 		{
 			name:     "not authenticated",
@@ -62,7 +70,10 @@ func TestCapabilitiesRequireAuthAndExactVersionAndAreRegistrySelectable(t *testi
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			launcher := &fakeLauncher{version: tt.version, loginOutput: tt.loginOutput, loginErr: tt.loginErr}
+			launcher := &fakeLauncher{
+				version: tt.version, loginOutput: tt.loginOutput,
+				loginStderr: tt.loginStderr, loginErr: tt.loginErr,
+			}
 			worker := newTestWorker(t, launcher, nil)
 			caps, err := worker.Capabilities(context.Background())
 			if tt.wantErr != "" {
@@ -78,8 +89,8 @@ func TestCapabilitiesRequireAuthAndExactVersionAndAreRegistrySelectable(t *testi
 			if caps.Runtime.CLIVersion != VerifiedCLIVersion || caps.Authentication != workers.Supported {
 				t.Fatalf("unexpected runtime/authentication: %+v", caps)
 			}
-			if caps.Verification.At.IsZero() || caps.Verification.TestedRange != VerifiedCLIVersion {
-				t.Fatalf("verification metadata missing: %+v", caps.Verification)
+			if !caps.Verification.At.IsZero() || caps.Verification.TestedRange != "" {
+				t.Fatalf("un-smoked provider has verification metadata: %+v", caps.Verification)
 			}
 			if caps.Features[workers.FeaturePermissionPause] != workers.Unsupported {
 				t.Fatalf("permission mediation = %q, want unsupported", caps.Features[workers.FeaturePermissionPause])
@@ -88,14 +99,12 @@ func TestCapabilitiesRequireAuthAndExactVersionAndAreRegistrySelectable(t *testi
 			if err != nil {
 				t.Fatal(err)
 			}
-			selection, err := registry.Select(context.Background(), workers.SelectionRequest{
+			_, err = registry.Select(context.Background(), workers.SelectionRequest{
 				Provider: workers.ProviderCodex, Headless: Transport, CredentialRef: testCredential,
 			})
-			if err != nil {
-				t.Fatalf("registry selection error = %v", err)
-			}
-			if selection.Transport != Transport {
-				t.Fatalf("selected transport = %q, want %q", selection.Transport, Transport)
+			var selectionErr *workers.Error
+			if !errors.As(err, &selectionErr) || selectionErr.Kind != workers.ErrTransportUnavailable {
+				t.Fatalf("registry selection error = %v, want unverified transport", err)
 			}
 
 			launcher.mu.Lock()
@@ -178,10 +187,14 @@ func TestStartParsesCodexJSONLAndKeepsPromptOutOfArguments(t *testing.T) {
 		t.Fatal("Codex session process was not launched")
 	}
 	joined := strings.Join(run.Args, " ")
-	for _, want := range []string{"exec", "--json", "--sandbox workspace-write", "--ask-for-approval never", "-"} {
+	for _, want := range []string{"exec", "--json", "--sandbox workspace-write", "-c", `approval_policy="never"`, "-"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("session arguments %q missing %q", joined, want)
 		}
+	}
+	wantArgs := []string{"exec", "--json", "--sandbox", "workspace-write", "-c", `approval_policy="never"`, "-"}
+	if !slices.Equal(run.Args, wantArgs) {
+		t.Fatalf("session arguments = %#v, want %#v", run.Args, wantArgs)
 	}
 	if strings.Contains(joined, prompt) || strings.Contains(joined, "acceptance condition") {
 		t.Fatalf("task content leaked into process arguments: %q", joined)
@@ -219,7 +232,7 @@ func TestResumeNeedsSessionKeyAndUsesNativeResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(cmd.Args, " ") != "exec --json --sandbox workspace-write --ask-for-approval never resume native-thread -" {
+	if strings.Join(cmd.Args, " ") != `exec --json --sandbox workspace-write -c approval_policy="never" resume native-thread -` {
 		t.Fatalf("resume args = %q", cmd.Args)
 	}
 }
@@ -263,7 +276,7 @@ func TestBuildCommandValidatesModelArgument(t *testing.T) {
 	}
 }
 
-func TestConfiguredModelsEnableSelectionWithoutClaimingAuthoritativeIdentity(t *testing.T) {
+func TestConfiguredModelsRemainNonAuthoritativeWithoutLiveVerification(t *testing.T) {
 	launcher := &fakeLauncher{
 		version:     "codex-cli " + VerifiedCLIVersion,
 		loginOutput: "Logged in using ChatGPT",
@@ -280,24 +293,84 @@ func TestConfiguredModelsEnableSelectionWithoutClaimingAuthoritativeIdentity(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	selection, err := registry.Select(context.Background(), workers.SelectionRequest{
-		Provider: workers.ProviderCodex, Model: "codex-latest",
-		Headless: Transport, CredentialRef: testCredential,
-	})
+	caps, err := worker.Capabilities(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if selection.Model != "gpt-6.1-codex" {
-		t.Fatalf("canonical model = %q", selection.Model)
+	if len(caps.Models) != 1 || caps.Models[0].Authoritative {
+		t.Fatalf("configured model identity should remain non-authoritative: %+v", caps.Models)
 	}
-	if len(selection.Capabilities.Models) != 1 || selection.Capabilities.Models[0].Authoritative {
-		t.Fatalf("configured model identity should remain non-authoritative: %+v", selection.Capabilities.Models)
+	_, err = registry.Select(context.Background(), workers.SelectionRequest{
+		Provider: workers.ProviderCodex, Model: "codex-latest",
+		Headless: Transport, CredentialRef: testCredential,
+	})
+	var selectionErr *workers.Error
+	if !errors.As(err, &selectionErr) || selectionErr.Kind != workers.ErrTransportUnavailable {
+		t.Fatalf("unverified Codex adapter selected: %v", err)
 	}
 }
 
-func TestSmokeCodexProbe(t *testing.T) {
+func TestFailedTurnsUseDefaultClassification(t *testing.T) {
+	tests := []struct {
+		name string
+		line string
+		kind workers.ErrorKind
+	}{
+		{
+			name: "quota",
+			line: `{"type":"turn.failed","error":{"message":"quota exceeded"}}`,
+			kind: workers.ErrQuotaExhausted,
+		},
+		{
+			name: "rate limited",
+			line: `{"type":"error","message":"HTTP 429 too many requests"}`,
+			kind: workers.ErrRateLimited,
+		},
+		{
+			name: "generic failure",
+			line: `{"type":"turn.failed","error":{"message":"model execution failed"}}`,
+			kind: workers.ErrSessionFailed,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			launcher := &fakeLauncher{
+				version: "codex-cli " + VerifiedCLIVersion, loginOutput: "Logged in using ChatGPT",
+				sessionOutput: strings.Join([]string{
+					`{"type":"thread.started","thread_id":"thread-fixture"}`, tt.line, "",
+				}, "\n"),
+			}
+			worker := newTestWorker(t, launcher, nil)
+			dir, err := os.Getwd()
+			if err != nil {
+				t.Fatal(err)
+			}
+			session, err := worker.Start(context.Background(), workers.StartRequest{
+				Provider: workers.ProviderCodex, Transport: Transport, WorkspaceID: "workspace",
+				TaskID: "task", AttemptID: "attempt", WorkingDir: dir,
+				Prompt: "synthetic task", EnvAllowlist: []string{"CODEX_HOME"},
+				CredentialRef: testCredential,
+				Policy:        workers.PolicyContext{Role: workers.RoleDelegated},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got workers.ErrorKind
+			for event := range session.Events() {
+				if event.Kind == workers.EventSessionFinished && event.Result != nil && event.Result.Error != nil {
+					got = event.Result.Error.Kind
+				}
+			}
+			if got != tt.kind {
+				t.Fatalf("terminal error kind = %q, want %q", got, tt.kind)
+			}
+		})
+	}
+}
+
+func TestSmokeCodexSession(t *testing.T) {
 	if os.Getenv("MUNIBOT_SMOKE") != "1" {
-		t.Skip("set MUNIBOT_SMOKE=1 to probe a real authenticated Codex CLI")
+		t.Skip("set MUNIBOT_SMOKE=1 to run a real Codex CLI session")
 	}
 	executable := os.Getenv("CODEX_EXECUTABLE")
 	if executable == "" {
@@ -310,12 +383,36 @@ func TestSmokeCodexProbe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	caps, err := worker.Capabilities(context.Background())
+	dir, err := os.Getwd()
 	if err != nil {
-		t.Fatalf("Codex auth/version smoke probe: %v", err)
+		t.Fatal(err)
 	}
-	if caps.Authentication != workers.Supported || caps.Runtime.CLIVersion != VerifiedCLIVersion {
-		t.Fatalf("unexpected Codex smoke result: runtime=%+v auth=%q", caps.Runtime, caps.Authentication)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	session, err := worker.Start(ctx, workers.StartRequest{
+		Provider: workers.ProviderCodex, Transport: Transport, WorkspaceID: "smoke-workspace",
+		TaskID: "smoke-task", AttemptID: "smoke-attempt", WorkingDir: dir,
+		Prompt:       "Reply exactly: MUNIBOT CODEX SMOKE OK. Do not inspect or modify files.",
+		EnvAllowlist: []string{"CODEX_HOME"}, CredentialRef: "smoke-account",
+		Policy: workers.PolicyContext{Role: workers.RoleDelegated},
+	})
+	if err != nil {
+		t.Fatalf("Codex session smoke: %v", err)
+	}
+	var (
+		answered  bool
+		succeeded bool
+	)
+	for event := range session.Events() {
+		if event.Kind == workers.EventAssistantMessage && strings.Contains(event.Text, "MUNIBOT CODEX SMOKE OK") {
+			answered = true
+		}
+		if event.Kind == workers.EventSessionFinished && event.Result != nil {
+			succeeded = event.Result.Outcome == workers.OutcomeSuccess
+		}
+	}
+	if !answered || !succeeded {
+		t.Fatalf("Codex smoke did not complete successfully: answered=%v succeeded=%v", answered, succeeded)
 	}
 }
 
@@ -341,6 +438,7 @@ type fakeLauncher struct {
 	mu            sync.Mutex
 	version       string
 	loginOutput   string
+	loginStderr   string
 	loginErr      error
 	sessionOutput string
 	requests      []workers.LaunchRequest
@@ -355,25 +453,26 @@ func (l *fakeLauncher) Start(_ context.Context, req workers.LaunchRequest) (work
 	copyReq.EnvAllowlist = append([]string(nil), req.EnvAllowlist...)
 	l.requests = append(l.requests, copyReq)
 	var stdout string
+	var stderr string
 	var waitErr error
 	switch strings.Join(req.Args, " ") {
 	case "--version":
 		stdout = l.version
 	case "login status":
-		stdout, waitErr = l.loginOutput, l.loginErr
+		stdout, stderr, waitErr = l.loginOutput, l.loginStderr, l.loginErr
 	default:
 		stdout = l.sessionOutput
 		l.sessionInput = &captureStdin{}
 		return &fakeProcess{
 			stdin:  l.sessionInput,
 			stdout: io.NopCloser(strings.NewReader(stdout)),
-			stderr: io.NopCloser(strings.NewReader("")),
+			stderr: io.NopCloser(strings.NewReader(stderr)),
 		}, nil
 	}
 	return &fakeProcess{
 		stdin:   &captureStdin{},
 		stdout:  io.NopCloser(strings.NewReader(stdout)),
-		stderr:  io.NopCloser(strings.NewReader("")),
+		stderr:  io.NopCloser(strings.NewReader(stderr)),
 		waitErr: waitErr,
 	}, nil
 }
