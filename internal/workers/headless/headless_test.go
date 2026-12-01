@@ -308,8 +308,17 @@ func TestCancelAfterReadyWithFullBufferDoesNotHang(t *testing.T) {
 
 func TestOutputBudgetCountsBlankLinesStderrAndTeardown(t *testing.T) {
 	for _, scenario := range []contracttest.Scenario{"blank_flood", "stderr_flood", "overflow_after_result"} {
-		r := finalResult(t, scenario, func(r *workers.StartRequest) { r.Limits.MaxOutputBytes = 300 })
-		if r.Error == nil || !errors.Is(r.Error, workers.ErrSessionFailed) {
+		// The budget can trip before the startup handshake completes, which
+		// fails Start itself, or after it, which fails the final result.
+		s, err := start(t, scenario, func(r *workers.StartRequest) { r.Limits.MaxOutputBytes = 300 })
+		if err != nil {
+			if !errors.Is(err, workers.ErrSessionFailed) {
+				t.Errorf("%s: start error %v", scenario, err)
+			}
+			continue
+		}
+		events := drain(t, s)
+		if r := events[len(events)-1].Result; r.Error == nil || !errors.Is(r.Error, workers.ErrSessionFailed) {
 			t.Errorf("%s: got %+v", scenario, r)
 		}
 	}
