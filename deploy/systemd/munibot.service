@@ -10,7 +10,7 @@ Group=munibot
 WorkingDirectory=/var/lib/munibot
 Environment=MUNIBOT_CONFIG=/etc/munibot/config.yaml
 EnvironmentFile=-/etc/munibot/munibot.env
-ExecStart=/usr/local/bin/munibot serve
+ExecStart=/usr/local/bin/munibot serve --config /etc/munibot/config.yaml
 Restart=on-failure
 RestartSec=5s
 StateDirectory=munibot

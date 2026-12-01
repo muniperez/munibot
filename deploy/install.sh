@@ -61,7 +61,7 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 tag_version=${tag#v}
-archive="munibot_${tag_version}_Linux_${arch}.tar.gz"
+archive="munibot_${tag_version}_linux_${arch}.tar.gz"
 release_url="$releases_url/download/$tag"
 
 if [ "$(id -u)" -eq 0 ]; then
