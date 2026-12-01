@@ -97,6 +97,7 @@ type location struct {
 	channelID string // channel or thread the event happened in
 	parentID  string // configured channel
 	thread    bool
+	job       domain.JobID // trusted binding of a thread; zero in channels
 }
 
 func (l location) binding() ports.Binding {
@@ -117,7 +118,13 @@ func (in *Inbound) locate(ctx context.Context, guildID, channelID string) (locat
 	if _, ok := in.allowed[info.ParentID]; !ok {
 		return location{}, false
 	}
-	return location{guildID: guildID, channelID: channelID, parentID: info.ParentID, thread: true}, true
+	// A thread under a configured channel is trusted only when MuniBot bound
+	// it to a job; anyone can create other threads.
+	job := in.threadJob(ctx, channelID)
+	if job.IsZero() {
+		return location{}, false
+	}
+	return location{guildID: guildID, channelID: channelID, parentID: info.ParentID, thread: true, job: job}, true
 }
 
 func identity(id, name string) domain.ExternalIdentity {
@@ -158,18 +165,15 @@ func (in *Inbound) HandleMessage(ctx context.Context, m Message) {
 	id := identity(m.AuthorID, m.AuthorName)
 	dm, err := in.cfg.Conn.OpenDM(ctx, m.AuthorID)
 	if err != nil {
+		in.seen.remove("m:" + m.ID)
 		in.log.WarnContext(ctx, "chat turn dropped: no private reply destination", "event", m.ID, "err", err)
 		return
-	}
-	var jobID domain.JobID
-	if loc.thread {
-		jobID = in.threadJob(ctx, loc.channelID)
 	}
 	_, err = in.cfg.ControlPlane.Chat(ctx, ports.ChatInput{
 		Inbound: ports.Inbound{Identity: id, Binding: loc.binding(), Event: loc.event(m.ID, false)},
 		Route:   domain.ReplyRoute{Source: domain.SourceDiscord, Destination: dm, Recipient: id, Private: true},
 		Text:    text,
-		JobID:   jobID,
+		JobID:   loc.job,
 	})
 	if err != nil {
 		in.forget("m:"+m.ID, err)
@@ -199,14 +203,21 @@ func (in *Inbound) HandleInteraction(ctx context.Context, i Interaction) {
 	if i.UserIsBot || i.UserID == "" {
 		return
 	}
+	if !in.seen.add("i:" + i.ID) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(ctx, in.cfg.Timeout)
 	defer cancel()
+	// Discord drops interactions not acknowledged within 3 seconds, so
+	// acknowledge before any lookup or control-plane call.
+	if err := in.cfg.Conn.Defer(ctx, i); err != nil {
+		in.seen.remove("i:" + i.ID)
+		in.log.WarnContext(ctx, "defer interaction failed", "event", i.ID, "err", err)
+		return
+	}
 	loc, ok := in.locate(ctx, i.GuildID, i.ChannelID)
 	if !ok {
 		in.reply(ctx, i, msgDenied)
-		return
-	}
-	if !in.seen.add("i:" + i.ID) {
 		return
 	}
 	text, err := in.dispatch(ctx, i, loc)
@@ -345,18 +356,21 @@ func (in *Inbound) link(ctx context.Context, i Interaction, base ports.Inbound) 
 	return "Discord account linked.", nil
 }
 
-// jobArg takes the explicit job option, else the thread's trusted binding.
-func (in *Inbound) jobArg(ctx context.Context, i Interaction, loc location) (domain.JobID, bool) {
-	if raw := i.Options["job"]; raw != "" {
-		id, err := domain.ParseID[domain.JobID](strings.TrimSpace(raw))
-		return id, err == nil
-	}
+// jobArg returns the job a command targets. In a bound thread it is always the
+// thread's job; an explicit option naming another job is refused.
+func (in *Inbound) jobArg(_ context.Context, i Interaction, loc location) (domain.JobID, bool) {
+	raw := strings.TrimSpace(i.Options["job"])
 	if loc.thread {
-		if id := in.threadJob(ctx, loc.channelID); !id.IsZero() {
-			return id, true
+		if raw != "" && raw != loc.job.String() {
+			return domain.JobID{}, false
 		}
+		return loc.job, true
 	}
-	return domain.JobID{}, false
+	if raw == "" {
+		return domain.JobID{}, false
+	}
+	id, err := domain.ParseID[domain.JobID](raw)
+	return id, err == nil
 }
 
 // parseIssueURL accepts only a github.com issue URL and keeps reference

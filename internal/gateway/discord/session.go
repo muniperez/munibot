@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"sync/atomic"
 
 	"github.com/bwmarrin/discordgo"
 )
@@ -38,6 +40,9 @@ type Interaction struct {
 	// Command is the top-level command name without the slash.
 	Command string
 	Options map[string]string
+	// CustomID is set for button clicks (Component is true).
+	Component bool
+	CustomID  string
 
 	raw *discordgo.Interaction
 }
@@ -61,8 +66,10 @@ type Conn interface {
 	Channel(ctx context.Context, id string) (ChannelInfo, error)
 	// OpenDM returns the ID of the direct-message channel with a user.
 	OpenDM(ctx context.Context, userID string) (string, error)
-	// Respond answers an interaction with an ephemeral message that mentions
-	// nobody.
+	// Defer acknowledges an interaction with an ephemeral "thinking" state,
+	// which Discord requires within 3 seconds.
+	Defer(ctx context.Context, in Interaction) error
+	// Respond fills in the deferred response with text that mentions nobody.
 	Respond(ctx context.Context, in Interaction, text string) error
 	// RegisterCommands installs the slash commands.
 	RegisterCommands(ctx context.Context) error
@@ -108,7 +115,8 @@ func (s *Session) Run(ctx context.Context) error {
 // GoConn is the discordgo-backed Conn. Create it with NewGoConn; the caller
 // resolves the token from its secret reference, and it is never logged.
 type GoConn struct {
-	s *discordgo.Session
+	s     *discordgo.Session
+	botID atomic.Pointer[string] // set from the Ready event
 }
 
 // NewGoConn builds a discordgo session for the token.
@@ -129,6 +137,12 @@ var noMentions = &discordgo.MessageAllowedMentions{Parse: []discordgo.AllowedMen
 
 // Open implements Conn.
 func (c *GoConn) Open(_ context.Context, h Handlers) error {
+	c.s.AddHandler(func(_ *discordgo.Session, r *discordgo.Ready) {
+		if r.User != nil {
+			id := r.User.ID
+			c.botID.Store(&id)
+		}
+	})
 	c.s.AddHandler(func(_ *discordgo.Session, m *discordgo.MessageCreate) {
 		if m.Message == nil || m.Author == nil {
 			return
@@ -146,7 +160,7 @@ func (c *GoConn) Open(_ context.Context, h Handlers) error {
 		})
 	})
 	c.s.AddHandler(func(_ *discordgo.Session, i *discordgo.InteractionCreate) {
-		if i.Type != discordgo.InteractionApplicationCommand || i.Interaction == nil {
+		if i.Interaction == nil || (i.Type != discordgo.InteractionApplicationCommand && i.Type != discordgo.InteractionMessageComponent) {
 			return
 		}
 		user := i.User
@@ -156,22 +170,27 @@ func (c *GoConn) Open(_ context.Context, h Handlers) error {
 		if user == nil {
 			return
 		}
-		data := i.ApplicationCommandData()
-		opts := make(map[string]string, len(data.Options))
-		for _, o := range data.Options {
-			opts[o.Name] = o.StringValue()
-		}
-		h.Interaction(Interaction{
+		in := Interaction{
 			ID:        i.ID,
 			GuildID:   i.GuildID,
 			ChannelID: i.ChannelID,
 			UserID:    user.ID,
 			UserName:  user.Username,
 			UserIsBot: user.Bot,
-			Command:   data.Name,
-			Options:   opts,
 			raw:       i.Interaction,
-		})
+		}
+		if i.Type == discordgo.InteractionMessageComponent {
+			in.Component = true
+			in.CustomID = i.MessageComponentData().CustomID
+		} else {
+			data := i.ApplicationCommandData()
+			in.Command = data.Name
+			in.Options = make(map[string]string, len(data.Options))
+			for _, o := range data.Options {
+				in.Options[o.Name] = o.StringValue()
+			}
+		}
+		h.Interaction(in)
 	})
 	if err := c.s.Open(); err != nil {
 		return fmt.Errorf("open discord websocket: %w", err)
@@ -184,8 +203,8 @@ func (c *GoConn) Close() error { return c.s.Close() }
 
 // BotUserID implements Conn.
 func (c *GoConn) BotUserID() string {
-	if c.s.State != nil && c.s.State.User != nil {
-		return c.s.State.User.ID
+	if id := c.botID.Load(); id != nil {
+		return *id
 	}
 	return ""
 }
@@ -196,7 +215,7 @@ func (c *GoConn) Channel(_ context.Context, id string) (ChannelInfo, error) {
 	if err != nil {
 		ch, err = c.s.Channel(id)
 		if err != nil {
-			return ChannelInfo{}, fmt.Errorf("get discord channel: %w", err)
+			return ChannelInfo{}, restErr("get discord channel", err)
 		}
 	}
 	return ChannelInfo{ID: ch.ID, ParentID: ch.ParentID, IsThread: ch.IsThread()}, nil
@@ -206,9 +225,24 @@ func (c *GoConn) Channel(_ context.Context, id string) (ChannelInfo, error) {
 func (c *GoConn) OpenDM(_ context.Context, userID string) (string, error) {
 	ch, err := c.s.UserChannelCreate(userID)
 	if err != nil {
-		return "", fmt.Errorf("open discord dm: %w", err)
+		return "", restErr("open discord dm", err)
 	}
 	return ch.ID, nil
+}
+
+// Defer implements Conn.
+func (c *GoConn) Defer(_ context.Context, in Interaction) error {
+	if in.raw == nil {
+		return errors.New("interaction has no response handle")
+	}
+	err := c.s.InteractionRespond(in.raw, &discordgo.InteractionResponse{
+		Type: discordgo.InteractionResponseDeferredChannelMessageWithSource,
+		Data: &discordgo.InteractionResponseData{Flags: discordgo.MessageFlagsEphemeral},
+	})
+	if err != nil {
+		return restErr("defer discord interaction", err)
+	}
+	return nil
 }
 
 // Respond implements Conn.
@@ -216,18 +250,24 @@ func (c *GoConn) Respond(_ context.Context, in Interaction, text string) error {
 	if in.raw == nil {
 		return errors.New("interaction has no response handle")
 	}
-	err := c.s.InteractionRespond(in.raw, &discordgo.InteractionResponse{
-		Type: discordgo.InteractionResponseChannelMessageWithSource,
-		Data: &discordgo.InteractionResponseData{
-			Content:         text,
-			Flags:           discordgo.MessageFlagsEphemeral,
-			AllowedMentions: noMentions,
-		},
+	_, err := c.s.InteractionResponseEdit(in.raw, &discordgo.WebhookEdit{
+		Content:         &text,
+		AllowedMentions: noMentions,
 	})
 	if err != nil {
-		return fmt.Errorf("respond to discord interaction: %w", err)
+		return restErr("respond to discord interaction", err)
 	}
 	return nil
+}
+
+// restErr drops the request URL, which embeds the interaction token for
+// callbacks, keeping only the operation and the HTTP status.
+func restErr(op string, err error) error {
+	var re *discordgo.RESTError
+	if errors.As(err, &re) && re.Response != nil {
+		return fmt.Errorf("%s: discord http %d %s", op, re.Response.StatusCode, http.StatusText(re.Response.StatusCode))
+	}
+	return fmt.Errorf("%s: discord request failed", op)
 }
 
 func strOpt(name, desc string, required bool) *discordgo.ApplicationCommandOption {

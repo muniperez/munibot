@@ -17,6 +17,8 @@ type fakeConn struct {
 	channels  map[string]ChannelInfo
 	dmErr     error
 	responses []string
+	deferred  int
+	deferErr  error
 }
 
 func (f *fakeConn) Open(context.Context, Handlers) error { return nil }
@@ -33,6 +35,12 @@ func (f *fakeConn) Channel(_ context.Context, id string) (ChannelInfo, error) {
 }
 func (f *fakeConn) OpenDM(_ context.Context, u string) (string, error) {
 	return "dm-" + u, f.dmErr
+}
+func (f *fakeConn) Defer(context.Context, Interaction) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deferred++
+	return f.deferErr
 }
 func (f *fakeConn) Respond(_ context.Context, _ Interaction, text string) error {
 	f.mu.Lock()
@@ -62,6 +70,7 @@ func newTest(t *testing.T) (*Inbound, *portstest.ControlPlane, *fakeConn, *fakeL
 	t.Helper()
 	conn := &fakeConn{channels: map[string]ChannelInfo{
 		"thr":   {ID: "thr", ParentID: "chan", IsThread: true},
+		"free":  {ID: "free", ParentID: "chan", IsThread: true},
 		"other": {ID: "other"},
 		"othrt": {ID: "othrt", ParentID: "other", IsThread: true},
 	}}
@@ -116,7 +125,7 @@ func TestMessageIgnored(t *testing.T) {
 	dm := msg("e", "chan", "x")
 	dm.GuildID = ""
 	for _, m := range []Message{bot, hook, self, system, dm,
-		msg("f", "other", "x"), msg("g", "othrt", "x"), msg("h", "unknown", "x"), msg("i", "chan", "  ")} {
+		msg("f", "other", "x"), msg("k", "free", "x"), msg("g", "othrt", "x"), msg("h", "unknown", "x"), msg("i", "chan", "  ")} {
 		in.HandleMessage(context.Background(), m)
 	}
 	conn.dmErr = errors.New("dm closed")
@@ -252,5 +261,52 @@ func TestInteractionReplayIgnoredButTransientRetried(t *testing.T) {
 	in.HandleInteraction(context.Background(), cmd("i2", "work", map[string]string{"request": "x"}))
 	if len(cp.Calls) != 3 || len(conn.responses) != 3 {
 		t.Errorf("calls=%d responses=%d", len(cp.Calls), len(conn.responses))
+	}
+}
+
+func TestUnboundThreadRefused(t *testing.T) {
+	in, cp, conn, _ := newTest(t)
+	i := cmd("i1", "status", map[string]string{"job": uuid.NewString()})
+	i.ChannelID = "free"
+	in.HandleInteraction(context.Background(), i)
+	if len(cp.Calls) != 0 || conn.responses[0] != msgDenied {
+		t.Errorf("calls=%d responses=%v", len(cp.Calls), conn.responses)
+	}
+}
+
+func TestBoundThreadRejectsOtherJob(t *testing.T) {
+	in, cp, conn, _ := newTest(t)
+	i := cmd("i1", "cancel", map[string]string{"job": uuid.NewString()})
+	i.ChannelID = "thr"
+	in.HandleInteraction(context.Background(), i)
+	if len(cp.Calls) != 0 || conn.responses[0] != msgNoJob {
+		t.Errorf("calls=%d responses=%v", len(cp.Calls), conn.responses)
+	}
+}
+
+func TestInteractionDeferredBeforeWork(t *testing.T) {
+	in, cp, conn, _ := newTest(t)
+	conn.deferErr = errors.New("expired")
+	in.HandleInteraction(context.Background(), cmd("i1", "work", map[string]string{"request": "x"}))
+	if len(cp.Calls) != 0 || len(conn.responses) != 0 {
+		t.Errorf("work ran after failed defer: calls=%d responses=%v", len(cp.Calls), conn.responses)
+	}
+	conn.deferErr = nil
+	cp.SubmitFunc = func(ports.SubmitWorkInput) (ports.SubmitWorkResult, error) { return ports.SubmitWorkResult{}, nil }
+	in.HandleInteraction(context.Background(), cmd("i1", "work", map[string]string{"request": "x"}))
+	if conn.deferred != 2 || len(conn.responses) != 1 {
+		t.Errorf("deferred=%d responses=%v", conn.deferred, conn.responses)
+	}
+}
+
+func TestDMFailureDoesNotConsumeEvent(t *testing.T) {
+	in, cp, conn, _ := newTest(t)
+	cp.ChatFunc = func(ports.ChatInput) (domain.ChatMessage, error) { return domain.ChatMessage{}, nil }
+	conn.dmErr = errors.New("dm closed")
+	in.HandleMessage(context.Background(), msg("m1", "chan", "hi"))
+	conn.dmErr = nil
+	in.HandleMessage(context.Background(), msg("m1", "chan", "hi"))
+	if len(cp.Calls) != 1 {
+		t.Fatalf("calls = %d, want 1", len(cp.Calls))
 	}
 }
