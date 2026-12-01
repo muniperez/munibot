@@ -21,20 +21,6 @@ func NewQuotaRepo(db *DB) *QuotaRepo { return &QuotaRepo{db: db} }
 
 var _ ports.QuotaRepository = (*QuotaRepo)(nil)
 
-func nullTime(t time.Time) *time.Time {
-	if t.IsZero() {
-		return nil
-	}
-	return &t
-}
-
-func timeOrZero(t *time.Time) time.Time {
-	if t == nil {
-		return time.Time{}
-	}
-	return *t
-}
-
 // RecordUsage stores u; an observation whose (run, seq) exists is ignored.
 func (r *QuotaRepo) RecordUsage(ctx context.Context, u domain.UsageObservation) error {
 	if err := u.Ownership.Validate(); err != nil {
