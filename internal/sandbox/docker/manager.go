@@ -19,7 +19,7 @@ import (
 type Manager struct {
 	engine Engine
 	opts   Options
-	ids    uidGID
+	res    resolved
 }
 
 var _ ports.SandboxManager = (*Manager)(nil)
@@ -29,11 +29,11 @@ func NewManager(engine Engine, opts Options) (*Manager, error) {
 	if engine == nil {
 		return nil, fmt.Errorf("docker engine is required: %w", domain.ErrInvalid)
 	}
-	o, ids, err := opts.withDefaults()
+	o, res, err := opts.withDefaults()
 	if err != nil {
 		return nil, err
 	}
-	return &Manager{engine: engine, opts: o, ids: ids}, nil
+	return &Manager{engine: engine, opts: o, res: res}, nil
 }
 
 func newSuffix() string { return uuid.NewString() }
@@ -44,6 +44,11 @@ func (m *Manager) CreateSandbox(ctx context.Context, spec ports.SandboxSpec) (po
 	create, err := m.buildCreate(spec)
 	if err != nil {
 		return ports.Sandbox{}, err
+	}
+	if spec.Network == ports.NetworkAllowlist {
+		if err := m.checkEgressNetwork(ctx); err != nil {
+			return ports.Sandbox{}, err
+		}
 	}
 	res, err := m.engine.ContainerCreate(ctx, create)
 	if err != nil {
@@ -59,6 +64,22 @@ func (m *Manager) CreateSandbox(ctx context.Context, spec ports.SandboxSpec) (po
 	}
 	log.Info("sandbox started", "image", spec.Image, "network", create.HostConfig.NetworkMode, "provider", spec.Provider)
 	return ports.Sandbox{ID: res.ID, Owner: spec.Owner}, nil
+}
+
+// checkEgressNetwork fails closed unless the configured egress network is
+// an internal network, so allowlist sandboxes can reach only the proxy.
+func (m *Manager) checkEgressNetwork(ctx context.Context) error {
+	res, err := m.engine.NetworkInspect(ctx, m.opts.Egress.Network, client.NetworkInspectOptions{})
+	if err != nil {
+		if cerrdefs.IsNotFound(err) {
+			return fmt.Errorf("egress network %q does not exist: %w", m.opts.Egress.Network, domain.ErrFailedPrecondition)
+		}
+		return engineErr("inspect egress network", err)
+	}
+	if !res.Network.Internal {
+		return fmt.Errorf("egress network %q must be created with --internal: %w", m.opts.Egress.Network, domain.ErrFailedPrecondition)
+	}
+	return nil
 }
 
 // StopSandbox stops the container, killing it after grace, and returns once

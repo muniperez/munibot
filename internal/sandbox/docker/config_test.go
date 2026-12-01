@@ -3,17 +3,22 @@ package docker
 import (
 	"context"
 	"errors"
+	"math"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
 
 	"github.com/muniperez/munibot/internal/domain"
 	"github.com/muniperez/munibot/internal/ports"
+	"github.com/muniperez/munibot/internal/workers"
 )
 
 func testOwner() ports.ResourceOwner {
@@ -33,8 +38,23 @@ func realDir(t *testing.T) string {
 	return d
 }
 
+const testImageRef = "munibot-worker@sha256:" + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+// subdir creates root/name (and parents) and returns it.
+func subdir(t *testing.T, root, name string) string {
+	t.Helper()
+	d := filepath.Join(root, name)
+	if err := os.MkdirAll(d, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
 func newTestManager(t *testing.T, engine Engine, opts Options) *Manager {
 	t.Helper()
+	if opts.WorktreeRoot == "" {
+		opts.WorktreeRoot = realDir(t)
+	}
 	if opts.DockerSocket == "" {
 		opts.DockerSocket = "/nonexistent/docker.sock"
 	}
@@ -46,16 +66,16 @@ func newTestManager(t *testing.T, engine Engine, opts Options) *Manager {
 }
 
 func TestBuildCreateIsHardened(t *testing.T) {
-	worktree := realDir(t)
+	root := realDir(t)
+	worktree := subdir(t, root, "worktrees/w1")
 	credRoot := realDir(t)
-	if err := os.Mkdir(filepath.Join(credRoot, "acct1"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	subdir(t, credRoot, "acct1")
 	m := newTestManager(t, nopEngine{}, Options{
-		Credentials: map[string]CredentialHome{"claude": {Root: credRoot, Target: "/home/worker/.claude"}},
+		WorktreeRoot: root,
+		Credentials:  map[string]CredentialHome{"claude": {Root: credRoot, Target: "/home/worker/.claude"}},
 	})
 	spec := ports.SandboxSpec{
-		Owner: testOwner(), Image: "munibot-worker@sha256:abc", WorktreePath: worktree,
+		Owner: testOwner(), Image: testImageRef, WorktreePath: worktree,
 		Provider: "claude", CredentialRef: "acct1",
 		Limits: ports.SandboxLimits{CPUs: 1.5, MemoryMiB: 512},
 	}
@@ -90,6 +110,9 @@ func TestBuildCreateIsHardened(t *testing.T) {
 	if _, ok := hc.Tmpfs["/tmp"]; !ok {
 		t.Fatalf("tmpfs = %v", hc.Tmpfs)
 	}
+	if !slices.Equal(cfg.Entrypoint, []string{"sleep", "infinity"}) || len(cfg.Cmd) != 0 {
+		t.Fatalf("entrypoint = %v cmd = %v", cfg.Entrypoint, cfg.Cmd)
+	}
 
 	spec.ReadOnly = true
 	spec.Provider, spec.CredentialRef = "", ""
@@ -100,45 +123,58 @@ func TestBuildCreateIsHardened(t *testing.T) {
 }
 
 func TestBuildCreateRejectsUnsafeSpecs(t *testing.T) {
-	worktree := realDir(t)
-	parent := realDir(t)
-	sockDir := filepath.Join(parent, "run")
-	if err := os.Mkdir(sockDir, 0o700); err != nil {
+	root := realDir(t)
+	worktree := subdir(t, root, "worktrees/w1")
+	sockDir := subdir(t, root, "run")
+	outside := realDir(t)
+	escape := filepath.Join(root, "worktrees", "escape")
+	if err := os.Symlink(outside, escape); err != nil {
 		t.Fatal(err)
 	}
 	credRoot := realDir(t)
-	for _, d := range []string{"acct", "acct/nested"} {
-		if err := os.Mkdir(filepath.Join(credRoot, d), 0o700); err != nil {
-			t.Fatal(err)
-		}
+	subdir(t, credRoot, "acct/nested")
+	if err := os.Symlink(outside, filepath.Join(credRoot, "linked")); err != nil {
+		t.Fatal(err)
 	}
 	m := newTestManager(t, nopEngine{}, Options{
+		WorktreeRoot: root,
 		DockerSocket: filepath.Join(sockDir, "docker.sock"),
 		Credentials:  map[string]CredentialHome{"codex": {Root: credRoot, Target: "/home/worker/.codex"}},
 	})
-	base := ports.SandboxSpec{Owner: testOwner(), Image: "img", WorktreePath: worktree}
+	base := ports.SandboxSpec{Owner: testOwner(), Image: testImageRef, WorktreePath: worktree}
 	cases := []struct {
 		name   string
 		mutate func(*ports.SandboxSpec)
 		want   error
 	}{
 		{"missing image", func(s *ports.SandboxSpec) { s.Image = "" }, domain.ErrInvalid},
+		{"tag image", func(s *ports.SandboxSpec) { s.Image = "munibot-worker:latest" }, domain.ErrInvalid},
+		{"short digest", func(s *ports.SandboxSpec) { s.Image = "munibot-worker@sha256:abc" }, domain.ErrInvalid},
 		{"missing owner", func(s *ports.SandboxSpec) { s.Owner = ports.ResourceOwner{} }, domain.ErrInvalid},
 		{"relative worktree", func(s *ports.SandboxSpec) { s.WorktreePath = "repo" }, domain.ErrInvalid},
 		{"missing worktree", func(s *ports.SandboxSpec) { s.WorktreePath = filepath.Join(worktree, "nope") }, domain.ErrNotFound},
 		{"host root", func(s *ports.SandboxSpec) { s.WorktreePath = "/" }, domain.ErrPermissionDenied},
+		{"worktree root itself", func(s *ports.SandboxSpec) { s.WorktreePath = root }, domain.ErrPermissionDenied},
+		{"outside worktree root", func(s *ports.SandboxSpec) { s.WorktreePath = outside }, domain.ErrPermissionDenied},
+		{"symlink escapes worktree root", func(s *ports.SandboxSpec) { s.WorktreePath = escape }, domain.ErrPermissionDenied},
 		{"docker socket dir", func(s *ports.SandboxSpec) { s.WorktreePath = sockDir }, domain.ErrPermissionDenied},
-		{"docker socket parent", func(s *ports.SandboxSpec) { s.WorktreePath = parent }, domain.ErrPermissionDenied},
 		{"worktree in credential root", func(s *ports.SandboxSpec) { s.WorktreePath = filepath.Join(credRoot, "acct") }, domain.ErrPermissionDenied},
 		{"unknown provider", func(s *ports.SandboxSpec) { s.Provider, s.CredentialRef = "claude", "acct" }, domain.ErrFailedPrecondition},
 		{"credential traversal", func(s *ports.SandboxSpec) { s.Provider, s.CredentialRef = "codex", "../acct" }, domain.ErrInvalid},
 		{"credential nested path", func(s *ports.SandboxSpec) { s.Provider, s.CredentialRef = "codex", "acct/nested" }, domain.ErrInvalid},
 		{"credential missing", func(s *ports.SandboxSpec) { s.Provider, s.CredentialRef = "codex", "other" }, domain.ErrNotFound},
+		{"credential symlink escape", func(s *ports.SandboxSpec) { s.Provider, s.CredentialRef = "codex", "linked" }, domain.ErrPermissionDenied},
 		{"credential without provider", func(s *ports.SandboxSpec) { s.CredentialRef = "acct" }, domain.ErrInvalid},
 		{"allowlist without egress network", func(s *ports.SandboxSpec) { s.Network = ports.NetworkAllowlist }, domain.ErrFailedPrecondition},
 		{"hosts with network none", func(s *ports.SandboxSpec) { s.AllowedHosts = []string{"github.com"} }, domain.ErrInvalid},
 		{"unknown network", func(s *ports.SandboxSpec) { s.Network = "host" }, domain.ErrInvalid},
 		{"negative limits", func(s *ports.SandboxSpec) { s.Limits.MemoryMiB = -1 }, domain.ErrInvalid},
+		{"tiny memory", func(s *ports.SandboxSpec) { s.Limits.MemoryMiB = 1 }, domain.ErrInvalid},
+		{"huge memory", func(s *ports.SandboxSpec) { s.Limits.MemoryMiB = 1 << 50 }, domain.ErrInvalid},
+		{"huge cpus", func(s *ports.SandboxSpec) { s.Limits.CPUs = 1e12 }, domain.ErrInvalid},
+		{"nan cpus", func(s *ports.SandboxSpec) { s.Limits.CPUs = math.NaN() }, domain.ErrInvalid},
+		{"tiny cpus", func(s *ports.SandboxSpec) { s.Limits.CPUs = 1e-12 }, domain.ErrInvalid},
+		{"tiny pids", func(s *ports.SandboxSpec) { s.Limits.PIDs = 1 }, domain.ErrInvalid},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -152,9 +188,10 @@ func TestBuildCreateRejectsUnsafeSpecs(t *testing.T) {
 }
 
 func TestBuildCreateAllowlistUsesEgressNetwork(t *testing.T) {
-	m := newTestManager(t, nopEngine{}, Options{Egress: Egress{Network: "munibot-egress", ProxyURL: "http://proxy:3128"}})
+	root := realDir(t)
+	m := newTestManager(t, nopEngine{}, Options{WorktreeRoot: root, Egress: Egress{Network: "munibot-egress", ProxyURL: "http://proxy:3128"}})
 	spec := ports.SandboxSpec{
-		Owner: testOwner(), Image: "img", WorktreePath: realDir(t),
+		Owner: testOwner(), Image: testImageRef, WorktreePath: subdir(t, root, "w"),
 		Network: ports.NetworkAllowlist, AllowedHosts: []string{"github.com", "*.npmjs.org:443"},
 	}
 	got, err := m.buildCreate(spec)
@@ -173,18 +210,125 @@ func TestBuildCreateAllowlistUsesEgressNetwork(t *testing.T) {
 	}
 }
 
+func TestCreateSandboxRequiresInternalEgressNetwork(t *testing.T) {
+	root := realDir(t)
+	spec := ports.SandboxSpec{Owner: testOwner(), Image: testImageRef, WorktreePath: subdir(t, root, "w"), Network: ports.NetworkAllowlist}
+	for _, tc := range []struct {
+		name     string
+		internal bool
+		want     error
+	}{{"bridged network", false, domain.ErrFailedPrecondition}, {"internal network", true, nil}} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := &createEngine{internal: tc.internal}
+			m := newTestManager(t, e, Options{WorktreeRoot: root, Egress: Egress{Network: "egress", ProxyURL: "http://proxy:3128"}})
+			_, err := m.CreateSandbox(context.Background(), spec)
+			if !errors.Is(err, tc.want) || (tc.want == nil) != e.created {
+				t.Fatalf("err = %v created = %v", err, e.created)
+			}
+		})
+	}
+}
+
 func TestNewManagerRejectsUnsafeOptions(t *testing.T) {
+	root := realDir(t)
+	proxy := "http://proxy:3128"
 	for name, opts := range map[string]Options{
-		"root user":        {User: "0:0"},
-		"root group":       {User: "1000:0"},
-		"named user":       {User: "worker"},
-		"proxy creds":      {Egress: Egress{Network: "n", ProxyURL: "http://u:p@proxy:3128"}},
-		"relative cred":    {Credentials: map[string]CredentialHome{"x": {Root: "creds", Target: "/home/worker/.x"}}},
-		"negative default": {DefaultLimits: ports.SandboxLimits{PIDs: -1}},
+		"missing worktree root": {},
+		"relative root":         {WorktreeRoot: "worktrees"},
+		"root user":             {User: "0:0"},
+		"root group":            {User: "1000:0"},
+		"named user":            {User: "worker"},
+		"proxy creds":           {Egress: Egress{Network: "n", ProxyURL: "http://u:p@proxy:3128"}},
+		"proxy without network": {Egress: Egress{ProxyURL: proxy}},
+		"network without proxy": {Egress: Egress{Network: "n"}},
+		"host network":          {Egress: Egress{Network: "host", ProxyURL: proxy}},
+		"bridge network":        {Egress: Egress{Network: "bridge", ProxyURL: proxy}},
+		"container network":     {Egress: Egress{Network: "container:abc", ProxyURL: proxy}},
+		"relative cred":         {Credentials: map[string]CredentialHome{"x": {Root: "creds", Target: "/home/worker/.x"}}},
+		"cred overlaps root":    {Credentials: map[string]CredentialHome{"x": {Root: filepath.Join(root, "c"), Target: "/home/worker/.x"}}},
+		"negative default":      {DefaultLimits: ports.SandboxLimits{PIDs: -1}},
+		"huge default":          {DefaultLimits: ports.SandboxLimits{MemoryMiB: 1 << 40}},
 	} {
-		if _, err := NewManager(nopEngine{}, opts); !errors.Is(err, domain.ErrInvalid) {
-			t.Errorf("%s: err = %v, want invalid", name, err)
+		if name != "missing worktree root" && name != "relative root" {
+			opts.WorktreeRoot = root
 		}
+		if name == "cred overlaps root" {
+			subdir(t, root, "c")
+		}
+		_, err := NewManager(nopEngine{}, opts)
+		if !errors.Is(err, domain.ErrInvalid) && !errors.Is(err, domain.ErrPermissionDenied) {
+			t.Errorf("%s: err = %v, want rejection", name, err)
+		}
+	}
+}
+
+// gitLinkedWorktree builds root/mirrors/r.git with a linked worktree at
+// root/worktrees/w, matching the worktree manager's layout.
+func gitLinkedWorktree(t *testing.T, root string) (mirror, worktree string) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	src := subdir(t, root, "src")
+	mirror = filepath.Join(root, "mirrors", "r.git")
+	worktree = filepath.Join(root, "worktrees", "w")
+	gitEnv := []string{"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1"}
+	for _, args := range [][]string{
+		{"-C", src, "init", "-q", "-b", "main"},
+		{"-C", src, "commit", "-q", "--allow-empty", "-m", "init"},
+		{"clone", "-q", "--bare", src, mirror},
+		{"--git-dir", mirror, "worktree", "add", "-q", "-b", "munibot/task/x", worktree, "main"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Env = append(os.Environ(), gitEnv...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	return mirror, worktree
+}
+
+func TestBuildCreateMountsLinkedWorktreeGitMetadata(t *testing.T) {
+	root := realDir(t)
+	mirror, worktree := gitLinkedWorktree(t, root)
+	m := newTestManager(t, nopEngine{}, Options{WorktreeRoot: root})
+	spec := ports.SandboxSpec{Owner: testOwner(), Image: testImageRef, WorktreePath: worktree}
+	got, err := m.buildCreate(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.HostConfig.Mounts) != 2 {
+		t.Fatalf("mounts = %+v", got.HostConfig.Mounts)
+	}
+	if g := got.HostConfig.Mounts[1]; g.Source != mirror || g.Target != mirror || !g.ReadOnly {
+		t.Fatalf("git mount = %+v", g)
+	}
+
+	// A .git file pointing at another checkout's admin dir is refused.
+	admin := filepath.Join(mirror, "worktrees", "w")
+	if err := os.WriteFile(filepath.Join(admin, "gitdir"), []byte(filepath.Join(root, "other", ".git")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.buildCreate(spec); !errors.Is(err, domain.ErrPermissionDenied) {
+		t.Fatalf("foreign back-pointer err = %v", err)
+	}
+	// A .git file pointing outside the worktree root is refused.
+	outside := realDir(t)
+	if err := os.WriteFile(filepath.Join(worktree, ".git"), []byte("gitdir: "+outside+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.buildCreate(spec); !errors.Is(err, domain.ErrPermissionDenied) {
+		t.Fatalf("outside gitdir err = %v", err)
+	}
+	// A symlinked .git is refused.
+	if err := os.Remove(filepath.Join(worktree, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(admin, filepath.Join(worktree, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.buildCreate(spec); !errors.Is(err, domain.ErrPermissionDenied) {
+		t.Fatalf("symlinked .git err = %v", err)
 	}
 }
 
@@ -204,6 +348,43 @@ func TestListSandboxesFiltersAttribution(t *testing.T) {
 	}
 	if !e.filters["label"][LabelInstance+"=a"] || !e.filters["label"][LabelManaged+"=true"] {
 		t.Fatalf("filters = %v", e.filters)
+	}
+}
+
+func TestExecAttachFailureKillsSandbox(t *testing.T) {
+	e := &createEngine{managed: true, attachErr: errors.New("connection reset")}
+	m := newTestManager(t, e, Options{})
+	if _, err := m.Exec(context.Background(), "sb", ports.ExecSpec{Argv: []string{"true"}}); err == nil || e.kills != 1 {
+		t.Fatalf("err = %v kills = %d", err, e.kills)
+	}
+	e.killErr = errors.New("engine down")
+	if _, err := m.Exec(context.Background(), "sb", ports.ExecSpec{Argv: []string{"true"}}); !errors.Is(err, ErrCleanupUncertain) {
+		t.Fatalf("err = %v, want cleanup uncertain", err)
+	}
+}
+
+func TestWaitReportsCleanupUncertainWhenExitUnconfirmed(t *testing.T) {
+	e := &createEngine{managed: true, inspectErr: errors.New("engine down"), killErr: errors.New("engine down")}
+	m := newTestManager(t, e, Options{})
+	conn, peer := net.Pipe()
+	_ = peer.Close()
+	p := &process{
+		l: m.Launcher("sb"), execID: "exec", hijack: &client.HijackedResponse{Conn: conn},
+		copied: make(chan struct{}), done: make(chan struct{}),
+	}
+	close(p.copied)
+	if err := p.Wait(); !errors.Is(err, ErrCleanupUncertain) || !errors.Is(err, workers.ErrSessionFailed) {
+		t.Fatalf("wait err = %v", err)
+	}
+	if err := p.Kill(); err == nil {
+		t.Fatal("kill reported success while the engine is down")
+	}
+	e.killErr = nil
+	if err := p.Kill(); err != nil {
+		t.Fatalf("retried kill: %v", err)
+	}
+	if e.kills != 3 {
+		t.Fatalf("kills = %d, want 3", e.kills)
 	}
 }
 
@@ -238,4 +419,51 @@ func (e *listEngine) ContainerInspect(context.Context, string, client.ContainerI
 		Config: &container.Config{Labels: map[string]string{"other": "x"}},
 		State:  &container.State{Running: true},
 	}}, nil
+}
+
+// createEngine fakes the calls made by CreateSandbox and exec startup.
+type createEngine struct {
+	Engine
+	internal, managed, created bool
+	attachErr, inspectErr      error
+	killErr                    error
+	kills                      int
+}
+
+func (e *createEngine) NetworkInspect(context.Context, string, client.NetworkInspectOptions) (client.NetworkInspectResult, error) {
+	return client.NetworkInspectResult{Network: network.Inspect{Network: network.Network{Internal: e.internal}}}, nil
+}
+
+func (e *createEngine) ContainerCreate(context.Context, client.ContainerCreateOptions) (client.ContainerCreateResult, error) {
+	e.created = true
+	return client.ContainerCreateResult{ID: "sb"}, nil
+}
+
+func (e *createEngine) ContainerStart(context.Context, string, client.ContainerStartOptions) (client.ContainerStartResult, error) {
+	return client.ContainerStartResult{}, nil
+}
+
+func (e *createEngine) ContainerInspect(context.Context, string, client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
+	labels := map[string]string{LabelManaged: "true", LabelInstance: "default"}
+	return client.ContainerInspectResult{Container: container.InspectResponse{
+		Config: &container.Config{Labels: labels},
+		State:  &container.State{Running: e.managed},
+	}}, nil
+}
+
+func (e *createEngine) ContainerKill(context.Context, string, client.ContainerKillOptions) (client.ContainerKillResult, error) {
+	e.kills++
+	return client.ContainerKillResult{}, e.killErr
+}
+
+func (e *createEngine) ExecCreate(context.Context, string, client.ExecCreateOptions) (client.ExecCreateResult, error) {
+	return client.ExecCreateResult{ID: "exec"}, nil
+}
+
+func (e *createEngine) ExecAttach(context.Context, string, client.ExecAttachOptions) (client.ExecAttachResult, error) {
+	return client.ExecAttachResult{}, e.attachErr
+}
+
+func (e *createEngine) ExecInspect(context.Context, string, client.ExecInspectOptions) (client.ExecInspectResult, error) {
+	return client.ExecInspectResult{}, e.inspectErr
 }

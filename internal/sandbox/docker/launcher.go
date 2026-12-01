@@ -170,10 +170,16 @@ func (p *process) Wait() error {
 		<-p.copied
 		p.hijack.Close()
 		code, err := p.l.m.execExitCode(context.Background(), p.execID)
-		switch {
-		case err != nil:
-			p.waitErr = &workers.Error{Kind: workers.ErrSessionFailed, Diagnostic: "read sandboxed CLI exit status", Cause: err}
-		case code != 0:
+		if err != nil {
+			// The exit was not confirmed, so the process may still run.
+			// Kill the sandbox; if that fails too, leave Kill retryable.
+			if killErr := p.Kill(); killErr != nil {
+				p.waitErr = &workers.Error{Kind: workers.ErrSessionFailed, Diagnostic: "sandboxed CLI exit unconfirmed and sandbox kill failed",
+					Cause: errors.Join(err, killErr, ErrCleanupUncertain)}
+				return
+			}
+			p.waitErr = &workers.Error{Kind: workers.ErrSessionFailed, Diagnostic: "read sandboxed CLI exit status; sandbox killed", Cause: err}
+		} else if code != 0 {
 			p.waitErr = &workers.Error{Kind: workers.ErrSessionFailed, Diagnostic: "sandboxed CLI process exited unsuccessfully", Cause: &ExitError{Code: code}}
 		}
 		p.mu.Lock()
@@ -183,6 +189,12 @@ func (p *process) Wait() error {
 	})
 	return p.waitErr
 }
+
+// ErrCleanupUncertain is in the error chain when the sandbox could not be
+// confirmed stopped: a worker process may still be running. Kill remains
+// retryable; callers should report workers.SessionResult.CleanupUncertain
+// and reconcile the sandbox.
+var ErrCleanupUncertain = errors.New("sandbox cleanup uncertain")
 
 // ExitError reports a non-zero exec exit status.
 type ExitError struct{ Code int }

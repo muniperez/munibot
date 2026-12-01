@@ -3,6 +3,7 @@ package docker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"path"
@@ -102,8 +103,11 @@ func (m *Manager) Exec(ctx context.Context, id string, spec ports.ExecSpec) (por
 	return result, nil
 }
 
-// startExec verifies the sandbox, then creates and attaches an exec. The
-// attach is detached from ctx cancellation; callers own its lifetime.
+// startExec verifies the sandbox, then creates and starts an exec by
+// attaching to it. ctx bounds the attach handshake only; callers own the
+// returned connection. If the attach fails the exec may or may not have
+// started, so the sandbox is killed rather than left with an unobserved
+// process.
 func (m *Manager) startExec(ctx context.Context, id string, opts client.ExecCreateOptions) (string, *client.HijackedResponse, error) {
 	running, err := m.managedRunning(ctx, id)
 	if err != nil {
@@ -119,8 +123,13 @@ func (m *Manager) startExec(ctx context.Context, id string, opts client.ExecCrea
 	if err := ctx.Err(); err != nil {
 		return "", nil, err
 	}
-	attached, err := m.engine.ExecAttach(context.WithoutCancel(ctx), created.ID, client.ExecAttachOptions{})
+	attached, err := m.engine.ExecAttach(ctx, created.ID, client.ExecAttachOptions{})
 	if err != nil {
+		if killErr := m.kill(context.WithoutCancel(ctx), id); killErr != nil {
+			m.opts.Logger.Error("kill sandbox after ambiguous exec start", "sandbox", id, "error", killErr)
+			return "", nil, errors.Join(engineErr("attach sandbox exec", err), killErr, ErrCleanupUncertain)
+		}
+		m.opts.Logger.Warn("sandbox killed after ambiguous exec start", "sandbox", id, "error", err)
 		return "", nil, engineErr("attach sandbox exec", err)
 	}
 	return created.ID, &attached.HijackedResponse, nil

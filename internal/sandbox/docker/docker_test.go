@@ -19,11 +19,14 @@ import (
 	"github.com/muniperez/munibot/internal/workers"
 )
 
-// testImage is a small public image; the worker image is not required to
-// exercise the sandbox hardening.
-const testImage = "alpine:3.20"
+// testImage is a small public Alpine image with Git; the worker image is
+// not required to exercise the sandbox hardening. Sandboxes require digest
+// references, so tests use the pulled image's repo digest.
+const testImage = "alpine/git:v2.47.2"
 
-func dockerManager(t *testing.T) (*Manager, *client.Client) {
+// dockerManager returns a manager rooted at a fresh worktree root, plus the
+// digest reference of the test image.
+func dockerManager(t *testing.T) (m *Manager, root, image string) {
 	t.Helper()
 	testcontainers.SkipIfProviderIsNotHealthy(t)
 	engine, err := NewEngine()
@@ -41,14 +44,31 @@ func dockerManager(t *testing.T) (*Manager, *client.Client) {
 		_, _ = io.Copy(io.Discard, rc)
 		_ = rc.Close()
 	}
-	m, err := NewManager(engine, Options{
-		Instance:  "test-" + newSuffix()[:8],
-		Keepalive: []string{"sleep", "3600"},
+	inspect, err := engine.ImageInspect(ctx, testImage)
+	if err != nil || len(inspect.RepoDigests) == 0 {
+		t.Skipf("no repo digest for %s: %v", testImage, err)
+	}
+	root = realDir(t)
+	m, err = NewManager(engine, Options{
+		WorktreeRoot: root,
+		Instance:     "test-" + newSuffix()[:8],
+		Keepalive:    []string{"sleep", "3600"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return m, engine
+	return m, root, inspect.RepoDigests[0]
+}
+
+// writableWorktree creates a worktree the sandbox user can write; on Linux,
+// bind mounts keep host ownership and t.TempDir is private to the test user.
+func writableWorktree(t *testing.T, root string) string {
+	t.Helper()
+	w := subdir(t, root, "worktrees/"+newSuffix()[:8])
+	if err := os.Chmod(w, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	return w
 }
 
 func createSandbox(t *testing.T, m *Manager, spec ports.SandboxSpec) ports.Sandbox {
@@ -76,14 +96,9 @@ func run(t *testing.T, m *Manager, id string, argv ...string) ports.ExecResult {
 }
 
 func TestDockerSandboxIsolation(t *testing.T) {
-	m, _ := dockerManager(t)
+	m, root, image := dockerManager(t)
 	ctx := context.Background()
-	worktree := realDir(t)
-	// The sandbox user must be able to write the worktree; on Linux, bind
-	// mounts keep host ownership and t.TempDir is private to the test user.
-	if err := os.Chmod(worktree, 0o777); err != nil {
-		t.Fatal(err)
-	}
+	worktree := writableWorktree(t, root)
 	credRoot := realDir(t)
 	acct := filepath.Join(credRoot, "acct")
 	if err := os.Mkdir(acct, 0o755); err != nil {
@@ -93,9 +108,10 @@ func TestDockerSandboxIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.opts.Credentials = map[string]CredentialHome{"fake": {Root: credRoot, Target: "/home/worker/.fake"}}
+	m.res.credRoots = map[string]string{"fake": credRoot}
 	owner := testOwner()
 	sb := createSandbox(t, m, ports.SandboxSpec{
-		Owner: owner, Image: testImage, WorktreePath: worktree,
+		Owner: owner, Image: image, WorktreePath: worktree,
 		Provider: "fake", CredentialRef: "acct",
 		Limits: ports.SandboxLimits{CPUs: 0.5, MemoryMiB: 256, PIDs: 64},
 	})
@@ -160,8 +176,8 @@ func TestDockerSandboxIsolation(t *testing.T) {
 }
 
 func TestDockerExecTimeoutKillsSandbox(t *testing.T) {
-	m, _ := dockerManager(t)
-	sb := createSandbox(t, m, ports.SandboxSpec{Owner: testOwner(), Image: testImage, WorktreePath: realDir(t)})
+	m, root, image := dockerManager(t)
+	sb := createSandbox(t, m, ports.SandboxSpec{Owner: testOwner(), Image: image, WorktreePath: writableWorktree(t, root)})
 	res, err := m.Exec(context.Background(), sb.ID, ports.ExecSpec{Argv: []string{"sleep", "60"}, Timeout: 500 * time.Millisecond})
 	if err != nil || !res.TimedOut {
 		t.Fatalf("result = %+v, %v", res, err)
@@ -173,8 +189,8 @@ func TestDockerExecTimeoutKillsSandbox(t *testing.T) {
 }
 
 func TestDockerLauncherStdio(t *testing.T) {
-	m, _ := dockerManager(t)
-	sb := createSandbox(t, m, ports.SandboxSpec{Owner: testOwner(), Image: testImage, WorktreePath: realDir(t)})
+	m, root, image := dockerManager(t)
+	sb := createSandbox(t, m, ports.SandboxSpec{Owner: testOwner(), Image: image, WorktreePath: writableWorktree(t, root)})
 	t.Setenv("MUNIBOT_SANDBOX_TEST", "allowed")
 	t.Setenv("MUNIBOT_SANDBOX_HIDDEN", "hidden")
 	l := m.Launcher(sb.ID)
@@ -233,6 +249,28 @@ func TestDockerLauncherStdio(t *testing.T) {
 	}
 	if _, err := l.Start(context.Background(), workers.LaunchRequest{Executable: "true"}); !errors.Is(err, workers.ErrProviderUnavailable) {
 		t.Fatalf("start in killed sandbox err = %v", err)
+	}
+}
+
+func TestDockerLinkedWorktreeGit(t *testing.T) {
+	m, root, image := dockerManager(t)
+	_, worktree := gitLinkedWorktree(t, root)
+	sb := createSandbox(t, m, ports.SandboxSpec{Owner: testOwner(), Image: image, WorktreePath: worktree})
+	for _, argv := range [][]string{
+		{"git", "rev-parse", "--abbrev-ref", "HEAD"},
+		{"git", "status", "--porcelain"},
+		{"git", "log", "--oneline", "-1"},
+	} {
+		if res := run(t, m, sb.ID, argv...); res.ExitCode != 0 {
+			t.Fatalf("%v: %+v", argv, res)
+		}
+	}
+	if out := run(t, m, sb.ID, "git", "rev-parse", "--abbrev-ref", "HEAD").Output; strings.TrimSpace(out) != "munibot/task/x" {
+		t.Fatalf("branch = %q", out)
+	}
+	// History is read-only inside the sandbox.
+	if res := run(t, m, sb.ID, "git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--allow-empty", "-m", "x"); res.ExitCode == 0 {
+		t.Fatal("commit to the read-only mirror succeeded")
 	}
 }
 
