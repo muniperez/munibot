@@ -4,6 +4,7 @@ go 1.27.4
 
 require (
 	github.com/bradleyfalzon/ghinstallation/v2 v2.19.0
+	github.com/coder/acp-go-sdk v0.20.0
 	github.com/go-viper/mapstructure/v2 v2.5.0
 	github.com/gofrs/flock v0.13.2
 	github.com/google/go-github/v93 v93.0.0
