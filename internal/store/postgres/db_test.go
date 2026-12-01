@@ -97,6 +97,11 @@ func TestNewPoolErrorHidesDSN(t *testing.T) {
 func TestMigrateFS(t *testing.T) {
 	ctx := context.Background()
 	pool := pgtest.New(t)
+	// pgtest already applied the embedded migrations; start the probe run
+	// from a clean goose history so its low version isn't out of order.
+	if _, err := pool.Exec(ctx, `DROP TABLE goose_db_version`); err != nil {
+		t.Fatal(err)
+	}
 	fsys := os.DirFS("testdata/migrations")
 	for range 2 {
 		if err := postgres.MigrateFS(ctx, pool, fsys); err != nil {
