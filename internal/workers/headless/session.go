@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/muniperez/munibot/internal/workers"
@@ -23,7 +25,25 @@ var (
 	errSessionDeadline = errors.New("session deadline reached")
 	errOutputLimit     = errors.New("output limit exceeded")
 	errLineTooLong     = errors.New("output line too long")
+	errPermission      = errors.New("permission request failed")
 )
+
+// handshakeMax caps the one startup line exempt from the output budget.
+const handshakeMax = 4 << 10
+
+// outputBudget is the shared MaxOutputBytes allowance for stdout and stderr.
+// A zero limit is unlimited.
+type outputBudget struct {
+	limit int64
+	used  atomic.Int64
+}
+
+func (b *outputBudget) add(n int) (exceeded bool) {
+	total := b.used.Add(int64(n))
+	return b.limit > 0 && total > b.limit
+}
+
+func (b *outputBudget) refund(n int) { b.used.Add(-int64(n)) }
 
 type cancelRequested workers.CancelReason
 
@@ -34,25 +54,18 @@ type lineResult struct {
 	err  error
 }
 
-// readLines splits r into lines. The first line is the startup handshake and
-// does not count against budget (a zero budget means unlimited). It always
-// closes out, so consumers can drain until closure.
-func readLines(r io.Reader, budget int64, out chan<- lineResult) {
+// readLines splits r into lines and charges every byte, blank lines included,
+// to the budget. The first non-blank line, if at most handshakeMax bytes, is
+// the startup handshake and is exempt. It always closes out, so consumers can
+// drain until closure.
+func readLines(r io.Reader, budget *outputBudget, out chan<- lineResult) {
 	defer close(out)
 	br := bufio.NewReaderSize(r, 64<<10)
-	var total int64
 	first := true
 	for {
 		var line []byte
 		for {
 			chunk, err := br.ReadSlice('\n')
-			if !first {
-				total += int64(len(chunk))
-				if budget > 0 && total > budget {
-					out <- lineResult{err: errOutputLimit}
-					return
-				}
-			}
 			if len(line)+len(chunk) > maxLineBytes {
 				out <- lineResult{err: errLineTooLong}
 				return
@@ -63,6 +76,10 @@ func readLines(r io.Reader, budget int64, out chan<- lineResult) {
 			}
 			if err != nil {
 				if len(line) > 0 && errors.Is(err, io.EOF) {
+					if charge(budget, line, &first) {
+						out <- lineResult{err: errOutputLimit}
+						return
+					}
 					out <- lineResult{line: line}
 				}
 				out <- lineResult{err: err}
@@ -70,11 +87,30 @@ func readLines(r io.Reader, budget int64, out chan<- lineResult) {
 			}
 			break
 		}
-		if first && len(line) > 0 && string(line) != "\n" {
-			first = false
+		if charge(budget, line, &first) {
+			out <- lineResult{err: errOutputLimit}
+			return
 		}
 		out <- lineResult{line: line}
 	}
+}
+
+// charge accounts for one complete line and reports whether the budget is gone.
+func charge(b *outputBudget, line []byte, first *bool) bool {
+	exceeded := b.add(len(line))
+	if *first && len(trimNewline(line)) > 0 {
+		*first = false
+		if len(line) <= handshakeMax {
+			b.refund(len(line))
+			exceeded = b.limit > 0 && b.used.Load() > b.limit
+		}
+	}
+	return exceeded
+}
+
+type pendingPermission struct {
+	request workers.PermissionRequest // exposed, opaque ID
+	native  string
 }
 
 type session struct {
@@ -82,7 +118,7 @@ type session struct {
 	req      workers.StartRequest
 	resuming bool
 	id       workers.SessionID
-	resumeID workers.SessionID
+	native   string // native resume ID, never exposed
 
 	ctx      context.Context
 	cancel   context.CancelCauseFunc
@@ -99,7 +135,8 @@ type session struct {
 	seq uint64 // owned by the run goroutine
 
 	mu        sync.Mutex
-	pending   map[string]workers.PermissionRequest
+	pending   map[string]pendingPermission
+	permSeq   int
 	denied    bool
 	ended     bool
 	uncertain bool
@@ -107,16 +144,16 @@ type session struct {
 
 var _ workers.Session = (*session)(nil)
 
-func newSession(w *Worker, req workers.StartRequest, ref *workers.SessionReference, ctx context.Context,
+func newSession(w *Worker, req workers.StartRequest, ref, nativeRef *workers.SessionReference, ctx context.Context,
 	cancel context.CancelCauseFunc, closeCtx func(), proc workers.Process, cmd Command) *session {
 	s := &session{
 		worker: w, req: req, ctx: ctx, cancel: cancel, closeCtx: closeCtx, proc: proc, cmd: cmd,
 		events: make(chan workers.Event, eventBufferLen), started: make(chan error, 1),
 		done: make(chan struct{}), closed: make(chan struct{}),
-		pending: map[string]workers.PermissionRequest{},
+		pending: map[string]pendingPermission{},
 	}
 	if ref != nil {
-		s.resuming, s.id, s.resumeID, s.seq = true, ref.ID, ref.ID, ref.LastSequence
+		s.resuming, s.id, s.native, s.seq = true, ref.ID, string(nativeRef.ID), ref.LastSequence
 	}
 	return s
 }
@@ -143,23 +180,29 @@ func (s *session) RespondPermission(_ context.Context, requestID string, decisio
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	req, ok := s.pending[requestID]
+	p, ok := s.pending[requestID]
 	if requestID == "" || !ok || s.ended {
 		return deny("permission request is unknown, answered or expired")
 	}
 	delete(s.pending, requestID)
-	if !req.ExpiresAt.IsZero() && !req.ExpiresAt.After(time.Now()) {
-		return deny("permission request expired")
+	// A request the CLI is blocked on can no longer be answered: fail the
+	// session rather than let the CLI continue past an unresolved gate.
+	abort := func(msg string) error {
+		s.cancel(errPermission)
+		return deny(msg)
 	}
-	if decision == workers.PermissionDeny && req.Required {
+	if !p.request.ExpiresAt.IsZero() && !p.request.ExpiresAt.After(time.Now()) {
+		return abort("permission request expired")
+	}
+	if decision == workers.PermissionDeny && p.request.Required {
 		s.denied = true
 	}
-	data, err := s.worker.spec.Mediation.Respond(requestID, decision)
+	data, err := s.worker.spec.Mediation.Respond(p.native, decision)
 	if err != nil {
-		return deny("permission response could not be encoded")
+		return abort("permission response could not be encoded")
 	}
 	if _, err := s.proc.Stdin().Write(data); err != nil {
-		return deny("permission response could not be delivered")
+		return abort("permission response could not be delivered")
 	}
 	return nil
 }
@@ -192,14 +235,31 @@ func (s *session) run() {
 		}
 	}()
 
+	budget := &outputBudget{limit: s.req.Limits.MaxOutputBytes}
 	lines := make(chan lineResult)
-	go readLines(s.proc.Stdout(), s.req.Limits.MaxOutputBytes, lines)
+	go readLines(s.proc.Stdout(), budget, lines)
 	var errBuf boundedBuffer
 	errBuf.limit = stderrTail
 	stderrDone := make(chan struct{})
+	stderrOver := make(chan struct{}, 1)
 	go func() {
 		defer close(stderrDone)
-		_, _ = io.Copy(&errBuf, s.proc.Stderr())
+		buf := make([]byte, 4096)
+		for {
+			n, err := s.proc.Stderr().Read(buf)
+			if n > 0 {
+				_, _ = errBuf.Write(buf[:n])
+				if budget.add(n) {
+					select {
+					case stderrOver <- struct{}{}:
+					default:
+					}
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
 	}()
 
 	parser := spec.NewParser()
@@ -242,6 +302,8 @@ loop:
 		case <-s.ctx.Done():
 			killProc()
 			break loop
+		case <-stderrOver:
+			fail(s.worker.fail(workers.ErrSessionFailed, "CLI output exceeded the configured limit", errOutputLimit))
 		case <-expiry.C:
 			if e := s.expirePermissions(&nextExpiry, expiry); e {
 				fail(s.worker.fail(workers.ErrPermissionDenied, "permission request expired", nil))
@@ -289,8 +351,10 @@ loop:
 		}
 	}
 
+	graceWait := time.Duration(0)
 	if final != nil {
 		_ = stdin.Close()
+		graceWait = finishGrace
 		grace := time.AfterFunc(finishGrace, func() { _ = s.proc.Kill() })
 		defer grace.Stop()
 	}
@@ -303,11 +367,55 @@ loop:
 	if killed {
 		_ = stdin.Close()
 	}
-	for range lines {
+
+	// Drain both streams, keeping any budget overflow seen after a result.
+	var overflow error
+	ioDone := make(chan struct{})
+	go func() {
+		defer close(ioDone)
+		for lr := range lines {
+			if errors.Is(lr.err, errOutputLimit) || errors.Is(lr.err, errLineTooLong) {
+				overflow = lr.err
+			}
+		}
+		<-stderrDone
+	}()
+	t := time.NewTimer(spec.TeardownTimeout + graceWait)
+	select {
+	case <-ioDone:
+	case <-t.C:
+		// A surviving descendant holds the pipes: kill again, then close the
+		// readers so teardown cannot hang.
+		_ = s.proc.Kill()
+		_ = s.proc.Stdout().Close()
+		_ = s.proc.Stderr().Close()
+		<-ioDone
+		s.markUncertain()
 	}
-	<-stderrDone
-	waitErr := s.proc.Wait()
+	t.Stop()
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- s.proc.Wait() }()
+	var waitErr error
+	select {
+	case waitErr = <-waitCh:
+	case <-time.After(spec.TeardownTimeout):
+		_ = s.proc.Kill()
+		s.markUncertain()
+		waitErr = errors.New("process was not reaped")
+	}
 	_ = stdin.Close()
+	select {
+	case <-stderrOver:
+		overflow = errOutputLimit
+	default:
+	}
+	if failure == nil && overflow != nil {
+		if errors.Is(overflow, errLineTooLong) {
+			failure = s.worker.fail(workers.ErrOutputProtocolInvalid, "CLI output line is too long", overflow)
+		} else {
+			failure = s.worker.fail(workers.ErrSessionFailed, "CLI output exceeded the configured limit", overflow)
+		}
+	}
 
 	result := s.result(final, failure, waitErr, errBuf.Bytes(), ready, eof)
 	if !ready {
@@ -320,6 +428,12 @@ loop:
 	close(s.events)
 }
 
+func (s *session) markUncertain() {
+	s.mu.Lock()
+	s.uncertain = true
+	s.mu.Unlock()
+}
+
 func trimNewline(b []byte) []byte {
 	for len(b) > 0 && (b[len(b)-1] == '\n' || b[len(b)-1] == '\r' || b[len(b)-1] == ' ' || b[len(b)-1] == '\t') {
 		b = b[:len(b)-1]
@@ -328,25 +442,27 @@ func trimNewline(b []byte) []byte {
 }
 
 // startup adopts the native session ID from the first parsed line and
-// announces the session. It returns an error if a resumed session changed ID.
+// announces the session under an opaque ID. A resumed session must positively
+// confirm the same native session; absence of an ID is not confirmation.
 func (s *session) startup(items []Item) *workers.Error {
-	var native workers.SessionID
+	var native string
 	for _, it := range items {
 		if it.SessionID != "" {
-			native = workers.SessionID(truncate(it.SessionID, maxShortBytes))
+			native = it.SessionID
 			break
 		}
+	}
+	if native != "" && !validNativeID(native) {
+		return s.worker.fail(workers.ErrOutputProtocolInvalid, "CLI reported an invalid session ID", nil)
 	}
 	kind := workers.EventSessionStarted
 	if s.resuming {
 		kind = workers.EventSessionResumed
-		if native != "" && native != s.resumeID {
-			return s.worker.fail(workers.ErrResumeExpired, "CLI continued a different session", nil)
+		if native != s.native {
+			return s.worker.fail(workers.ErrResumeExpired, "CLI did not confirm the saved session", nil)
 		}
-	} else if native != "" {
-		s.id = native
 	} else {
-		s.id = newSessionID()
+		s.id = s.worker.sealSessionID(native)
 	}
 	s.started <- nil
 	s.emit(workers.Event{Kind: kind})
@@ -371,10 +487,21 @@ func (s *session) handle(it Item, next *time.Time, expiry *time.Timer) (*workers
 		if s.worker.spec.Mediation == nil {
 			return nil, s.worker.fail(workers.ErrPermissionDenied, "CLI requested permission that cannot be mediated", nil)
 		}
+		native := ev.Permission.ID
 		s.mu.Lock()
-		s.pending[ev.Permission.ID] = *ev.Permission
+		for _, p := range s.pending {
+			if p.native == native {
+				s.mu.Unlock()
+				return nil, s.worker.fail(workers.ErrOutputProtocolInvalid, "duplicate permission request ID", nil)
+			}
+		}
+		s.permSeq++
+		p := *ev.Permission
+		p.ID = "perm-" + strconv.Itoa(s.permSeq)
+		ev.Permission = &p
+		s.pending[p.ID] = pendingPermission{request: p, native: native}
 		s.mu.Unlock()
-		if at := ev.Permission.ExpiresAt; !at.IsZero() && (next.IsZero() || at.Before(*next)) {
+		if at := p.ExpiresAt; !at.IsZero() && (next.IsZero() || at.Before(*next)) {
 			*next = at
 			expiry.Reset(max(time.Until(at), 0))
 		}
@@ -395,13 +522,14 @@ func (s *session) expirePermissions(next *time.Time, t *time.Timer) bool {
 	*next = time.Time{}
 	expired := false
 	for id, p := range s.pending {
+		at := p.request.ExpiresAt
 		switch {
-		case p.ExpiresAt.IsZero():
-		case !p.ExpiresAt.After(now):
+		case at.IsZero():
+		case !at.After(now):
 			delete(s.pending, id)
 			expired = true
-		case next.IsZero() || p.ExpiresAt.Before(*next):
-			*next = p.ExpiresAt
+		case next.IsZero() || at.Before(*next):
+			*next = at
 		}
 	}
 	if !expired && !next.IsZero() {
@@ -415,6 +543,10 @@ func (s *session) expirePermissions(next *time.Time, t *time.Timer) bool {
 func (s *session) result(final *workers.SessionResult, failure *workers.Error, waitErr error, stderr []byte, ready, eof bool) *workers.SessionResult {
 	s.mu.Lock()
 	denied, uncertain := s.denied, s.uncertain
+	unresolved := false
+	for _, p := range s.pending {
+		unresolved = unresolved || p.request.Required
+	}
 	s.mu.Unlock()
 
 	var res *workers.SessionResult
@@ -438,6 +570,9 @@ func (s *session) result(final *workers.SessionResult, failure *workers.Error, w
 	default:
 		res = &workers.SessionResult{Outcome: workers.OutcomeSuccess}
 	}
+	if unresolved && res.Outcome == workers.OutcomeSuccess {
+		res = &workers.SessionResult{Outcome: workers.OutcomeFailed, Error: s.worker.fail(workers.ErrPermissionDenied, "CLI finished with an unresolved permission request", nil)}
+	}
 	if denied && (res.Error == nil || res.Error.Kind != workers.ErrCancelled) {
 		res = &workers.SessionResult{Outcome: workers.OutcomeFailed, Error: s.worker.fail(workers.ErrPermissionDenied, "required permission was denied", nil)}
 	}
@@ -453,6 +588,8 @@ func (s *session) cancelError() *workers.Error {
 	switch {
 	case errors.Is(cause, errSessionDeadline):
 		diag = "session deadline reached"
+	case errors.Is(cause, errPermission):
+		return s.worker.fail(workers.ErrPermissionDenied, "permission request could not be resolved", cause)
 	case errors.Is(cause, errClosed):
 		diag = "session closed"
 	case errors.As(cause, &req):

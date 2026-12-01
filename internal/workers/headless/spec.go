@@ -71,19 +71,25 @@ type Spec struct {
 	ProbeDir string
 
 	// ProbeArgs runs a non-interactive version/status command. ParseProbe
-	// interprets it and returns typed errors (e.g. authentication required).
-	// The default accepts a successful exit, uses the first stdout line as the
-	// version and treats the account as authenticated.
-	ProbeArgs  []string
-	ParseProbe func(ProbeOutput) (ProbeResult, error)
-	// AcceptVersion reports whether the exact installed version is verified.
-	// A nil function accepts any version.
+	// interprets it, must positively verify authentication (Supported) and
+	// returns typed errors (e.g. authentication required). AcceptVersion
+	// reports whether the exact installed version is verified. All three are
+	// required: the adapter fails closed rather than assume either.
+	ProbeArgs     []string
+	ParseProbe    func(ProbeOutput) (ProbeResult, error)
 	AcceptVersion func(version string) bool
 
 	// BuildCommand builds the session command.
 	BuildCommand func(CommandRequest) (Command, error)
 	// SupportsResume declares that BuildCommand honors CommandRequest.Resume.
 	SupportsResume bool
+	// SessionIDKey (32+ bytes of operator-held key material, never a provider
+	// credential) seals native session IDs into opaque exposed IDs. It is
+	// required with SupportsResume so references survive restarts.
+	SessionIDKey []byte
+	// TeardownTimeout bounds waiting for a killed CLI's output to close; after
+	// it the pipes are closed even if a descendant still holds them. Default 2s.
+	TeardownTimeout time.Duration
 	// NewParser returns a fresh parser per session. The default is the neutral
 	// JSON-lines schema (NewJSONLParser(NeutralMapper)).
 	NewParser func() Parser

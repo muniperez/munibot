@@ -60,8 +60,10 @@ func newSpec(t *testing.T, scenario contracttest.Scenario, mediate bool) headles
 			}
 			return headless.Command{Args: args, Stdin: []byte(fakePrompt + "\n")}, nil
 		},
-		SupportsResume: true,
-		Redact:         func(s string) string { return strings.ReplaceAll(s, contracttest.SecretMarker, "[redacted]") },
+		SupportsResume:  true,
+		SessionIDKey:    []byte("0123456789abcdef0123456789abcdef"),
+		TeardownTimeout: 300 * time.Millisecond,
+		Redact:          func(s string) string { return strings.ReplaceAll(s, contracttest.SecretMarker, "[redacted]") },
 		Features: map[workers.Feature]workers.Support{
 			workers.FeatureUsage: workers.Supported, workers.FeatureQuota: workers.Supported,
 			workers.FeatureSandboxControls: workers.Unsupported,
@@ -177,8 +179,8 @@ func TestReadyEventsAreNormalized(t *testing.T) {
 			t.Fatalf("events: got %v want %v", kinds, want)
 		}
 	}
-	if s.ID() != "sess-1" {
-		t.Fatalf("session ID should adopt the native ID, got %q", s.ID())
+	if s.ID() == "sess-1" || !strings.HasPrefix(string(s.ID()), "hl-") {
+		t.Fatalf("native session ID must not be exposed, got %q", s.ID())
 	}
 }
 
@@ -254,5 +256,118 @@ func TestCapabilitiesDeclareNoMediationByDefault(t *testing.T) {
 	}
 	if c.Runtime.CLIVersion != "1.2.3" {
 		t.Fatalf("version %q", c.Runtime.CLIVersion)
+	}
+}
+
+func finalResult(t *testing.T, scenario contracttest.Scenario, mutate func(*workers.StartRequest)) *workers.SessionResult {
+	t.Helper()
+	s, err := start(t, scenario, mutate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := drain(t, s)
+	return events[len(events)-1].Result
+}
+
+func TestHeldPipesDoNotHangTeardown(t *testing.T) {
+	s, err := start(t, "descendant", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = s.Cancel(t.Context(), workers.CancelRequested)
+		drain(t, s)
+		_ = s.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("teardown hung on a descendant holding stdout")
+	}
+}
+
+func TestCancelAfterReadyWithFullBufferDoesNotHang(t *testing.T) {
+	f := newFixture(t, "chatty", false)
+	ctx, cancel := context.WithCancel(t.Context())
+	s, err := f.Worker.Start(ctx, f.Request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+	done := make(chan struct{})
+	go func() { _ = s.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("close deadlocked on a full event buffer")
+	}
+}
+
+func TestOutputBudgetCountsBlankLinesStderrAndTeardown(t *testing.T) {
+	for _, scenario := range []contracttest.Scenario{"blank_flood", "stderr_flood", "overflow_after_result"} {
+		r := finalResult(t, scenario, func(r *workers.StartRequest) { r.Limits.MaxOutputBytes = 300 })
+		if r.Error == nil || !errors.Is(r.Error, workers.ErrSessionFailed) {
+			t.Errorf("%s: got %+v", scenario, r)
+		}
+	}
+}
+
+func TestUnresolvedRequiredPermissionCannotSucceed(t *testing.T) {
+	f := newFixture(t, "unresolved_permission", true)
+	s, err := f.Worker.Start(t.Context(), f.Request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	events := drain(t, s)
+	if r := events[len(events)-1].Result; r.Error == nil || !errors.Is(r.Error, workers.ErrPermissionDenied) {
+		t.Fatalf("got %+v", r)
+	}
+}
+
+func TestResumeRequiresConfirmedSession(t *testing.T) {
+	f := newFixture(t, "resume_noid", false)
+	s, err := f.Worker.Start(t.Context(), f.Request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := drain(t, s)
+	ev := last[len(last)-1]
+	_ = s.Close()
+	req := workers.ResumeRequest{StartRequest: f.Request, Reference: workers.SessionReference{
+		ID: s.ID(), LastSequence: ev.Sequence, Provider: testProvider, Transport: testTransport,
+		WorkspaceID: f.Request.WorkspaceID, TaskID: f.Request.TaskID, WorkingDir: f.Request.WorkingDir,
+	}}
+	if r, err := f.Worker.Resume(t.Context(), req); r != nil || !errors.Is(err, workers.ErrResumeExpired) {
+		t.Fatalf("got %v, %v", r, err)
+	}
+}
+
+func TestInvalidCostAndErrorMetadataAreContained(t *testing.T) {
+	r := finalResult(t, "bad_cost", nil)
+	if r.Error == nil || !errors.Is(r.Error, workers.ErrOutputProtocolInvalid) {
+		t.Fatalf("got %+v", r)
+	}
+	r = finalResult(t, "leaky_error", nil)
+	if r.Error == nil || strings.Contains(r.Error.ProviderCode, contracttest.SecretMarker) {
+		t.Fatalf("provider code leaked: %+v", r.Error)
+	}
+}
+
+func TestNewFailsClosedWithoutVerificationHooks(t *testing.T) {
+	for name, mutate := range map[string]func(*headless.Spec){
+		"no parse probe":     func(s *headless.Spec) { s.ParseProbe = nil },
+		"no version check":   func(s *headless.Spec) { s.AcceptVersion = nil },
+		"no probe args":      func(s *headless.Spec) { s.ProbeArgs = nil },
+		"resume without key": func(s *headless.Spec) { s.SessionIDKey = nil },
+	} {
+		spec := newSpec(t, "ready", false)
+		mutate(&spec)
+		if _, err := headless.New(spec); !errors.Is(err, workers.ErrConfigurationInvalid) {
+			t.Errorf("%s: got %v", name, err)
+		}
 	}
 }

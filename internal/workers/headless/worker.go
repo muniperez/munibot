@@ -10,14 +10,16 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/muniperez/munibot/internal/workers"
 )
 
-const probeOutputLimit = 64 << 10
+const (
+	probeOutputLimit       = 64 << 10
+	defaultTeardownTimeout = 2 * time.Second
+)
 
 // Worker is a workers.Worker for one headless CLI, transport and account.
 type Worker struct {
@@ -39,6 +41,10 @@ func New(spec Spec) (*Worker, error) {
 		return bad("headless worker requires a pinned absolute executable path")
 	case spec.BuildCommand == nil:
 		return bad("headless worker requires a command builder")
+	case len(spec.ProbeArgs) == 0 || spec.ParseProbe == nil || spec.AcceptVersion == nil:
+		return bad("headless worker requires explicit probe, authentication and version verification hooks")
+	case spec.SupportsResume && len(spec.SessionIDKey) < 32:
+		return bad("resumable headless worker requires a session ID key of at least 32 bytes")
 	}
 	if spec.Launcher == nil {
 		spec.Launcher = workers.LocalLauncher{}
@@ -49,8 +55,8 @@ func New(spec Spec) (*Worker, error) {
 	if spec.Classify == nil {
 		spec.Classify = DefaultClassify
 	}
-	if spec.ParseProbe == nil {
-		spec.ParseProbe = defaultParseProbe
+	if spec.TeardownTimeout <= 0 {
+		spec.TeardownTimeout = defaultTeardownTimeout
 	}
 	log := spec.Logger
 	if log == nil {
@@ -86,14 +92,6 @@ func (w *Worker) asError(err error, kind workers.ErrorKind, diagnostic string) *
 	return w.fail(kind, diagnostic, err)
 }
 
-func defaultParseProbe(out ProbeOutput) (ProbeResult, error) {
-	if out.Err != nil {
-		return ProbeResult{}, &workers.Error{Kind: workers.ErrProviderUnavailable, Diagnostic: "CLI probe failed", Cause: out.Err}
-	}
-	version, _, _ := strings.Cut(strings.TrimSpace(string(out.Stdout)), "\n")
-	return ProbeResult{CLIVersion: strings.TrimSpace(version), Authentication: workers.Supported}, nil
-}
-
 // probe runs the version/status command and enforces the verified version.
 func (w *Worker) probe(ctx context.Context, dir string, env []string) (ProbeResult, error) {
 	if len(w.spec.ProbeArgs) == 0 {
@@ -109,6 +107,7 @@ func (w *Worker) probe(ctx context.Context, dir string, env []string) (ProbeResu
 	var stdout, stderr boundedBuffer
 	stdout.limit, stderr.limit = probeOutputLimit, probeOutputLimit
 	var wg sync.WaitGroup
+	ioDone := make(chan struct{})
 	for _, c := range []struct {
 		r io.Reader
 		w io.Writer
@@ -119,7 +118,10 @@ func (w *Worker) probe(ctx context.Context, dir string, env []string) (ProbeResu
 			_, _ = io.Copy(c.w, c.r)
 		}()
 	}
-	wg.Wait()
+	go func() { wg.Wait(); close(ioDone) }()
+	if !w.awaitIO(ctx, ioDone, proc) {
+		return ProbeResult{}, w.fail(workers.ErrProviderUnavailable, "CLI probe did not release its output", nil)
+	}
 	waitErr := proc.Wait()
 	if ctx.Err() != nil {
 		return ProbeResult{}, w.probeFailure(ctx, ctx.Err())
@@ -128,10 +130,33 @@ func (w *Worker) probe(ctx context.Context, dir string, env []string) (ProbeResu
 	if err != nil {
 		return ProbeResult{}, w.asError(err, workers.ErrProviderUnavailable, "CLI probe could not be interpreted")
 	}
-	if w.spec.AcceptVersion != nil && !w.spec.AcceptVersion(res.CLIVersion) {
+	if !w.spec.AcceptVersion(res.CLIVersion) {
 		return ProbeResult{}, w.fail(workers.ErrTransportUnavailable, "installed CLI version is not verified for this transport", nil)
 	}
 	return res, nil
+}
+
+// awaitIO waits for the process output to close. If ctx ends first the process
+// is killed; if a surviving descendant still holds the pipes after the teardown
+// timeout, the readers are closed. It reports whether output closed on its own.
+func (w *Worker) awaitIO(ctx context.Context, done <-chan struct{}, proc workers.Process) bool {
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		_ = proc.Kill()
+	}
+	t := time.NewTimer(w.spec.TeardownTimeout)
+	defer t.Stop()
+	select {
+	case <-done:
+		return true
+	case <-t.C:
+		_ = proc.Stdout().Close()
+		_ = proc.Stderr().Close()
+		<-done
+		return false
+	}
 }
 
 func (w *Worker) probeFailure(ctx context.Context, err error) error {
@@ -155,7 +180,7 @@ func (w *Worker) Capabilities(ctx context.Context) (workers.Capabilities, error)
 	}
 	res, err := w.probe(ctx, dir, w.spec.EnvAllowlist)
 	if err != nil {
-		return workers.Capabilities{}, err
+		return workers.Capabilities{}, w.outbound(err)
 	}
 	s := w.spec
 	rt := workers.Runtime{CLIVersion: res.CLIVersion, AdapterVersion: s.AdapterVersion}
@@ -204,7 +229,16 @@ func (w *Worker) Capabilities(ctx context.Context) (workers.Capabilities, error)
 }
 
 func (w *Worker) Start(ctx context.Context, req workers.StartRequest) (workers.Session, error) {
-	return w.launch(ctx, req, nil)
+	return w.open(ctx, req, nil)
+}
+
+// open runs launch and sanitizes any error at the outbound boundary.
+func (w *Worker) open(ctx context.Context, req workers.StartRequest, ref *workers.SessionReference) (workers.Session, error) {
+	s, err := w.launch(ctx, req, ref)
+	if err != nil {
+		return nil, w.outbound(err)
+	}
+	return s, nil
 }
 
 func (w *Worker) Resume(ctx context.Context, req workers.ResumeRequest) (workers.Session, error) {
@@ -212,10 +246,10 @@ func (w *Worker) Resume(ctx context.Context, req workers.ResumeRequest) (workers
 		return nil, w.fail(workers.ErrResumeUnsupported, "CLI cannot restore sessions", nil)
 	}
 	ref := req.Reference
-	if ref.ID == "" {
-		return nil, w.fail(workers.ErrResumeExpired, "session reference has no session ID", nil)
+	if _, ok := w.openSessionID(ref.ID); !ok {
+		return nil, w.outbound(w.fail(workers.ErrResumeExpired, "session reference is not restorable by this adapter", nil))
 	}
-	return w.launch(ctx, req.StartRequest, &ref)
+	return w.open(ctx, req.StartRequest, &ref)
 }
 
 // checkReference verifies the saved reference against the new request and the
@@ -269,8 +303,15 @@ func (w *Worker) launch(ctx context.Context, req workers.StartRequest, ref *work
 		err = w.checkReference(req, *ref, res.CLIVersion)
 	}
 	var cmd Command
+	var nativeRef *workers.SessionReference
 	if err == nil {
-		cmd, err = w.spec.BuildCommand(CommandRequest{StartRequest: req, Resume: ref})
+		if ref != nil {
+			cp := *ref
+			id, _ := w.openSessionID(ref.ID)
+			cp.ID = workers.SessionID(id)
+			nativeRef = &cp
+		}
+		cmd, err = w.spec.BuildCommand(CommandRequest{StartRequest: req, Resume: nativeRef})
 		if err != nil {
 			err = w.asError(err, workers.ErrConfigurationInvalid, "command could not be built")
 		}
@@ -302,7 +343,7 @@ func (w *Worker) launch(ctx context.Context, req workers.StartRequest, ref *work
 		return nil, w.asError(err, workers.ErrSessionFailed, "CLI could not be launched")
 	}
 
-	s := newSession(w, req, ref, sctx, cancel, closeCtx, proc, cmd)
+	s := newSession(w, req, ref, nativeRef, sctx, cancel, closeCtx, proc, cmd)
 	go s.run()
 	select {
 	case err := <-s.started:
@@ -312,8 +353,11 @@ func (w *Worker) launch(ctx context.Context, req workers.StartRequest, ref *work
 		}
 		return s, nil
 	case <-ctx.Done():
-		s.cancel(context.Cause(ctx))
-		<-s.done
+		// Close unblocks any event send, then reports startup state.
+		_ = s.Close()
+		if err := <-s.started; err != nil {
+			return nil, err
+		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return nil, w.fail(workers.ErrStartupTimeout, "startup timed out", ctx.Err())
 		}

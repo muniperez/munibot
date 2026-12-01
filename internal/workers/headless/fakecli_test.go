@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/muniperez/munibot/internal/workers/contracttest"
@@ -49,6 +51,45 @@ func runFakeCLI(args []string) int {
 	}
 
 	switch scenario {
+	case "descendant":
+		// The child leads its own session, so a process-group kill misses it.
+		child := exec.Command(os.Args[0], fakeFlag, "run", "hang")
+		child.Stdout, child.Stderr = os.Stdout, os.Stderr
+		child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		_ = child.Start()
+		session()
+		time.Sleep(time.Minute)
+	case "chatty":
+		session()
+		for range 500 {
+			emit(map[string]any{"type": "message", "text": "x"})
+		}
+		time.Sleep(time.Minute)
+	case "blank_flood":
+		session()
+		fmt.Print(strings.Repeat("\n", 4096))
+		time.Sleep(time.Minute)
+	case "stderr_flood":
+		session()
+		fmt.Fprint(os.Stderr, strings.Repeat("e", 4096))
+		time.Sleep(time.Minute)
+	case "overflow_after_result":
+		session()
+		finish("success", "")
+		for range 50 {
+			emit(map[string]any{"type": "message", "text": "late output past the budget"})
+		}
+	case "unresolved_permission":
+		session()
+		emit(map[string]any{"type": "permission", "id": "request", "operation": "op", "required": true})
+		finish("success", "")
+	case "bad_cost":
+		session()
+		emit(map[string]any{"type": "usage", "input": 1, "unit": "tokens", "cost": "1; drop"})
+		finish("success", "")
+	case "leaky_error":
+		session()
+		emit(map[string]any{"type": "result", "outcome": "failed", "error": map[string]any{"kind": "session_failed", "code": "token=" + contracttest.SecretMarker}})
 	case contracttest.InvalidStartup:
 		fmt.Println("this is not json")
 	case "hang":
@@ -75,10 +116,14 @@ func runFakeCLI(args []string) int {
 	case contracttest.Cancellation, contracttest.SessionDeadline:
 		session()
 		time.Sleep(time.Minute)
-	case contracttest.Resume:
+	case contracttest.Resume, "resume_noid":
 		if len(args) > 2 && args[2] != "sess-1" {
 			fmt.Fprintln(os.Stderr, "error: session not found")
 			return 1
+		}
+		if len(args) > 2 && scenario == "resume_noid" {
+			emit(map[string]any{"type": "message", "text": "no session id here"})
+			return 0
 		}
 		session()
 		emit(map[string]any{"type": "message", "text": "resumed or started"})

@@ -10,6 +10,8 @@ import (
 	"github.com/muniperez/munibot/internal/workers"
 )
 
+var costPattern = regexp.MustCompile(`^[0-9]{1,18}(\.[0-9]{1,18})?$`)
+
 const (
 	maxTextBytes    = 16 << 10
 	maxShortBytes   = 512
@@ -31,7 +33,7 @@ func truncate(s string, max int) string {
 	return s
 }
 
-func (s *session) clean(text string, max int) string {
+func (w *Worker) clean(text string, max int) string {
 	text = strings.ToValidUTF8(text, "\uFFFD")
 	text = strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\t' || !unicode.IsControl(r) {
@@ -40,8 +42,8 @@ func (s *session) clean(text string, max int) string {
 		return -1
 	}, text)
 	text = tokenPattern.ReplaceAllString(text, "[redacted]")
-	if s.worker.spec.Redact != nil {
-		text = s.worker.spec.Redact(text)
+	if w.spec.Redact != nil {
+		text = w.spec.Redact(text)
 	}
 	return truncate(text, max)
 }
@@ -52,8 +54,8 @@ func (s *session) normalize(ev workers.Event) (workers.Event, *workers.Error) {
 	bad := func(msg string) (workers.Event, *workers.Error) {
 		return ev, s.worker.fail(workers.ErrOutputProtocolInvalid, msg, nil)
 	}
-	ev.ProviderEventID = s.clean(ev.ProviderEventID, maxShortBytes)
-	ev.Text = s.clean(ev.Text, maxTextBytes)
+	ev.ProviderEventID = s.worker.clean(ev.ProviderEventID, maxShortBytes)
+	ev.Text = s.worker.clean(ev.Text, maxTextBytes)
 	switch ev.Kind {
 	case workers.EventAssistantMessage, workers.EventProgress, workers.EventHeartbeat:
 	case workers.EventToolActivity:
@@ -61,35 +63,38 @@ func (s *session) normalize(ev workers.Event) (workers.Event, *workers.Error) {
 			return bad("tool activity without payload")
 		}
 		t := *ev.Tool
-		t.Name, t.Summary = s.clean(t.Name, maxShortBytes), s.clean(t.Summary, maxTextBytes)
+		t.Name, t.Summary = s.worker.clean(t.Name, maxShortBytes), s.worker.clean(t.Summary, maxTextBytes)
 		ev.Tool = &t
 	case workers.EventPermissionRequested:
 		if ev.Permission == nil || ev.Permission.ID == "" {
 			return bad("permission request without a stable ID")
 		}
 		p := *ev.Permission
-		p.ID, p.Operation, p.Resource = truncate(p.ID, maxShortBytes), s.clean(p.Operation, maxShortBytes), s.clean(p.Resource, maxShortBytes)
+		p.ID, p.Operation, p.Resource = truncate(p.ID, maxShortBytes), s.worker.clean(p.Operation, maxShortBytes), s.worker.clean(p.Resource, maxShortBytes)
 		ev.Permission = &p
 	case workers.EventUsage:
 		if ev.Usage == nil {
 			return bad("usage without payload")
 		}
 		u := *ev.Usage
-		u.Unit, u.Currency = s.clean(u.Unit, maxShortBytes), s.clean(u.Currency, maxShortBytes)
+		if u.Cost != nil && !costPattern.MatchString(*u.Cost) {
+			return bad("usage cost is not an exact decimal")
+		}
+		u.Unit, u.Currency = s.worker.clean(u.Unit, maxShortBytes), s.worker.clean(u.Currency, maxShortBytes)
 		ev.Usage = &u
 	case workers.EventQuota, workers.EventRateLimited:
 		if ev.Limit == nil {
 			return bad("limit signal without payload")
 		}
 		l := *ev.Limit
-		l.Unit, l.Confidence = s.clean(l.Unit, maxShortBytes), s.clean(l.Confidence, maxShortBytes)
+		l.Unit, l.Confidence = s.worker.clean(l.Unit, maxShortBytes), s.worker.clean(l.Confidence, maxShortBytes)
 		ev.Limit = &l
 	case workers.EventDiagnostic:
 		if ev.Diagnostic == nil {
 			return bad("diagnostic without payload")
 		}
 		d := *ev.Diagnostic
-		d.Message, d.ProviderCode = s.clean(d.Message, maxTextBytes), s.clean(d.ProviderCode, maxProviderCode)
+		d.Message, d.ProviderCode = s.worker.clean(d.Message, maxTextBytes), s.worker.clean(d.ProviderCode, maxProviderCode)
 		ev.Diagnostic = &d
 	default:
 		return bad("unsupported event kind from parser")
@@ -97,14 +102,30 @@ func (s *session) normalize(ev workers.Event) (workers.Event, *workers.Error) {
 	return ev, nil
 }
 
-// sanitizeResult scrubs provider-influenced fields of a terminal result.
+// sanitizeError copies e with provider-influenced text scrubbed and the kind
+// restricted to the known set. Every error leaving the adapter passes here.
+func (w *Worker) sanitizeError(e *workers.Error) *workers.Error {
+	cp := *e
+	if !knownErrorKinds[cp.Kind] && cp.Kind != workers.ErrInternalAdapter {
+		cp.Kind = workers.ErrSessionFailed
+	}
+	cp.ProviderCode = w.clean(cp.ProviderCode, maxProviderCode)
+	cp.Diagnostic = w.clean(cp.Diagnostic, maxShortBytes)
+	return w.stamp(&cp)
+}
+
+// outbound sanitizes any error returned to callers of the Worker.
+func (w *Worker) outbound(err error) error {
+	if err == nil {
+		return nil
+	}
+	return w.sanitizeError(w.asError(err, workers.ErrInternalAdapter, "adapter error"))
+}
+
 func (s *session) sanitizeResult(r *workers.SessionResult) *workers.SessionResult {
 	cp := *r
 	if cp.Error != nil {
-		e := *cp.Error
-		e.ProviderCode = s.clean(e.ProviderCode, maxProviderCode)
-		e.Diagnostic = s.clean(e.Diagnostic, maxShortBytes)
-		cp.Error = s.worker.stamp(&e)
+		cp.Error = s.worker.sanitizeError(cp.Error)
 	}
 	return &cp
 }
