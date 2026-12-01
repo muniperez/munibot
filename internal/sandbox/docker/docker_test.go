@@ -29,12 +29,36 @@ const testImage = "alpine/git:v2.47.2"
 // digest reference of the test image.
 func dockerManager(t *testing.T) (m *Manager, root, image string) {
 	t.Helper()
+	engine := dockerEngine(t)
+	image = testImageDigest(t, engine)
+	root = realDir(t)
+	m, err := NewManager(engine, Options{
+		WorktreeRoot: root,
+		Instance:     "test-" + newSuffix()[:8],
+		Keepalive:    []string{"sleep", "3600"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m, root, image
+}
+
+// dockerEngine connects to Docker, skipping the test when it is unavailable.
+func dockerEngine(t *testing.T) *client.Client {
+	t.Helper()
 	testcontainers.SkipIfProviderIsNotHealthy(t)
 	engine, err := NewEngine()
 	if err != nil {
 		t.Skipf("docker client: %v", err)
 	}
 	t.Cleanup(func() { _ = engine.Close() })
+	return engine
+}
+
+// testImageDigest pulls the test image if needed and returns its digest
+// reference.
+func testImageDigest(t *testing.T, engine *client.Client) string {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	if _, err := engine.ImageInspect(ctx, testImage); err != nil {
@@ -49,16 +73,7 @@ func dockerManager(t *testing.T) (m *Manager, root, image string) {
 	if err != nil || len(inspect.RepoDigests) == 0 {
 		t.Skipf("no repo digest for %s: %v", testImage, err)
 	}
-	root = realDir(t)
-	m, err = NewManager(engine, Options{
-		WorktreeRoot: root,
-		Instance:     "test-" + newSuffix()[:8],
-		Keepalive:    []string{"sleep", "3600"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return m, root, inspect.RepoDigests[0]
+	return inspect.RepoDigests[0]
 }
 
 // writableWorktree creates a worktree the sandbox user can write; on Linux,

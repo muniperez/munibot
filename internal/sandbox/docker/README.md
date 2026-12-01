@@ -47,12 +47,31 @@ exec with stdio attached (no shell, no TTY). Build the engine with
   `Options.Egress.Network` and `Options.Egress.ProxyURL` are configured.
   The network must be operator-created with `docker network create
   --internal` (verified on every allowlist create; `host`, `bridge`,
-  `container:*` and similar modes are rejected), and `HTTP(S)_PROXY` points
-  at `ProxyURL`. **The host allowlist is not enforced by this package or
-  MuniBot yet.** `AllowedHosts` is only recorded as the
-  `io.munibot.allowed-hosts` label. Docker cannot filter by host name, and
-  MuniBot does not run, configure, or check the proxy. Restricting egress to
-  the allowed hosts requires the operator to run and configure that proxy.
+  `container:*` and similar modes are rejected), so a sandbox has no route
+  out and cannot connect to any address directly. `HTTP(S)_PROXY` points at
+  `ProxyURL`, which must be `http://<name>:<port>`.
+- The manager runs the egress proxy itself (`ensureEgressProxy`, before each
+  allowlist sandbox): one container per instance,
+  `munibot-<instance>-egress-proxy`, from `Options.Egress.ProxyImage`
+  (default `munibot-egress-proxy:local`, built from `deploy/egress-proxy`;
+  never pulled). It is created on `Options.Egress.OutboundNetwork` (default
+  `bridge`) and then joined to the internal network under the `ProxyURL` host
+  name as an alias. It runs as `65534:65534` with a read-only root, all
+  capabilities dropped, and memory/PID/CPU limits. It is labeled
+  `io.munibot.egress-proxy` (not `io.munibot.managed`), so reconciliation
+  never lists or removes it, and `io.munibot.egress-config` records a hash of
+  its image ID and configuration: a missing, stopped, or outdated proxy is
+  replaced. A container with that name that lacks this instance's label is
+  never touched (`ErrFailedPrecondition`).
+- The proxy (`internal/sandbox/egress`, built on `elazarl/goproxy`) permits
+  CONNECT and plain HTTP only to `Options.Egress.AllowedHosts` (`host`,
+  `*.domain`, optionally `:port`; no port means 443 only), refuses IP
+  literals unless listed, and refuses names that resolve to private,
+  loopback, link-local, CGNAT/tailnet, or other non-public addresses. Each
+  denial is logged with the client address and destination host:port only.
+  A sandbox's `AllowedHosts` (recorded as the `io.munibot.allowed-hosts`
+  label) must be a subset of the proxy allowlist, or creation fails with
+  `ErrFailedPrecondition`. An empty allowlist denies all egress.
 - `io.munibot.*` labels (instance, workspace, job, subtask, run) used by
   `ListSandboxes` for orphan reconciliation. Lifecycle calls refuse
   containers that lack this instance's labels.

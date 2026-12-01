@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
@@ -18,9 +19,10 @@ import (
 
 // Manager implements ports.SandboxManager on a Docker Engine.
 type Manager struct {
-	engine Engine
-	opts   Options
-	res    resolved
+	engine  Engine
+	opts    Options
+	res     resolved
+	proxyMu sync.Mutex
 }
 
 var _ ports.SandboxManager = (*Manager)(nil)
@@ -56,6 +58,9 @@ func (m *Manager) CreateSandbox(ctx context.Context, spec ports.SandboxSpec) (po
 	}
 	if spec.Network == ports.NetworkAllowlist {
 		if err := m.checkEgressNetwork(ctx); err != nil {
+			return ports.Sandbox{}, err
+		}
+		if err := m.ensureEgressProxy(ctx); err != nil {
 			return ports.Sandbox{}, err
 		}
 	}
