@@ -2,6 +2,7 @@ package hetzner
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"strconv"
 	"strings"
@@ -13,7 +14,7 @@ import (
 )
 
 // serverStage creates the server, attached to the planned firewall and SSH
-// key, and waits until it is running. It never sends user-data and never
+// key, and waits until it is running. It sends only caller-supplied, secret-free user-data and never
 // replaces or deletes an existing server.
 type serverStage struct{ a *adapter }
 
@@ -33,14 +34,14 @@ func (s *serverStage) Describe(_ context.Context, pc seed.PlanContext) (seed.Sta
 				"image":       in.Settings[SettingImage],
 				"location":    in.Provider.Region,
 				"firewall":    n.firewall,
-				"user_data":   "none",
+				"user_data":   userDataDigest(s.a.cfg.UserData),
 			},
 			Risk: "an existing server with this name is never replaced; a name conflict blocks the run",
 		}},
 		Outputs:      []string{OutputServerID, OutputServerIPv4},
 		Compensation: "Retained on failure; the server and any attached data are never deleted implicitly.",
 		Checks:       s.a.validateInputs(in),
-		Assumptions:  []string{"no user-data is sent; host configuration happens in later stages over a verified channel"},
+		Assumptions:  []string{"user-data, when given, must be secret-free; host configuration happens in later stages"},
 	}
 	if in.Settings[SettingSSHPublicKey] != "" {
 		sp.Resources[0].Desired["ssh_key"] = n.sshKey
@@ -107,6 +108,13 @@ func firewallApplied(srv *hcloud.Server, firewallID int64) bool {
 		}
 	}
 	return false
+}
+
+func userDataDigest(b []byte) string {
+	if len(b) == 0 {
+		return "none"
+	}
+	return fmt.Sprintf("sha256:%x", sha256.Sum256(b))
 }
 
 func firewallID(sc *seed.StageContext) (int64, error) {
@@ -220,6 +228,7 @@ func (s *serverStage) create(ctx context.Context, c *hcloud.Client, sc *seed.Sta
 		Labels:     resourceLabels(in.InstanceID, sc.RunID),
 		Firewalls:  []*hcloud.ServerCreateFirewall{{Firewall: hcloud.Firewall{ID: fwID}}},
 		PublicNet:  &hcloud.ServerCreatePublicNet{EnableIPv4: true, EnableIPv6: true},
+		UserData:   string(s.a.cfg.UserData),
 	}
 	if v, ok := sc.Output(OutputSSHKeyID); ok {
 		id, err := strconv.ParseInt(v, 10, 64)

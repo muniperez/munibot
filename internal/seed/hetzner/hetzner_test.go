@@ -602,3 +602,62 @@ func TestStalledRequestsTimeOutAsRetryable(t *testing.T) {
 		t.Fatalf("err = %v, want recoverable failure", err)
 	}
 }
+
+func TestUserDataIsPassedAndOutputKey(t *testing.T) {
+	f, srv := newFakeAPI(t)
+	e := newEngine(t, seed.NewMemoryJournal(), srv.URL, func(c *Config) { c.UserData = []byte("#cloud-config\n{}\n") })
+	run, err := planAndApply(t, e, inputs(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.lastServerBody["user_data"] != "#cloud-config\n{}\n" {
+		t.Errorf("user_data = %v", f.lastServerBody["user_data"])
+	}
+	if run.Outputs["server.ipv4"] != "192.0.2.10" {
+		t.Errorf("outputs = %v", run.Outputs)
+	}
+}
+
+func TestBootstrapSSHOpenedThenClosed(t *testing.T) {
+	f, srv := newFakeAPI(t)
+	cfg := Config{Endpoint: srv.URL, PollInterval: time.Millisecond, ServerTimeout: 2 * time.Second}
+	stages := append(Stages(cfg), CloseBootstrapSSH(cfg))
+	n := 0
+	e, err := seed.New(seed.Config{
+		Journal: seed.NewMemoryJournal(), Stages: stages,
+		Secrets:  seed.SecretSourceFunc(func(context.Context, seed.SecretRef) (seed.Secret, error) { return seed.NewSecret(testToken), nil }),
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		NewRunID: func() string { n++; return "run-" + strconv.Itoa(n) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := inputs("")
+	in.Settings[SettingBootstrapSSH] = "true"
+	p, _, err := e.Plan(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var temp bool
+	for _, s := range p.Stages {
+		for _, x := range s.Exposures {
+			temp = temp || (x.Port == "22" && x.Temporary && x.RemovalCheck != "")
+		}
+	}
+	if !temp {
+		t.Fatal("plan must itemize the temporary SSH exposure with a removal check")
+	}
+	run, err := planAndApply(t, e, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Outputs[OutputSSHClosed] != "true" {
+		t.Errorf("outputs = %v", run.Outputs)
+	}
+	if f.setRules != 1 || len(asSlice(f.firewalls[0]["rules"])) != 0 {
+		t.Errorf("setRules=%d rules=%v, want SSH rule created then removed", f.setRules, f.firewalls[0]["rules"])
+	}
+	if !strings.Contains(f.setRulesBody, `"rules":[]`) {
+		t.Errorf("close body = %s", f.setRulesBody)
+	}
+}

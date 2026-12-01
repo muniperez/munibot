@@ -7,8 +7,11 @@
 // resource without it is reported as an operator-action conflict and never
 // adopted, replaced, or deleted. The run label records which run created a
 // resource so journal records can distinguish created from reused resources.
-// Servers are created without user-data: host configuration (and any
-// credentials) never travels through the provider bootstrap channel.
+// User-data is sent only when the caller supplies it in [Config.UserData], and
+// must be secret-free: host configuration and credentials never travel
+// through the provider bootstrap channel. Host bootstrap that needs SSH can
+// open a temporary rule with [SettingBootstrapSSH] and remove it afterwards
+// with [CloseBootstrapSSH].
 //
 // The API token is resolved from the plan's declared secret reference with
 // [seed.StageContext.Secret] and is never logged or journaled.
@@ -39,6 +42,12 @@ const (
 	SettingImage        = "image"
 	SettingServerName   = "server_name"
 	SettingSSHPublicKey = "ssh_public_key"
+	// SettingBootstrapSSH ("true") opens inbound tcp/22 for host bootstrap
+	// until the CloseBootstrapSSH stage removes it.
+	SettingBootstrapSSH = "bootstrap_ssh"
+	// SettingBootstrapSSHSources optionally restricts that rule to a
+	// comma-separated list of CIDRs (default: anywhere).
+	SettingBootstrapSSHSources = "bootstrap_ssh_sources"
 )
 
 // Stage names.
@@ -46,6 +55,7 @@ const (
 	StageSSHKey   = "hetzner.ssh_key"
 	StageFirewall = "hetzner.firewall"
 	StageServer   = "hetzner.server"
+	StageCloseSSH = "hetzner.close_bootstrap_ssh"
 )
 
 // Output keys recorded by the stages.
@@ -53,7 +63,8 @@ const (
 	OutputSSHKeyID   = "hetzner.ssh_key_id"
 	OutputFirewallID = "hetzner.firewall_id"
 	OutputServerID   = "hetzner.server_id"
-	OutputServerIPv4 = "hetzner.server_ipv4"
+	OutputServerIPv4 = "server.ipv4" // consumed by bootstrap stages
+	OutputSSHClosed  = "hetzner.bootstrap_ssh_closed"
 )
 
 // Labels applied to every resource the adapter creates.
@@ -81,6 +92,10 @@ type Config struct {
 	// CallTimeout bounds each individual API request so a stalled
 	// connection cannot hang a stage. Defaults to 30s.
 	CallTimeout time.Duration
+	// UserData is passed to the server at creation. It must be secret-free
+	// (for example bootstrap.CloudInit()); its SHA-256 is shown in the plan.
+	// Ignored for an existing server, which is never rebuilt.
+	UserData []byte
 }
 
 type adapter struct {
@@ -89,6 +104,16 @@ type adapter struct {
 
 // Stages returns the ordered Hetzner stages: SSH key, firewall, server.
 func Stages(cfg Config) []seed.Stage {
+	a := newAdapter(cfg)
+	return []seed.Stage{&sshKeyStage{a}, &firewallStage{a}, &serverStage{a}}
+}
+
+// CloseBootstrapSSH returns the stage that removes the temporary public SSH
+// rule opened by SettingBootstrapSSH. Register it after the host bootstrap
+// stages (phase verifying); it is a no-op when the setting is not enabled.
+func CloseBootstrapSSH(cfg Config) seed.Stage { return &closeSSHStage{newAdapter(cfg)} }
+
+func newAdapter(cfg Config) *adapter {
 	if cfg.TokenPurpose == "" {
 		cfg.TokenPurpose = TokenPurpose
 	}
@@ -101,8 +126,7 @@ func Stages(cfg Config) []seed.Stage {
 	if cfg.CallTimeout <= 0 {
 		cfg.CallTimeout = 30 * time.Second
 	}
-	a := &adapter{cfg: cfg}
-	return []seed.Stage{&sshKeyStage{a}, &firewallStage{a}, &serverStage{a}}
+	return &adapter{cfg: cfg}
 }
 
 // names are the deterministic resource names for an instance.
@@ -145,6 +169,12 @@ func (a *adapter) validateInputs(in seed.Inputs) []seed.Check {
 		if _, err := fingerprint(key); err != nil {
 			fail("ssh_public_key", "setting ssh_public_key is not a valid SSH public key")
 		}
+	}
+	if in.Settings[SettingBootstrapSSH] != "" && in.Settings[SettingBootstrapSSH] != "true" {
+		fail("bootstrap_ssh", "setting bootstrap_ssh must be \"true\" or unset")
+	}
+	if _, err := bootstrapSources(in); err != nil {
+		fail("bootstrap_ssh_sources", err.Error())
 	}
 	declared := false
 	for _, s := range in.Secrets {
