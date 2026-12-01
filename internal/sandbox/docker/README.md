@@ -83,7 +83,8 @@ exec with stdio attached (no shell, no TTY). Build the engine with
   Each dial resolves once and connects to the vetted address, refusing
   loopback, link-local (incl. metadata), multicast, unspecified, the
   outbound network's gateways and the host's interface addresses
-  (`--deny`, from `net.InterfaceAddrs` when the proxy is (re)created), and private, CGNAT/tailnet, or
+  (`--deny`, from `net.InterfaceAddrs` when the proxy is (re)created;
+  `NewManager` therefore refuses a remote Engine when egress is set), and private, CGNAT/tailnet, or
   other non-public addresses. Each denial is logged with the client
   address, destination host:port, and SNI only. A sandbox's `AllowedHosts`
   (recorded as the `io.munibot.allowed-hosts` label) must be a subset of

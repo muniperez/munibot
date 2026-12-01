@@ -460,3 +460,32 @@ func TestPruneOrphanedEgressNetworks(t *testing.T) {
 		t.Fatalf("networks after prune: %v", slices.Collect(maps.Keys(e.networks)))
 	}
 }
+
+// hostEngine reports a daemon host, like *client.Client.
+type hostEngine struct {
+	Engine
+	host string
+}
+
+func (e hostEngine) DaemonHost() string { return e.host }
+
+func TestEgressRequiresLocalEngine(t *testing.T) {
+	for host, local := range map[string]bool{
+		"unix:///var/run/docker.sock":         true,
+		"npipe:////./pipe/docker_engine":      true,
+		"npipe:////server/pipe/docker_engine": false,
+		"tcp://10.0.0.5:2376":                 false,
+		"tcp://localhost:2375":                false,
+		"ssh://user@docker.example.com":       false,
+		"http://docker.example.com:2375":      false,
+	} {
+		_, err := NewManager(hostEngine{host: host}, Options{Instance: "i1", WorktreeRoot: realDir(t), DockerSocket: "/nonexistent/docker.sock", Egress: testEgress})
+		if local != (err == nil) || (err != nil && (!errors.Is(err, domain.ErrFailedPrecondition) || !strings.Contains(err.Error(), "local Docker Engine"))) {
+			t.Errorf("%s: err = %v, want local=%v", host, err, local)
+		}
+		// Without egress, any engine is fine.
+		if _, err := NewManager(hostEngine{host: host}, Options{Instance: "i1", WorktreeRoot: realDir(t), DockerSocket: "/nonexistent/docker.sock"}); err != nil {
+			t.Errorf("%s without egress: %v", host, err)
+		}
+	}
+}

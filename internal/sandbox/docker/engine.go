@@ -2,6 +2,11 @@ package docker
 
 import (
 	"context"
+	"fmt"
+	"net/url"
+	"strings"
+
+	"github.com/muniperez/munibot/internal/domain"
 
 	"github.com/moby/moby/client"
 )
@@ -34,4 +39,29 @@ var _ Engine = (*client.Client)(nil)
 // DOCKER_HOST/DOCKER_* environment, negotiating the API version.
 func NewEngine() (*client.Client, error) {
 	return client.New(client.FromEnv, client.WithAPIVersionNegotiation())
+}
+
+// checkLocalEngine refuses a remote Docker Engine. The egress proxy denies
+// the host's own addresses by reading this process's interfaces, which are
+// the Engine host's only if the Engine is local: a unix socket or a local
+// named pipe. Engines that don't report their host are assumed local.
+func checkLocalEngine(engine Engine) error {
+	d, ok := engine.(interface{ DaemonHost() string })
+	if !ok {
+		return nil
+	}
+	host := d.DaemonHost()
+	u, err := url.Parse(host)
+	if err == nil {
+		switch u.Scheme {
+		case "unix":
+			return nil
+		case "npipe":
+			// npipe:////./pipe/name is local; npipe:////server/pipe/name is not.
+			if strings.HasPrefix(strings.TrimLeft(u.Path, "/"), "./") {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("sandbox egress requires a local Docker Engine (unix socket or local named pipe), not %q: the egress proxy can only deny the Engine host's addresses when MuniBot runs on that host: %w", host, domain.ErrFailedPrecondition)
 }

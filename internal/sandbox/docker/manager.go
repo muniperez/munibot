@@ -40,6 +40,11 @@ func NewManager(engine Engine, opts Options) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
+	if o.Egress.Network != "" {
+		if err := checkLocalEngine(engine); err != nil {
+			return nil, err
+		}
+	}
 	return &Manager{engine: engine, opts: o, res: res, hostAddrs: interfaceAddrs}, nil
 }
 
