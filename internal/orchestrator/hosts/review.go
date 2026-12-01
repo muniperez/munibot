@@ -43,6 +43,15 @@ func (h *Hosts) StartReview(ctx context.Context, run validate.CheckRun, sel work
 	if err := h.claim(ctx, s, sess.run); err != nil {
 		return nil, nil, err
 	}
+	defer func() {
+		if r := recover(); r != nil {
+			sess.startErr = fmt.Errorf("reviewer startup panicked: %v", r)
+			clean, cancel := h.cleanupContext(ctx)
+			defer cancel()
+			_ = sess.finalize(clean)
+			panic(r)
+		}
+	}()
 	hosted, err := h.startReview(sess, run.Project.Repository, sel, req)
 	if err != nil {
 		sess.startErr = err

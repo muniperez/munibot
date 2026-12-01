@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/muniperez/munibot/internal/domain"
@@ -68,19 +69,25 @@ func (h *Hosts) Plan(ctx context.Context, f domain.Fence, in planner.Input) (pla
 	w := &planWorker{h: h, stage: s, sel: sel, next: attempt}
 	first := h.newRun(in.Job, domain.RunPlanner, attempt, sel)
 	if err := h.claim(ctx, s, first); err != nil {
-		if errors.Is(err, errNoCapacity) {
-			return planner.Result{}, &pipeline.Hold{Until: h.d.Clock.Now().Add(h.o.CapacityRetry), Capacity: true}
-		}
 		return planner.Result{}, err
 	}
-	w.pending = &session{h: h, stage: s, run: first, ctx: ctx}
-	w.sessions = append(w.sessions, w.pending)
+	// The first run owns the planning checkout for the whole cycle, so
+	// recovery retires it with that run.
+	w.owner = &session{h: h, stage: s, run: first, ctx: ctx}
+	w.pending = w.owner
+	w.sessions = append(w.sessions, w.owner)
+	defer func() {
+		if r := recover(); r != nil {
+			_ = w.close(ctx, fmt.Errorf("planning panicked: %v", r))
+			panic(r)
+		}
+	}()
 
 	var res planner.Result
 	var planErr error
-	owner := ports.ResourceOwner{WorkspaceID: in.Job.WorkspaceID, JobID: in.Job.ID, RunID: ports.NewID[domain.RunID](h.d.IDs)}
-	w.tree, planErr = h.checkout(ctx, s, in.Project.Repository, owner, "plan")
+	w.tree, planErr = h.checkout(ctx, s, in.Project.Repository, w.owner.owner(), "plan")
 	if planErr == nil {
+		w.owner.tree, w.owner.treeOwned = w.tree, true
 		in.Checkout = w.tree.Path
 		in.PriorAttempts = attempt - 1
 		in.Limits = h.o.SessionLimits
@@ -126,14 +133,17 @@ func readGuidance(root string) string {
 }
 
 // planWorker is the worker the planner drives. Each Start claims the next
-// durable planner run (the first is claimed before the checkout exists),
-// creates its sandbox and starts the selected worker bound to it. Closing a
-// session finalizes its run.
+// durable planner run (the first is claimed before the checkout exists and
+// owns it), creates its sandbox and starts the selected worker bound to it.
+// Closing a session finalizes its run, except the owner's: its sandbox and
+// slot are released, and the run is finalized with the checkout's removal
+// when the cycle ends.
 type planWorker struct {
 	h     *Hosts
 	stage stage
 	sel   workers.Selection
 	tree  ports.Worktree
+	owner *session
 
 	mu       sync.Mutex
 	next     int
@@ -172,13 +182,15 @@ func (w *planWorker) Start(ctx context.Context, req workers.StartRequest) (worke
 	}
 	s.ctx = ctx
 	w.next++
-	s.tree = w.tree
+	if s != w.owner {
+		s.tree = w.tree
+	}
 	sess, err := w.start(s, req)
 	if err != nil {
 		s.startErr = err
 		clean, cancel := w.h.cleanupContext(ctx)
 		defer cancel()
-		if cleanErr := s.finalize(clean); cleanErr != nil {
+		if cleanErr := w.end(clean, s); cleanErr != nil {
 			w.failed = cleanErr
 			err = errors.Join(err, cleanErr)
 		}
@@ -200,36 +212,51 @@ func (w *planWorker) start(s *session, req workers.StartRequest) (*hostedSession
 	return s.start(w.sel, req)
 }
 
+// end ends one attempt. The owner's run keeps the checkout, so only its
+// sandbox and work slot are released, freeing the slot for a correction.
+func (w *planWorker) end(ctx context.Context, s *session) error {
+	if s != w.owner {
+		return s.finalize(ctx)
+	}
+	if err := s.releaseSandbox(ctx); err != nil {
+		return err
+	}
+	if err := w.h.d.Store.Capacity().ReleaseSlot(ctx, s.run.ID); err != nil {
+		return fmt.Errorf("%w: release planner slot: %w", errCleanup, err)
+	}
+	return nil
+}
+
 // close finalizes every attempt, including a claimed attempt that never
-// started, and removes the planning checkout once all sandboxes are gone.
+// started. The owner is finalized last, removing the planning checkout,
+// and only once every other attempt's sandbox is confirmed gone.
 func (w *planWorker) close(ctx context.Context, planErr error) error {
 	clean, cancel := w.h.cleanupContext(ctx)
 	defer cancel()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	var errs []error
-	for _, s := range w.sessions {
+	for _, s := range slices.Backward(w.sessions) {
 		if s.hosted == nil && s.startErr == nil {
 			s.startErr = planErr
 			if s.startErr == nil {
 				s.startErr = precondition("planner_attempt_unused", "planner attempt was not started")
 			}
 		}
+		if s == w.owner && len(errs) > 0 {
+			// Keep the checkout and its run for recovery while another
+			// sandbox may still mount it.
+			w.h.d.Logger.Warn("planning checkout left for recovery", "run_id", s.run.ID.String())
+			break
+		}
 		if err := s.finalize(clean); err != nil {
 			errs = append(errs, err)
-		}
-	}
-	if len(errs) == 0 && w.tree.Path != "" {
-		// The checkout is read-only to sessions; a refused removal means it
-		// changed and is evidence for recovery.
-		if err := w.h.d.Worktrees.RemoveWorktree(clean, w.tree.Path, false); err != nil && !errors.Is(err, domain.ErrNotFound) {
-			errs = append(errs, fmt.Errorf("%w: remove planning checkout: %w", errCleanup, err))
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// planSession finalizes its attempt when the planner closes it.
+// planSession ends its attempt when the planner closes it.
 type planSession struct {
 	*hostedSession
 	w *planWorker
@@ -239,10 +266,10 @@ type planSession struct {
 func (p *planSession) Close() error {
 	clean, cancel := p.w.h.cleanupContext(p.s.ctx)
 	defer cancel()
-	if err := p.s.finalize(clean); err != nil {
-		p.w.mu.Lock()
+	p.w.mu.Lock()
+	defer p.w.mu.Unlock()
+	if err := p.w.end(clean, p.s); err != nil {
 		p.w.failed = err
-		p.w.mu.Unlock()
 		return err
 	}
 	return nil

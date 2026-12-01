@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/muniperez/munibot/internal/domain"
 	"github.com/muniperez/munibot/internal/ports"
@@ -28,8 +31,10 @@ type session struct {
 	// boxAttempted is set once CreateSandbox was called; a lost response
 	// may still have created the sandbox.
 	boxAttempted bool
-	hosted       *hostedSession
-	startErr     error
+	// boxReleased is set once the sandbox and session are confirmed gone.
+	boxReleased bool
+	hosted      *hostedSession
+	startErr    error
 
 	once sync.Once
 	err  error
@@ -47,7 +52,9 @@ func (s *session) sandbox(sel workers.Selection) error {
 	spec.Owner, spec.WorktreePath, spec.ReadOnly = s.owner(), s.tree.Path, true
 	spec.Provider, spec.CredentialRef = string(sel.Provider), string(sel.Capabilities.CredentialRef)
 	s.boxAttempted = true
+	done := s.h.launching(s.run.WorkspaceID, s.run.JobID)
 	box, err := s.h.d.Sandboxes.CreateSandbox(s.h.guard(s.ctx, s.stage), spec)
+	done()
 	if err != nil {
 		return fmt.Errorf("create session sandbox: %w", err)
 	}
@@ -78,7 +85,12 @@ func (s *session) start(sel workers.Selection, req workers.StartRequest) (*hoste
 		return nil, err
 	}
 	if err := s.h.updateRun(s.ctx, s.stage.fence, &s.run, func(r *domain.Run) {
-		r.Status, r.SandboxID, r.WorktreePath = domain.RunRunning, s.box.ID, s.tree.Path
+		r.Status, r.SandboxID = domain.RunRunning, s.box.ID
+		if s.treeOwned {
+			// Only the owning run records the checkout, so recovery's
+			// attribution check matches it.
+			r.WorktreePath = s.tree.Path
+		}
 	}); err != nil {
 		return nil, err
 	}
@@ -92,7 +104,7 @@ func (s *session) start(sel workers.Selection, req workers.StartRequest) (*hoste
 	if inner == nil || inner.Events() == nil {
 		return nil, precondition("session_invalid", "selected worker returned no session")
 	}
-	s.hosted = newHostedSession(inner, s.h.o.WorkingDir, hostDir)
+	s.hosted = newHostedSession(inner, s.h.o.WorkingDir, hostDir, s.h.o.CleanupTimeout)
 	return s.hosted, nil
 }
 
@@ -125,13 +137,31 @@ func (s *session) finalize(ctx context.Context) error {
 	return s.err
 }
 
-// release closes the session, stops and removes its sandbox, then removes
-// an owned checkout.
+// release releases the session's sandbox, then removes an owned checkout.
 func (s *session) release(ctx context.Context) error {
-	if s.hosted != nil {
-		if err := s.hosted.Close(); err != nil {
-			s.h.d.Logger.Warn("adapter session close reported an error", "run_id", s.run.ID.String(), "error", err)
+	if err := s.releaseSandbox(ctx); err != nil {
+		return err
+	}
+	if s.treeOwned {
+		// Sessions mount the checkout read-only, so it holds no changes.
+		if err := s.h.d.Worktrees.RemoveWorktree(ctx, s.tree.Path, false); err != nil && !errors.Is(err, domain.ErrNotFound) {
+			return fmt.Errorf("%w: remove session checkout: %w", errCleanup, err)
 		}
+		s.treeOwned = false
+	}
+	return nil
+}
+
+// releaseSandbox closes the adapter session and, independently of that
+// close, stops and removes the sandbox; then it waits, bounded by ctx, for
+// the adapter close and the event stream to end. It is idempotent once
+// confirmed.
+func (s *session) releaseSandbox(ctx context.Context) error {
+	if s.boxReleased {
+		return nil
+	}
+	if s.hosted != nil {
+		s.hosted.startClose()
 	}
 	box := s.box
 	if s.boxAttempted && box.ID == "" {
@@ -155,19 +185,19 @@ func (s *session) release(ctx context.Context) error {
 		}
 	}
 	if s.hosted != nil {
+		if err := s.hosted.awaitClose(ctx); err != nil {
+			s.h.d.Logger.Warn("adapter session close reported an error", "run_id", s.run.ID.String(), "error", err)
+			if ctx.Err() != nil {
+				return fmt.Errorf("%w: adapter session did not close: %w", errCleanup, err)
+			}
+		}
 		// The session's processes are gone with the sandbox, so its event
 		// stream ends.
 		if err := s.hosted.wait(ctx); err != nil {
 			return fmt.Errorf("%w: session events did not end: %w", errCleanup, err)
 		}
 	}
-	if s.treeOwned {
-		// Sessions mount the checkout read-only, so it holds no changes.
-		if err := s.h.d.Worktrees.RemoveWorktree(ctx, s.tree.Path, false); err != nil && !errors.Is(err, domain.ErrNotFound) {
-			return fmt.Errorf("%w: remove session checkout: %w", errCleanup, err)
-		}
-		s.treeOwned = false
-	}
+	s.boxReleased = true
 	return nil
 }
 
@@ -203,16 +233,19 @@ type hostedSession struct {
 	mu       sync.Mutex
 	terminal *workers.SessionResult
 
-	closeOnce sync.Once
-	closeErr  error
+	closeTimeout time.Duration
+	closeOnce    sync.Once
+	closed       chan struct{}
+	closeErr     error
 }
 
 var _ workers.Session = (*hostedSession)(nil)
 
-func newHostedSession(inner workers.Session, container, host string) *hostedSession {
+func newHostedSession(inner workers.Session, container, host string, closeTimeout time.Duration) *hostedSession {
 	s := &hostedSession{
-		inner: inner, container: container, host: host,
+		inner: inner, container: container, host: host, closeTimeout: closeTimeout,
 		out: make(chan workers.Event), stop: make(chan struct{}), done: make(chan struct{}),
+		closed: make(chan struct{}),
 	}
 	go s.forward()
 	return s
@@ -245,16 +278,31 @@ func (s *hostedSession) forward() {
 	}
 }
 
-// hostPath maps a path under the sandbox mount to the host checkout. Other
-// paths are unchanged, so policy still sees them outside the worktree.
+// outsideMount is what hostPath reports for a sandbox path outside the
+// checkout mount. It is absolute and never inside a host checkout, so
+// policy refuses it.
+const outsideMount = "/nonexistent/munibot-outside-sandbox-mount"
+
+// hostPath maps a path in the sandbox's namespace to the host checkout.
+// Absolute paths are confined in the sandbox namespace first: a path with
+// a ".." component or outside the mount maps to outsideMount, never to a
+// host path. Relative paths are unchanged; policy resolves them against the
+// checkout.
 func (s *hostedSession) hostPath(resource string) string {
-	if resource == s.container {
+	if !path.IsAbs(resource) {
+		return resource
+	}
+	if slices.Contains(strings.Split(resource, "/"), "..") {
+		return outsideMount
+	}
+	clean := path.Clean(resource)
+	if clean == s.container {
 		return s.host
 	}
-	if rest, ok := strings.CutPrefix(resource, s.container+"/"); ok {
+	if rest, ok := strings.CutPrefix(clean, s.container+"/"); ok {
 		return filepath.Join(s.host, filepath.FromSlash(rest))
 	}
-	return resource
+	return outsideMount
 }
 
 func (s *hostedSession) result() *workers.SessionResult {
@@ -281,11 +329,32 @@ func (s *hostedSession) Cancel(ctx context.Context, reason workers.CancelReason)
 	return s.inner.Cancel(ctx, reason)
 }
 
-// Close closes the adapter session and stops forwarding; it is idempotent.
+// Close closes the adapter session and stops forwarding, waiting at most
+// the cleanup timeout for the adapter; it is idempotent.
 func (s *hostedSession) Close() error {
+	s.startClose()
+	ctx, cancel := context.WithTimeout(context.Background(), s.closeTimeout)
+	defer cancel()
+	return s.awaitClose(ctx)
+}
+
+// startClose stops forwarding and starts closing the adapter session
+// without waiting for it.
+func (s *hostedSession) startClose() {
 	s.closeOnce.Do(func() {
 		close(s.stop)
-		s.closeErr = s.inner.Close()
+		go func() {
+			defer close(s.closed)
+			s.closeErr = s.inner.Close()
+		}()
 	})
-	return s.closeErr
+}
+
+func (s *hostedSession) awaitClose(ctx context.Context) error {
+	select {
+	case <-s.closed:
+		return s.closeErr
+	case <-ctx.Done():
+		return fmt.Errorf("adapter session close: %w", ctx.Err())
+	}
 }

@@ -28,9 +28,11 @@ import (
 	"log/slog"
 	"path"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/muniperez/munibot/internal/domain"
+	"github.com/muniperez/munibot/internal/orchestrator/pipeline"
 	"github.com/muniperez/munibot/internal/orchestrator/planner"
 	"github.com/muniperez/munibot/internal/ports"
 	"github.com/muniperez/munibot/internal/sandbox/launchguard"
@@ -135,6 +137,53 @@ type Options struct {
 type Hosts struct {
 	d Dependencies
 	o Options
+
+	mu sync.Mutex
+	// launches tracks in-process sandbox creations per job, so
+	// ConfirmStopped never confirms while one could still appear.
+	launches map[jobKey]*launchCount
+}
+
+type jobKey struct {
+	ws  domain.WorkspaceID
+	job domain.JobID
+}
+
+type launchCount struct {
+	// inflight counts creations in progress; begun counts every creation
+	// ever started.
+	inflight, begun int
+}
+
+// launching registers a sandbox creation for the job; the returned func
+// unregisters it once CreateSandbox has returned.
+func (h *Hosts) launching(ws domain.WorkspaceID, job domain.JobID) func() {
+	k := jobKey{ws, job}
+	h.mu.Lock()
+	c := h.launches[k]
+	if c == nil {
+		c = &launchCount{}
+		h.launches[k] = c
+	}
+	c.inflight++
+	c.begun++
+	h.mu.Unlock()
+	return func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		c.inflight--
+	}
+}
+
+// launchState reports the job's in-flight creations and how many were ever
+// started.
+func (h *Hosts) launchState(ws domain.WorkspaceID, job domain.JobID) (inflight, begun int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if c := h.launches[jobKey{ws, job}]; c != nil {
+		return c.inflight, c.begun
+	}
+	return 0, 0
 }
 
 // New validates the dependencies and applies option defaults.
@@ -181,7 +230,7 @@ func New(d Dependencies, o Options) (*Hosts, error) {
 	if o.LeaseTTL < 0 || o.StopGrace < 0 || o.CapacityRetry < 0 || o.CleanupTimeout < 0 {
 		return nil, invalid("host durations cannot be negative")
 	}
-	return &Hosts{d: d, o: o}, nil
+	return &Hosts{d: d, o: o, launches: map[jobKey]*launchCount{}}, nil
 }
 
 func precondition(code, msg string) error {
@@ -190,8 +239,6 @@ func precondition(code, msg string) error {
 
 // errCleanup marks a failure to confirm that local resources were released.
 var errCleanup = errors.New("local cleanup not confirmed")
-
-var errNoCapacity = domain.Transient(domain.KindUnavailable, "capacity_wait", "no work slot is free", nil)
 
 func (h *Hosts) cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), h.o.CleanupTimeout)
@@ -290,7 +337,8 @@ func (h *Hosts) newRun(j domain.Job, kind domain.RunKind, attempt int, sel worke
 }
 
 // claim records run and reserves its work slot in one fenced transaction,
-// before any resource attributed to it exists.
+// before any resource attributed to it exists. When no slot is free it
+// returns a capacity *pipeline.Hold, never a failure.
 func (h *Hosts) claim(ctx context.Context, s stage, run domain.Run) error {
 	limits, err := h.d.Limits(run.Selected)
 	if err != nil {
@@ -308,7 +356,7 @@ func (h *Hosts) claim(ctx context.Context, s stage, run domain.Run) error {
 			return fmt.Errorf("reserve work slot: %w", err)
 		}
 		if !ok {
-			return errNoCapacity
+			return &pipeline.Hold{Until: h.d.Clock.Now().Add(h.o.CapacityRetry), Capacity: true}
 		}
 		if err := h.d.Store.Runs().CreateRun(tx, run); err != nil {
 			return fmt.Errorf("record attempt: %w", err)

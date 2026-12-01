@@ -22,14 +22,26 @@ const stopRounds = 3
 // sandbox attributed to the job and, when a Preserver is configured,
 // preserves changes in the job's worktrees as evidence. It does not remove
 // resources or checkpoint runs; recovery and the owning stages do. It
-// returns true only once no attributed sandbox remains running.
+// returns true only once no attributed sandbox remains running and no
+// in-process sandbox creation for the job was in flight during the stop
+// pass. Creations that start afterwards are refused by their launch guard,
+// because the job's cancellation is already durable.
 func (h *Hosts) ConfirmStopped(ctx context.Context, j domain.Job, f domain.Fence) (bool, error) {
 	if err := h.checkFence(ctx, j, f); err != nil {
 		return false, err
 	}
+	inflight, begun := h.launchState(j.WorkspaceID, j.ID)
+	if inflight > 0 {
+		return false, nil
+	}
 	job := func(o ports.ResourceOwner) bool { return o.WorkspaceID == j.WorkspaceID && o.JobID == j.ID }
 	if err := h.stopAll(ctx, job); err != nil {
 		return false, err
+	}
+	if inflight, after := h.launchState(j.WorkspaceID, j.ID); inflight > 0 || after != begun {
+		// A creation raced the stop pass; its sandbox may not have been
+		// listed.
+		return false, nil
 	}
 	if h.d.Preserver != nil {
 		trees, err := h.d.Worktrees.ListWorktrees(ctx)

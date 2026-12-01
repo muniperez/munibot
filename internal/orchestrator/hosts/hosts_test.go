@@ -95,11 +95,19 @@ type fakeBoxes struct {
 	boxes   map[string]ports.Sandbox
 	stopped map[string]bool
 	stopErr error
+	// creating, when set, is called after the launch guard passes, while
+	// the creation is in flight.
+	creating func()
+	// removed, when set, is called after a sandbox is removed.
+	removed func()
 }
 
 func (f *fakeBoxes) CreateSandbox(ctx context.Context, spec ports.SandboxSpec) (ports.Sandbox, error) {
 	if err := launchguard.Check(ctx); err != nil {
 		return ports.Sandbox{}, err
+	}
+	if f.creating != nil {
+		f.creating()
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -120,11 +128,15 @@ func (f *fakeBoxes) StopSandbox(_ context.Context, id string, _ time.Duration) e
 
 func (f *fakeBoxes) RemoveSandbox(_ context.Context, id string) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	if !f.stopped[id] {
+		f.mu.Unlock()
 		return errors.New("remove before stop")
 	}
 	delete(f.boxes, id)
+	f.mu.Unlock()
+	if f.removed != nil {
+		f.removed()
+	}
 	return nil
 }
 
@@ -193,11 +205,17 @@ type fakeBinder struct {
 	bound   []ports.Sandbox
 	reqs    []workers.StartRequest
 	resumed bool
+	// worker, when set, replaces the scripted worker.
+	worker func() workers.Worker
 }
 
 func (b *fakeBinder) Bind(_ context.Context, _ workers.Selection, box ports.Sandbox) (workers.Worker, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.worker != nil {
+		b.bound = append(b.bound, box)
+		return b.worker(), nil
+	}
 	script := b.scripts[len(b.bound)]
 	b.bound = append(b.bound, box)
 	caps := capabilities()
@@ -217,6 +235,8 @@ type fixture struct {
 	boxes   *fakeBoxes
 	binder  *fakeBinder
 	h       *Hosts
+	// beforeClaim, when set, runs as each claim resolves its slot limits.
+	beforeClaim func()
 }
 
 func newFixture(t *testing.T, state domain.JobState, scripts ...[]workers.Event) *fixture {
@@ -254,6 +274,9 @@ func newFixture(t *testing.T, state domain.JobState, scripts ...[]workers.Event)
 		Store: store, Worktrees: f.trees, Sandboxes: f.boxes, Binder: f.binder,
 		Router: fakeRouter{route: planner.Route{Provider: fake.Provider, Transport: fake.Headless, Model: "test-model", CredentialRef: account}},
 		Limits: func(domain.WorkerRoute) (ports.SlotLimits, error) {
+			if f.beforeClaim != nil {
+				f.beforeClaim()
+			}
 			return ports.SlotLimits{Global: 1, Workspace: 1, Provider: 1, Account: 1}, nil
 		},
 		Clock: clock, IDs: ids, Logger: slog.New(slog.DiscardHandler),
@@ -280,11 +303,18 @@ func (f *fixture) runs() []domain.Run {
 func (f *fixture) slotFree() bool {
 	f.t.Helper()
 	probe := ports.NewID[domain.RunID](f.ids)
+	ok := f.occupy(probe)
+	f.must(f.store.ReleaseSlot(f.ctx, probe))
+	return ok
+}
+
+// occupy reserves the single work slot for holder.
+func (f *fixture) occupy(holder domain.RunID) bool {
+	f.t.Helper()
 	ok, err := f.store.ReserveSlot(f.ctx, ports.SlotRequest{
-		Pool: ports.PoolWork, WorkspaceID: f.job.WorkspaceID, Provider: string(fake.Provider), AccountRef: string(account), Holder: probe,
+		Pool: ports.PoolWork, WorkspaceID: f.job.WorkspaceID, Provider: string(fake.Provider), AccountRef: string(account), Holder: holder,
 	}, ports.SlotLimits{Global: 1, Workspace: 1, Provider: 1, Account: 1})
 	f.must(err)
-	f.must(f.store.ReleaseSlot(f.ctx, probe))
 	return ok
 }
 
@@ -351,8 +381,13 @@ func TestPlanHostsEachAttemptInItsOwnSandbox(t *testing.T) {
 	if !f.slotFree() || f.boxes.live() != 0 || f.trees.live() != 0 {
 		t.Fatalf("resources leaked: slot free=%v boxes=%d trees=%d", f.slotFree(), f.boxes.live(), f.trees.live())
 	}
-	if len(f.trees.created) != 1 || f.trees.created[0].StartSHA != base || f.trees.created[0].Owner.RunID.IsZero() {
+	// The first attempt's run owns the checkout and is the only run that
+	// records it, so recovery can retire it by that run.
+	if len(f.trees.created) != 1 || f.trees.created[0].StartSHA != base || f.trees.created[0].Owner.RunID != byAttempt[5].ID {
 		t.Fatalf("checkouts = %+v", f.trees.created)
+	}
+	if byAttempt[5].WorktreePath == "" || byAttempt[6].WorktreePath != "" {
+		t.Fatalf("worktree attribution: owner %q, correction %q", byAttempt[5].WorktreePath, byAttempt[6].WorktreePath)
 	}
 	for i, box := range f.binder.bound {
 		spec := f.boxes.specs[box.ID]
@@ -575,13 +610,202 @@ func TestConfirmStopped(t *testing.T) {
 func TestHostPathMapsOnlyTheMount(t *testing.T) {
 	s := &hostedSession{container: "/workspace", host: "/srv/trees/t1"}
 	for in, want := range map[string]string{
-		"/workspace":               "/srv/trees/t1",
-		"/workspace/internal/a.go": filepath.Join("/srv/trees/t1", "internal", "a.go"),
-		"/workspaces/x":            "/workspaces/x",
-		"/etc/passwd":              "/etc/passwd",
+		"/workspace":                   "/srv/trees/t1",
+		"/workspace/internal/a.go":     filepath.Join("/srv/trees/t1", "internal", "a.go"),
+		"/workspace/./a/../b":          outsideMount,
+		"/workspace/../srv/trees/t1/x": outsideMount,
+		"/workspace/a/../../etc":       outsideMount,
+		"/workspace//a/":               filepath.Join("/srv/trees/t1", "a"),
+		"/srv/trees/t1/x":              outsideMount,
+		"/workspaces/x":                outsideMount,
+		"/etc/passwd":                  outsideMount,
+		"internal/a.go":                "internal/a.go",
+		"../escape":                    "../escape",
 	} {
 		if got := s.hostPath(in); got != want {
 			t.Errorf("hostPath(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestPlanCorrectionWaitsForCapacity(t *testing.T) {
+	f := newFixture(t, domain.JobPlanning, answer(t, "not a plan"), answer(t, validPlan()))
+	other := ports.NewID[domain.RunID](f.ids)
+	claims := 0
+	var mid []domain.Run
+	f.beforeClaim = func() {
+		claims++
+		if claims == 2 {
+			// Between attempts the owner keeps its run and checkout but
+			// has released its slot.
+			mid = f.runs()
+			if !f.occupy(other) {
+				t.Error("owner kept the slot after its session closed")
+			}
+		}
+	}
+	res, err := f.h.Plan(f.ctx, f.fence, f.planInput())
+	var hold *pipeline.Hold
+	if !errors.As(err, &hold) || !hold.Capacity || res.CleanupUncertain {
+		t.Fatalf("Plan = %+v, %v", res, err)
+	}
+	if len(mid) != 1 || mid[0].Status.Terminal() || mid[0].WorktreePath == "" {
+		t.Fatalf("owner run between attempts = %+v", mid)
+	}
+	runs := f.runs()
+	if len(runs) != 1 || runs[0].Status != domain.RunSucceeded {
+		t.Fatalf("runs = %+v", runs)
+	}
+	f.must(f.store.ReleaseSlot(f.ctx, other))
+	if !f.slotFree() || f.boxes.live() != 0 || f.trees.live() != 0 {
+		t.Fatal("resources leaked")
+	}
+}
+
+func TestStartReviewWaitsForCapacity(t *testing.T) {
+	f := newFixture(t, domain.JobValidating, answer(t, `{"verdict":"pass","findings":[]}`))
+	if !f.occupy(ports.NewID[domain.RunID](f.ids)) {
+		t.Fatal("reserve")
+	}
+	_, _, err := f.h.StartReview(f.ctx, checkRun(f), selection(), reviewRequest(f))
+	var hold *pipeline.Hold
+	if !errors.As(err, &hold) || !hold.Capacity || hold.Until.IsZero() {
+		t.Fatalf("err = %v", err)
+	}
+	if len(f.runs()) != 0 || len(f.trees.created) != 0 {
+		t.Fatal("capacity wait created an attempt")
+	}
+}
+
+type panicWorker struct{ workers.Worker }
+
+func (panicWorker) Start(context.Context, workers.StartRequest) (workers.Session, error) {
+	panic("adapter bug")
+}
+
+func TestStartupPanicReleasesClaimedResources(t *testing.T) {
+	check := func(t *testing.T, f *fixture, run func()) {
+		t.Helper()
+		func() {
+			defer func() {
+				if r := recover(); r != "adapter bug" {
+					t.Fatalf("recovered %v", r)
+				}
+			}()
+			run()
+		}()
+		runs := f.runs()
+		if len(runs) != 1 || runs[0].Status != domain.RunFailed {
+			t.Fatalf("runs = %+v", runs)
+		}
+		if !f.slotFree() || f.boxes.live() != 0 || f.trees.live() != 0 {
+			t.Fatal("panic leaked resources")
+		}
+	}
+	panicking := func() workers.Worker {
+		caps := capabilities()
+		return panicWorker{fake.New(fake.Options{Capabilities: &caps})}
+	}
+	t.Run("plan", func(t *testing.T) {
+		f := newFixture(t, domain.JobPlanning)
+		f.binder.worker = panicking
+		check(t, f, func() { _, _ = f.h.Plan(f.ctx, f.fence, f.planInput()) })
+	})
+	t.Run("review", func(t *testing.T) {
+		f := newFixture(t, domain.JobValidating)
+		f.binder.worker = panicking
+		check(t, f, func() { _, _, _ = f.h.StartReview(f.ctx, checkRun(f), selection(), reviewRequest(f)) })
+	})
+}
+
+// stuckSession never ends on its own and its Close blocks.
+type stuckSession struct {
+	events  chan workers.Event
+	release chan struct{}
+}
+
+func (s *stuckSession) ID() workers.SessionID        { return "stuck" }
+func (s *stuckSession) Events() <-chan workers.Event { return s.events }
+func (s *stuckSession) RespondPermission(context.Context, string, workers.PermissionDecision) error {
+	return nil
+}
+func (s *stuckSession) Cancel(context.Context, workers.CancelReason) error { return nil }
+func (s *stuckSession) Close() error {
+	<-s.release
+	return nil
+}
+
+type stuckWorker struct {
+	workers.Worker
+	s *stuckSession
+}
+
+func (w stuckWorker) Start(context.Context, workers.StartRequest) (workers.Session, error) {
+	return w.s, nil
+}
+
+func TestBlockedAdapterCloseIsBoundedAndSandboxStillStops(t *testing.T) {
+	f := newFixture(t, domain.JobValidating)
+	stuck := &stuckSession{events: make(chan workers.Event), release: make(chan struct{})}
+	defer close(stuck.release)
+	f.binder.worker = func() workers.Worker {
+		caps := capabilities()
+		return stuckWorker{Worker: fake.New(fake.Options{Capabilities: &caps}), s: stuck}
+	}
+	f.h.o.CleanupTimeout = 50 * time.Millisecond
+	sess, release, err := f.h.StartReview(f.ctx, checkRun(f), selection(), reviewRequest(f))
+	f.must(err)
+	start := time.Now()
+	if err := sess.Close(); err == nil {
+		t.Fatal("blocked adapter close reported success")
+	}
+	ctx, cancel := context.WithTimeout(f.ctx, 50*time.Millisecond)
+	defer cancel()
+	if err := release(ctx); !errors.Is(err, errCleanup) {
+		t.Fatalf("release err = %v", err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatal("cleanup was not bounded")
+	}
+	if box := f.binder.bound[0]; !f.boxes.stopped[box.ID] || f.boxes.live() != 0 {
+		t.Fatal("sandbox was not stopped while the adapter close blocked")
+	}
+	if runs := f.runs(); len(runs) != 1 || runs[0].Status.Terminal() || f.slotFree() {
+		t.Fatalf("run finalized before the session was confirmed closed: %+v", runs)
+	}
+}
+
+func TestConfirmStoppedFailsClosedDuringLaunch(t *testing.T) {
+	f := newFixture(t, domain.JobValidating, answer(t, `{"verdict":"pass","findings":[]}`))
+	entered, proceed := make(chan struct{}), make(chan struct{})
+	f.boxes.creating = func() {
+		close(entered)
+		<-proceed
+	}
+	type started struct {
+		sess    workers.Session
+		release func(context.Context) error
+		err     error
+	}
+	done := make(chan started, 1)
+	go func() {
+		s, r, err := f.h.StartReview(f.ctx, checkRun(f), selection(), reviewRequest(f))
+		done <- started{s, r, err}
+	}()
+	<-entered
+	ok, err := f.h.ConfirmStopped(f.ctx, f.job, f.fence)
+	close(proceed)
+	if ok || err != nil {
+		t.Fatalf("ConfirmStopped during an in-flight launch = %v, %v", ok, err)
+	}
+	r := <-done
+	f.must(r.err)
+	for range r.sess.Events() {
+	}
+	f.must(r.sess.Close())
+	f.must(r.release(f.ctx))
+	f.boxes.creating = nil
+	if ok, err := f.h.ConfirmStopped(f.ctx, f.job, f.fence); !ok || err != nil {
+		t.Fatalf("ConfirmStopped after launches settled = %v, %v", ok, err)
 	}
 }
