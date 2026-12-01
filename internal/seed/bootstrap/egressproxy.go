@@ -9,8 +9,7 @@ import (
 )
 
 // EgressProxyImage is the tag `munibot serve` expects for the sandbox egress
-// proxy unless sandbox.egress.proxy_image overrides it; a custom image is
-// operator-managed and never provisioned by seed. It matches
+// proxy. The name is fixed and not configurable; it matches
 // internal/sandbox/docker.DefaultProxyImage.
 const EgressProxyImage = "munibot-egress-proxy:local"
 
@@ -37,7 +36,7 @@ func egressProxyStage(cfg *Config) *stage {
 				Summary: fmt.Sprintf("Import the egress-proxy binary from the MuniBot %s release archive as the Docker image %s (no registry). The archive must match checksums.txt with SHA-256 %s; the image is labeled %s with the archive's digest, and an image carrying the expected label is left alone.", s.release, EgressProxyImage, s.checksumsSHA, egressProxyLabel),
 				Outputs: []string{OutputEgressProxyImage},
 				Warnings: []string{
-					fmt.Sprintf("Seed provisions only the default image %s. A custom sandbox.egress.proxy_image is operator-managed: seed neither builds nor checks it, and `munibot serve` refuses to start until it is present.", EgressProxyImage),
+					fmt.Sprintf("Seed provisions %s, the fixed image name `munibot serve` requires; the name is not configurable, and serve refuses to start until the image is present.", EgressProxyImage),
 				},
 			}
 		},

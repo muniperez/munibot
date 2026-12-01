@@ -5,7 +5,8 @@ the only route out of a worker sandbox's internal Docker network. It's a thin
 wrapper around [`internal/sandbox/egress`](../../internal/sandbox/egress),
 which uses [`elazarl/goproxy`](https://github.com/elazarl/goproxy).
 
-Build the image on the Docker host from the repository root:
+On non-seeded or development hosts, and when upgrading, build the image on the
+Docker host from the repository root:
 
 ```sh
 docker build -f deploy/egress-proxy/Dockerfile -t munibot-egress-proxy:local .
@@ -16,8 +17,8 @@ Seeded hosts need no manual build. Each release archive carries a static
 archive against the approved `checksums.txt` and imports the binary with
 `docker import` as `munibot-egress-proxy:local` (no registry credentials). The
 image is labeled `io.munibot.release-archive-sha256`; a rerun is a no-op while
-the label matches the pinned release. A custom `sandbox.egress.proxy_image` is
-operator-managed: seed does not build or check it.
+the label matches the pinned release. The image name is fixed;
+there is no setting to change it.
 
 You don't run it yourself. MuniBot creates, configures, and replaces the
 `munibot-<instance>-egress-proxy` container from `sandbox.egress`. See

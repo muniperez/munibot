@@ -84,10 +84,10 @@ Each sandbox network is named `<network>-<sandbox id>`, created when the sandbox
 
 MuniBot runs the proxy itself. Before each such sandbox starts, it makes sure the container `munibot-<instance>-egress-proxy` is running with the current allowlist, replacing it if it's missing, stopped, or out of date (including when the host's addresses change). It also reattaches the proxy to any running sandbox's network it's missing from, so a failed reattachment is retried on the next sandbox start. At startup, a proxy that is still running with an outdated allowlist is replaced the same way and reattached to the surviving sandbox networks. It then attaches the proxy to the new sandbox's network under the `proxy_url` host name, and starts the sandbox only after a short-lived probe on that network has resolved the name and connected to the proxy. The proxy is on Docker's default `bridge` network for its own outbound access. It runs unprivileged with a read-only root filesystem.
 
-The proxy image is never pulled. Build it on the host once, and again after upgrading MuniBot. With worker routes configured, `munibot serve` refuses to start until the image is present (seed provisioning is tracked in #156):
+The proxy image is never pulled, and its name is fixed at `munibot-egress-proxy:local`; it isn't configurable. A seeded host gets it from the seed `bootstrap.egress_proxy` stage, which imports the static `egress-proxy` binary from the verified release archive. On a non-seeded or development host, and when upgrading MuniBot, build it yourself. With worker routes configured, `munibot serve` refuses to start until the image is present:
 
 ```sh
-# From a MuniBot source checkout at the installed version:
+# Non-seeded or dev hosts and upgrades, from a MuniBot source checkout at the installed version:
 docker build -f deploy/egress-proxy/Dockerfile -t munibot-egress-proxy:local .
 ```
 
