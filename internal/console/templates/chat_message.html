@@ -1,0 +1,9 @@
+{{define "chat_pending"}}<form id="chat-form" hx-post="/chat/messages" hx-target="this" hx-swap="outerHTML">
+<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+<label for="chat-text">Message</label>
+<textarea id="chat-text" name="text" rows="3" maxlength="8192" required></textarea>
+<button type="submit">Send</button>
+</form>
+<div hx-swap-oob="beforeend:#chat-log"><div class="chat-msg chat-user"><strong>You</strong><p>{{.Text}}</p></div>
+<div class="chat-msg chat-bot" hx-ext="sse" sse-connect="/chat/stream/{{.StreamID}}" sse-close="done"><strong>MuniBot</strong><p sse-swap="delta" hx-swap="beforeend"></p></div></div>
+{{end}}
