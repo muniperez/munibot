@@ -49,8 +49,9 @@ type handshake struct {
 }
 
 // Capabilities launches the CLI, runs ACP initialize and the provider probe,
-// then stops the process. Results are never cached, so an upgraded CLI is
-// re-verified on every call.
+// then stops the process. The handshake is never cached, so an upgraded CLI is
+// re-verified on every call; only a provider's positive sign-in result may be
+// reused through Config.AuthCache.
 func (w *Worker) Capabilities(ctx context.Context) (workers.Capabilities, error) {
 	if err := ctx.Err(); err != nil {
 		return workers.Capabilities{}, w.failure(workers.ErrCancelled, "capability probe cancelled", err)

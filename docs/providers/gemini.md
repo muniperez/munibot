@@ -92,6 +92,11 @@ Complete this checklist before the worker can be selected:
    go test ./internal/workers/providers/gemini -run TestSmokeCapabilities -v
    ```
 
+   The live sign-in prompt times out after `Config.ProbeTimeout` (default
+   25s, capped at `StartupTimeout`); raise it for a cold start. A positive
+   result is cached per account and version for `Config.AuthCacheTTL`
+   (default 10m) and dropped on an authentication error.
+
 4. Record the date, CLI version, account mode (not identity or secrets), and
    the verified claims on the issue.
 

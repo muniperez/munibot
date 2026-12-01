@@ -29,6 +29,9 @@ func retryable(kind workers.ErrorKind) bool {
 }
 
 func (w *Worker) failure(kind workers.ErrorKind, diagnostic string, cause error) *workers.Error {
+	if kind == workers.ErrAuthenticationRequired || kind == workers.ErrAuthenticationRejected {
+		w.cfg.AuthCache.Invalidate()
+	}
 	return &workers.Error{
 		Kind: kind, Provider: w.cfg.Provider, Transport: workers.ACP,
 		Retryable: retryable(kind), Diagnostic: diagnostic, Cause: cause,

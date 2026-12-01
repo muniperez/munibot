@@ -110,6 +110,9 @@ type Config struct {
 
 	Verification Verification
 	Probe        Probe
+	// AuthCache, when set, is invalidated whenever the worker reports an
+	// authentication error. The provider's Probe owns reads and writes.
+	AuthCache *AuthCache
 	// SessionIDKey (32+ bytes of operator-held key material, never a provider
 	// credential) seals native ACP session IDs into opaque session IDs so
 	// references survive restarts. Without it, session IDs are random and

@@ -85,6 +85,16 @@ type Config struct {
 	CancelGrace       time.Duration
 	PermissionTimeout time.Duration
 	Logger            *slog.Logger
+	// ProbeTimeout bounds the live sign-in prompt used by VerifyWithPrompt.
+	// It defaults to DefaultProbeTimeout and is capped at the ACP startup
+	// timeout, which also bounds the whole probe.
+	ProbeTimeout time.Duration
+	// AuthCacheTTL is how long a positive sign-in result is reused per
+	// account and CLI version. Zero uses acp.DefaultAuthCacheTTL; negative
+	// disables caching. An authentication error from a session invalidates it.
+	AuthCacheTTL time.Duration
+	// Now is a clock for tests.
+	Now func() time.Time
 }
 
 // New configures a Gemini CLI worker over ACP.
@@ -121,10 +131,18 @@ func New(cfg Config) (*acp.Worker, error) {
 	if launcher == nil {
 		launcher = workers.LocalLauncher{}
 	}
+	probeTimeout := cfg.ProbeTimeout
+	if probeTimeout <= 0 {
+		probeTimeout = DefaultProbeTimeout
+	}
+	if cfg.StartupTimeout > 0 && probeTimeout > cfg.StartupTimeout {
+		probeTimeout = cfg.StartupTimeout
+	}
+	cache := acp.NewAuthCache(cfg.AuthCacheTTL, cfg.Now)
 	isolated := homeLauncher{next: launcher, executable: cfg.Executable, home: cfg.ProviderHome}
 	if cfg.AuthCheck == nil && cfg.VerifyWithPrompt {
 		cfg.AuthCheck = func(ctx context.Context, _ workers.CredentialRef) (workers.Support, error) {
-			return verifyPrompt(ctx, isolated)
+			return verifyPrompt(ctx, isolated, probeTimeout)
 		}
 	}
 	return acp.New(acp.Config{
@@ -137,7 +155,8 @@ func New(cfg Config) (*acp.Worker, error) {
 		ProbeDir:      cfg.ProbeDir,
 		Launcher:      isolated,
 		Verification:  cfg.Verification,
-		Probe:         probe(cfg),
+		Probe:         probe(cfg, cache),
+		AuthCache:     cache,
 		SessionIDKey:  cfg.SessionIDKey,
 		Models:        cfg.Models,
 		Features: map[workers.Feature]workers.Support{
@@ -212,10 +231,13 @@ func classifyError(e *acpsdk.RequestError) (workers.ErrorKind, bool) {
 // probe reports the CLI version from the ACP initialize response and the
 // account state from AuthCheck. It never reports the version as verified; the
 // ACP adapter compares it with Verification.
-func probe(cfg Config) acp.Probe {
+func probe(cfg Config, cache *acp.AuthCache) acp.Probe {
 	return func(ctx context.Context, in acp.ProbeInput) (acp.ProbeResult, error) {
 		auth := workers.Unknown
-		if cfg.AuthCheck != nil {
+		version := in.Initialize.AgentVersion
+		if cache.Fresh(in.CredentialRef, version) {
+			auth = workers.Supported
+		} else if cfg.AuthCheck != nil {
 			s, err := cfg.AuthCheck(ctx, in.CredentialRef)
 			if err != nil {
 				return acp.ProbeResult{}, &workers.Error{
@@ -224,6 +246,9 @@ func probe(cfg Config) acp.Probe {
 				}
 			}
 			auth = s
+			if s == workers.Supported {
+				cache.Remember(in.CredentialRef, version)
+			}
 		}
 		return acp.ProbeResult{
 			CLIVersion:     in.Initialize.AgentVersion,
