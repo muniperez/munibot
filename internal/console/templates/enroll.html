@@ -1,0 +1,13 @@
+{{define "title"}}Enroll owner{{end}}
+{{define "content"}}
+<h1>Enroll the owner</h1>
+<p>Enter the one-time code shown by <code>munibot seed</code>.</p>
+{{if .Data.Rejected}}<p role="alert">Enrollment was denied. Check the code, its expiry, and your Tailscale account.</p>{{end}}
+{{if .Data.Limited}}<p role="alert">Too many attempts. Wait a minute before trying again.</p>{{end}}
+<form action="/enroll" method="post">
+  <input type="hidden" name="csrf_token" value="{{.Data.CSRFToken}}">
+  <label for="enrollment-code">Enrollment code</label>
+  <input type="password" id="enrollment-code" name="code" autocomplete="one-time-code" required>
+  <button type="submit">Enroll</button>
+</form>
+{{end}}

@@ -6,8 +6,7 @@
 // to [Server.Register] before [Server.Serve]). In RegisterRoutes it:
 //
 //   - registers routes with [Router.Handle] / [Router.HandleFunc], always
-//     naming the [domain.Action] the route requires. There is no way to
-//     register an unauthenticated route through the Router; the guard
+//     naming the [domain.Action] the route requires. The guard
 //     authenticates, resolves the principal and workspace, authorizes the
 //     action and verifies CSRF on unsafe methods, then puts a [Session] in
 //     the request context ([SessionFrom]);
@@ -24,6 +23,8 @@
 // value="{{.CSRFToken}}"> via the page data's token (see [Router.Render],
 // the top-level .CSRFToken).
 //
+// The built-in enrollment module has a separate WhoIs-only guard because
+// there is no principal to resolve until the first owner enrolls.
 // Public routes are limited to /healthz, /readyz, /manifest.webmanifest,
 // /sw.js and /static/.
 package console
@@ -155,6 +156,12 @@ func (r *Router) Handle(pattern string, action domain.Action, h http.Handler) {
 // HandleFunc is [Router.Handle] for a handler function.
 func (r *Router) HandleFunc(pattern string, action domain.Action, h http.HandlerFunc) {
 	r.Handle(pattern, action, h)
+}
+
+// handleEnrollment is intentionally limited to the two owner bootstrap routes.
+func (r *Router) handleEnrollment(form, submit enrollmentHandler) {
+	r.s.mux.Handle("GET /enroll", r.s.enrollmentGuard(form))
+	r.s.mux.Handle("POST /enroll", r.s.enrollmentGuard(submit))
 }
 
 // AddTemplates parses page templates from fsys matching patterns. Each page
