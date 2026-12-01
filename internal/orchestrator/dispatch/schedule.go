@@ -113,6 +113,7 @@ func (d *Dispatcher) scan(j *jobRun, done chan<- completion) error {
 	now := d.Clock.Now()
 	var project domain.Project
 	var blocker string
+	var rescan bool
 	for _, task := range tasks {
 		if ctx.Err() != nil {
 			break
@@ -127,6 +128,11 @@ func (d *Dispatcher) scan(j *jobRun, done chan<- completion) error {
 			continue
 		}
 		prior, retries := retryHistory(history[task.ID])
+		if prior.FailureCategory == "quota_check_unavailable" && now.Before(prior.FinishedAt.Add(d.opts.PollInterval)) {
+			rescan = true
+			j.result.wake(prior.FinishedAt.Add(d.opts.PollInterval))
+			continue
+		}
 		if prior.Status == domain.RunFailed && prior.FailureCategory == "transient" && retries <= 2 {
 			at := prior.FinishedAt.Add(retryDelay(retries))
 			if now.Before(at) {
@@ -150,15 +156,19 @@ func (d *Dispatcher) scan(j *jobRun, done chan<- completion) error {
 				return ctx.Err()
 			}
 			var workerErr *workers.Error
-			if domain.IsRetryable(err) || (errors.As(err, &workerErr) && workerErr.Retryable) {
-				return fmt.Errorf("select task route: %w", err)
+			if retryable(err) || (errors.As(err, &workerErr) && workerErr.Retryable) {
+				rescan = true
+				j.result.wake(now.Add(d.opts.PollInterval))
+				continue
 			}
 			blocker = reason(err, "dispatch_route_unavailable")
 			continue
 		}
 		hold, err := d.Signals.Hold(ctx, job.Ownership, selectedRoute(selected))
 		if err != nil {
-			return fmt.Errorf("check task quota: %w", err)
+			rescan = true
+			j.result.wake(now.Add(d.opts.PollInterval))
+			continue
 		}
 		if hold.Active {
 			if hold.Until.IsZero() {
@@ -171,6 +181,11 @@ func (d *Dispatcher) scan(j *jobRun, done chan<- completion) error {
 		a := attempt{job: job, project: project, task: task, route: route, chosen: selected, prior: prior,
 			retries: retries, previousParent: task.ParentSHA}
 		ok, err := d.claim(j, &a, limits)
+		if errors.Is(err, errQuotaCheck) {
+			rescan = true
+			j.result.wake(now.Add(d.opts.PollInterval))
+			continue
+		}
 		if errors.Is(err, errRescan) || versionConflict(err) {
 			j.result.wake(now.Add(d.opts.PollInterval))
 			return nil
@@ -189,7 +204,7 @@ func (d *Dispatcher) scan(j *jobRun, done chan<- completion) error {
 			done <- completion{job: j, run: a.run.ID, err: d.execute(j, a)}
 		}()
 	}
-	if j.active > 0 || j.result.NeedsIntegration || j.result.WaitingForCapacity {
+	if j.active > 0 || j.result.NeedsIntegration || j.result.WaitingForCapacity || rescan {
 		if j.result.WaitingForCapacity {
 			j.result.wake(now.Add(d.opts.PollInterval))
 		}
@@ -320,7 +335,7 @@ func (d *Dispatcher) claim(j *jobRun, a *attempt, limits ports.SlotLimits) (bool
 		selected := selectedRoute(a.chosen)
 		hold, err := d.Signals.Hold(tx, job.Ownership, selected)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errQuotaCheck, err)
 		}
 		if hold.Active {
 			return errRescan

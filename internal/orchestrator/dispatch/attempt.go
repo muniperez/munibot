@@ -19,7 +19,7 @@ type disposition struct {
 }
 
 func (d *Dispatcher) execute(j *jobRun, a attempt) error {
-	ctx, _, release := d.keepLease(j.workers, a.lease)
+	ctx, release := d.keepLease(j.workers, a.lease)
 	defer release()
 	owner := ports.ResourceOwner{
 		WorkspaceID: a.job.WorkspaceID, JobID: a.job.ID, SubtaskID: a.task.ID, RunID: a.run.ID,
@@ -145,6 +145,9 @@ func (d *Dispatcher) execute(j *jobRun, a attempt) error {
 		if errors.Is(startErr, errDurability) {
 			return startErr
 		}
+		if errors.Is(startErr, errQuotaCheck) {
+			return d.finish(j.ctx, j, &a, disposition{domain.RunIncomplete, domain.TaskPending, "quota_check_unavailable"}, "")
+		}
 		return d.finish(j.ctx, j, &a, classify(startErr, a.retries), "")
 	}
 	if !success {
@@ -176,7 +179,7 @@ func (d *Dispatcher) authorize(ctx context.Context, j *jobRun, a *attempt, start
 			if start {
 				hold, err := d.Signals.Hold(tx, a.run.Ownership, a.run.Selected)
 				if err != nil {
-					return err
+					return fmt.Errorf("%w: %w", errQuotaCheck, err)
 				}
 				if hold.Active {
 					return errReportedLimit
@@ -188,7 +191,7 @@ func (d *Dispatcher) authorize(ctx context.Context, j *jobRun, a *attempt, start
 			continue
 		}
 		switch {
-		case err == nil, errors.Is(err, errStop), errors.Is(err, errLeaseLost), errors.Is(err, errReportedLimit):
+		case err == nil, errors.Is(err, errStop), errors.Is(err, errLeaseLost), errors.Is(err, errReportedLimit), errors.Is(err, errQuotaCheck):
 			return err
 		case domain.CodeOf(err) == "lease_lost":
 			return fmt.Errorf("%w: %w", errLeaseLost, err)
@@ -269,6 +272,7 @@ func (d *Dispatcher) updateRun(ctx context.Context, a *attempt, mutate func(*dom
 
 func (d *Dispatcher) stopAttempt(ctx context.Context, owner ports.ResourceOwner, s ports.Sandbox, attempted bool, session workers.Session, events <-chan workers.Event, cancelSession bool) error {
 	var adapterDone chan struct{}
+	var cleanupUncertain bool
 	if session != nil {
 		drained := make(chan struct{})
 		go func() {
@@ -280,9 +284,12 @@ func (d *Dispatcher) stopAttempt(ctx context.Context, owner ports.ResourceOwner,
 				select {
 				case <-ctx.Done():
 					return
-				case _, ok := <-events:
+				case event, ok := <-events:
 					if !ok {
 						return
+					}
+					if event.Kind == workers.EventSessionFinished && event.Result != nil && event.Result.CleanupUncertain {
+						cleanupUncertain = true
 					}
 				}
 			}
@@ -330,6 +337,9 @@ func (d *Dispatcher) stopAttempt(ctx context.Context, owner ports.ResourceOwner,
 		if err := d.Sandboxes.RemoveSandbox(ctx, s.ID); err != nil {
 			return fmt.Errorf("%w: remove task sandbox: %w", errCleanup, err)
 		}
+	}
+	if cleanupUncertain {
+		return fmt.Errorf("%w: worker reported uncertain cleanup", errCleanup)
 	}
 	return nil
 }
@@ -392,16 +402,20 @@ func classify(err error, retries int) disposition {
 	if errors.Is(err, workers.ErrQuotaExhausted) || errors.Is(err, errReportedLimit) {
 		return disposition{domain.RunIncomplete, domain.TaskWaiting, "worker_limit"}
 	}
-	var w *workers.Error
-	if domain.IsRetryable(err) || errors.Is(err, workers.ErrNetworkFailure) || errors.Is(err, workers.ErrStartupTimeout) ||
-		errors.Is(err, workers.ErrRateLimited) || (errors.As(err, &w) && w.Retryable &&
-		(w.Kind == workers.ErrInternalAdapter || w.Kind == workers.ErrSessionFailed)) {
+	if retryable(err) {
 		if retries < 2 {
 			return disposition{domain.RunFailed, domain.TaskPending, "transient"}
 		}
 		return disposition{domain.RunFailed, domain.TaskFailed, "retry_exhausted"}
 	}
 	return disposition{domain.RunFailed, domain.TaskFailed, reason(err, "worker_attempt_failed")}
+}
+
+func retryable(err error) bool {
+	var w *workers.Error
+	return domain.IsRetryable(err) || errors.Is(err, workers.ErrNetworkFailure) || errors.Is(err, workers.ErrStartupTimeout) ||
+		errors.Is(err, workers.ErrRateLimited) || (errors.As(err, &w) && w.Retryable &&
+		(w.Kind == workers.ErrInternalAdapter || w.Kind == workers.ErrSessionFailed))
 }
 
 func reason(err error, fallback string) string {

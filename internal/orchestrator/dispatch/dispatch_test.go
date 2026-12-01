@@ -16,6 +16,7 @@ import (
 
 	"github.com/muniperez/munibot/internal/config"
 	"github.com/muniperez/munibot/internal/domain"
+	"github.com/muniperez/munibot/internal/orchestrator/quota"
 	"github.com/muniperez/munibot/internal/ports"
 	"github.com/muniperez/munibot/internal/ports/portstest"
 	"github.com/muniperez/munibot/internal/workers"
@@ -75,11 +76,14 @@ func setup(t *testing.T, specs ...domain.PlanTask) *fixture {
 	must(t, err)
 	f.f = &adapters{
 		dir: dir, refs: make(map[string]string), trees: make(map[string]ports.Worktree), sandboxes: make(map[string]ports.Sandbox),
-		accountCapacity: 2, provider: fake.Provider, store: f.store,
+		accountCapacity: 2, provider: fake.Provider,
 	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	tracker, err := quota.New(f.store, f.clock, f.ids, quota.Config{}, nil, logger)
+	must(t, err)
 	f.d, err = New(Dependencies{
-		Store: f.store, Worktrees: f.f, Sandboxes: f.f, Selector: registry, Routing: f.f, Signals: f.f,
-		Clock: f.clock, IDs: f.ids, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Store: f.store, Worktrees: f.f, Sandboxes: f.f, Selector: registry, Routing: f.f,
+		Signals: QuotaSignals{Tracker: tracker}, Clock: f.clock, IDs: f.ids, Logger: logger,
 	}, Options{
 		Holder: "test", LeaseTTL: time.Minute, Heartbeat: 40 * time.Millisecond, PollInterval: 5 * time.Millisecond,
 		Capacity: config.Capacity{
@@ -381,6 +385,125 @@ func TestDispatchStopsBeforeReleasingCapacity(t *testing.T) {
 	}
 }
 
+func TestWorkerCleanupUncertainRetainsRunAndSlot(t *testing.T) {
+	for _, withError := range []bool{false, true} {
+		t.Run(fmt.Sprint(withError), func(t *testing.T) {
+			f := setup(t, spec("a", "src/"))
+			result := &workers.SessionResult{Outcome: workers.OutcomeSuccess, CleanupUncertain: true}
+			if withError {
+				result.Outcome = workers.OutcomeFailed
+				result.Error = &workers.Error{Kind: workers.ErrNetworkFailure, Retryable: true}
+			}
+			f.f.start = func(ctx context.Context, _ workers.Worker, req workers.StartRequest) (workers.Session, error) {
+				caps := fake.DefaultCapabilities(workers.ACP)
+				caps.CredentialRef = req.CredentialRef
+				return fake.New(fake.Options{Transport: workers.ACP, Capabilities: &caps, Script: []workers.Event{
+					{Kind: workers.EventSessionFinished, Result: result},
+				}}).Start(ctx, req)
+			}
+			p := recv(t, f, f.async())
+			free, err := f.reserveProbe(f.ctx)
+			must(t, err)
+			runs, err := f.store.ListRuns(f.ctx, f.job.WorkspaceID, f.job.ID)
+			must(t, err)
+			if !errors.Is(p.err, errCleanup) || !p.result[0].RecoveryRequired || p.result[0].State != domain.JobBlocked ||
+				free || len(runs) != 1 || runs[0].Status != domain.RunRunning || f.task(t, "a").Attempts != 1 {
+				t.Fatalf("uncertain cleanup finalized or retried: %+v, runs=%+v, slot available=%t", p, runs, free)
+			}
+		})
+	}
+}
+
+func TestAdmissionFailureDoesNotCancelHealthyAttempt(t *testing.T) {
+	for _, source := range []string{"route", "quota"} {
+		t.Run(source, func(t *testing.T) {
+			f := setup(t, spec("a", "src/"), spec("b", "docs/"))
+			f.d.opts.Capacity.Work.Account = 1
+			started, release := make(chan struct{}), make(chan struct{})
+			faultSeen := make(chan struct{}, 1)
+			var faultActive atomic.Bool
+			f.f.start = func(ctx context.Context, w workers.Worker, req workers.StartRequest) (workers.Session, error) {
+				if req.TaskID == workers.TaskID(f.tasks["a"].String()) {
+					faultActive.Store(true)
+					close(started)
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-release:
+					}
+				}
+				return w.Start(ctx, req)
+			}
+			markFault := func() error {
+				select {
+				case faultSeen <- struct{}{}:
+				default:
+				}
+				return domain.Transient(domain.KindUnavailable, "probe_unavailable", "probe unavailable", nil)
+			}
+			if source == "route" {
+				f.f.routeError = func(task domain.Subtask) error {
+					if task.Key == "b" && faultActive.Load() {
+						return markFault()
+					}
+					return nil
+				}
+			} else {
+				f.d.Signals = faultyHold{Signals: f.d.Signals, failure: func() error {
+					if faultActive.Load() {
+						return markFault()
+					}
+					return nil
+				}}
+			}
+			out := f.async()
+			recv(t, f, started)
+			recv(t, f, faultSeen)
+			close(release)
+			p := recv(t, f, out)
+			must(t, p.err)
+			free, err := f.reserveProbe(f.ctx)
+			must(t, err)
+			if !free || p.result[0].RecoveryRequired || !p.result[0].NeedsIntegration || p.result[0].WakeAt.IsZero() ||
+				f.task(t, "a").State != domain.TaskSucceeded || f.task(t, "b").Attempts != 0 {
+				t.Fatalf("failed admission disrupted active work: %+v, slot available=%t", p, free)
+			}
+		})
+	}
+}
+
+type faultyHold struct {
+	Signals
+	failure func() error
+}
+
+func (s faultyHold) Hold(ctx context.Context, owner domain.Ownership, route domain.WorkerRoute) (Hold, error) {
+	if err := s.failure(); err != nil {
+		return Hold{}, err
+	}
+	return s.Signals.Hold(ctx, owner, route)
+}
+
+func TestQuotaRecheckFailureFinishesUnstartedAttempt(t *testing.T) {
+	f := setup(t, spec("a", "src/"))
+	var calls atomic.Int32
+	f.d.Signals = faultyHold{Signals: f.d.Signals, failure: func() error {
+		if calls.Add(1) >= 3 {
+			return errors.New("quota read unavailable")
+		}
+		return nil
+	}}
+	p := f.dispatch(t)
+	free, err := f.reserveProbe(f.ctx)
+	must(t, err)
+	runs, err := f.store.ListRuns(f.ctx, f.job.WorkspaceID, f.job.ID)
+	must(t, err)
+	if !free || p.RecoveryRequired || p.WakeAt.IsZero() || len(runs) != 1 || runs[0].Status != domain.RunIncomplete ||
+		f.task(t, "a").State != domain.TaskPending {
+		t.Fatalf("quota recheck orphaned or failed the attempt: %+v, runs=%+v, slot available=%t", p, runs, free)
+	}
+}
+
 func TestDispatchAuditsRequiredDenialWithoutPersistingRawPayload(t *testing.T) {
 	f := setup(t, spec("a", "src/"))
 	f.f.start = func(ctx context.Context, _ workers.Worker, req workers.StartRequest) (workers.Session, error) {
@@ -430,10 +553,10 @@ type adapters struct {
 	sandboxes       map[string]ports.Sandbox
 	start           func(context.Context, workers.Worker, workers.StartRequest) (workers.Session, error)
 	stop            func(context.Context) error
+	routeError      func(domain.Subtask) error
 	provider        workers.ProviderID
 	accountCapacity int
 	shareChat       bool
-	store           *portstest.Store
 }
 
 func (a *adapters) CreateWorktree(_ context.Context, s ports.WorktreeSpec) (ports.Worktree, error) {
@@ -506,7 +629,12 @@ func (a *adapters) RemoveSandbox(_ context.Context, id string) error {
 	return nil
 }
 
-func (a *adapters) Resolve(_ context.Context, _ domain.Job, _ domain.Project, _ domain.Subtask, _ domain.WorkerRoute) (Route, error) {
+func (a *adapters) Resolve(_ context.Context, _ domain.Job, _ domain.Project, task domain.Subtask, _ domain.WorkerRoute) (Route, error) {
+	if a.routeError != nil {
+		if err := a.routeError(task); err != nil {
+			return Route{}, err
+		}
+	}
 	return Route{
 		Selection:  workers.SelectionRequest{Provider: a.provider, CredentialRef: "test-account"},
 		WorkingDir: "/workspace", VerifiedProvider: 4, VerifiedAccount: a.accountCapacity, SharedChatAccount: a.shareChat,
@@ -530,23 +658,4 @@ type startWorker struct {
 
 func (s startWorker) Start(ctx context.Context, req workers.StartRequest) (workers.Session, error) {
 	return s.start(ctx, s.Worker, req)
-}
-
-func (a *adapters) Hold(ctx context.Context, owner domain.Ownership, route domain.WorkerRoute) (Hold, error) {
-	q, err := a.store.GetQuotaRecord(ctx, owner.WorkspaceID, route.Provider, route.AccountRef, "provider")
-	if errors.Is(err, domain.ErrNotFound) {
-		return Hold{}, nil
-	}
-	return Hold{Active: err == nil, Until: q.ResetAt}, err
-}
-
-func (a *adapters) Observe(ctx context.Context, run domain.Run, event workers.Event) error {
-	if event.Kind != workers.EventQuota {
-		return nil
-	}
-	return a.store.PutQuotaRecord(ctx, domain.QuotaRecord{
-		ID: ports.NewID[domain.QuotaRecordID](ports.RandomIDs{}), Ownership: run.Ownership,
-		Provider: run.Selected.Provider, AccountRef: run.Selected.AccountRef, Scope: "provider",
-		Version: 1, ResetAt: *event.Limit.ResetAt, LastObservedAt: event.Timestamp,
-	}, 0)
 }

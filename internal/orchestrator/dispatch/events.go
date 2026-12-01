@@ -64,7 +64,11 @@ func (d *Dispatcher) consume(ctx context.Context, j *jobRun, a *attempt, session
 					Source: domain.SourceRef{Source: domain.SourceSystem, Key: id.String()},
 				}
 			}
-			if err := d.persistEvent(ctx, a, event, audit); err != nil {
+			err := d.persistEvent(ctx, a, event, audit)
+			if event.Kind == workers.EventSessionFinished && event.Result != nil && event.Result.CleanupUncertain {
+				return false, errors.Join(errCleanup, err)
+			}
+			if err != nil {
 				return false, err
 			}
 			switch event.Kind {
@@ -92,7 +96,7 @@ func (d *Dispatcher) consume(ctx context.Context, j *jobRun, a *attempt, session
 				if event.Result.Error != nil {
 					return false, event.Result.Error
 				}
-				return event.Result.Outcome == workers.OutcomeSuccess && !event.Result.CleanupUncertain, nil
+				return event.Result.Outcome == workers.OutcomeSuccess, nil
 			}
 		}
 	}

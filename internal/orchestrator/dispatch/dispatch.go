@@ -169,7 +169,6 @@ type jobRun struct {
 	job     domain.Job
 	lease   domain.Lease
 	ctx     context.Context
-	cancel  context.CancelCauseFunc
 	release func()
 	active  int
 	result  Result
@@ -177,6 +176,7 @@ type jobRun struct {
 	workers context.Context
 	halt    context.CancelCauseFunc
 	live    map[domain.RunID]bool
+	scanErr error
 }
 
 type completion struct {
@@ -222,7 +222,7 @@ func (d *Dispatcher) Dispatch(ctx context.Context, refs ...JobRef) ([]Result, er
 			return nil, fmt.Errorf("claim dispatch job: %w", err)
 		}
 		j.lease = lease
-		j.ctx, j.cancel, j.release = d.keepLease(ctx, lease)
+		j.ctx, j.release = d.keepLease(ctx, lease)
 		j.workers, j.halt = context.WithCancelCause(j.ctx)
 		j.live = make(map[domain.RunID]bool)
 		defer j.release()
@@ -236,10 +236,11 @@ func (d *Dispatcher) Dispatch(ctx context.Context, refs ...JobRef) ([]Result, er
 		active := 0
 		for _, j := range jobs {
 			if j.ctx != nil && j.ctx.Err() == nil && !j.stop {
-				if err := d.scan(j, done); err != nil {
-					dispatchErr = errors.Join(dispatchErr, err)
-					j.stop = true
-					j.cancel(err)
+				j.scanErr = d.scan(j, done)
+				if j.scanErr != nil {
+					// Admission failure does not invalidate already-authorized
+					// attempts. Keep polling while they finish.
+					j.result.wake(d.Clock.Now().Add(d.opts.PollInterval))
 				}
 			}
 			active += j.active
@@ -254,12 +255,7 @@ func (d *Dispatcher) Dispatch(ctx context.Context, refs ...JobRef) ([]Result, er
 			if c.err != nil {
 				dispatchErr = errors.Join(dispatchErr, c.err)
 				c.job.result.RecoveryRequired = true
-				if errors.Is(c.err, errCleanup) {
-					c.job.halt(errStop)
-				} else {
-					c.job.stop = true
-					c.job.cancel(c.err)
-				}
+				c.job.halt(errStop)
 			}
 		case <-ticker.C:
 		}
@@ -270,6 +266,7 @@ func (d *Dispatcher) Dispatch(ctx context.Context, refs ...JobRef) ([]Result, er
 			j.result.RecoveryRequired = true
 			dispatchErr = errors.Join(dispatchErr, context.Cause(j.ctx))
 		}
+		dispatchErr = errors.Join(dispatchErr, j.scanErr)
 		out = append(out, j.result)
 	}
 	return out, errors.Join(dispatchErr, ctx.Err())
@@ -280,10 +277,11 @@ func dispatchable(j domain.Job) bool {
 }
 
 var (
-	errLeaseLost = errors.New("dispatch lease lost")
-	errCleanup   = errors.New("attempt cleanup cannot be confirmed")
-	errStop      = errors.New("job stopped")
-	errRescan    = errors.New("dispatch snapshot changed")
+	errLeaseLost  = errors.New("dispatch lease lost")
+	errCleanup    = errors.New("attempt cleanup cannot be confirmed")
+	errStop       = errors.New("job stopped")
+	errRescan     = errors.New("dispatch snapshot changed")
+	errQuotaCheck = errors.New("task quota check unavailable")
 )
 
 func configError(message string) error {
@@ -299,7 +297,7 @@ func versionConflict(err error) bool {
 	}
 }
 
-func (d *Dispatcher) keepLease(parent context.Context, lease domain.Lease) (context.Context, context.CancelCauseFunc, func()) {
+func (d *Dispatcher) keepLease(parent context.Context, lease domain.Lease) (context.Context, func()) {
 	ctx, cancel := context.WithCancelCause(parent)
 	done := make(chan struct{})
 	go func() {
@@ -318,7 +316,7 @@ func (d *Dispatcher) keepLease(parent context.Context, lease domain.Lease) (cont
 			}
 		}
 	}()
-	return ctx, cancel, func() {
+	return ctx, func() {
 		cancel(nil)
 		<-done
 		cleanup, stop := d.cleanupContext(parent)
