@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/muniperez/munibot/internal/workers"
@@ -228,8 +230,14 @@ func (s *session) run() {
 	spec, log := s.worker.spec, s.worker.log
 	stdin := s.proc.Stdin()
 
+	// The prompt writer is joined before the session ends so a fast-exiting
+	// CLI cannot finish the session before the prompt was delivered.
+	writeDone := make(chan struct{})
 	go func() {
-		_, _ = stdin.Write(s.cmd.Stdin)
+		defer close(writeDone)
+		if _, err := stdin.Write(s.cmd.Stdin); err != nil && !errors.Is(err, syscall.EPIPE) && !errors.Is(err, io.ErrClosedPipe) && !errors.Is(err, os.ErrClosed) {
+			log.Warn("headless prompt write failed", "error", err)
+		}
 		if spec.Mediation == nil {
 			_ = stdin.Close()
 		}
@@ -404,6 +412,12 @@ loop:
 		waitErr = errors.New("process was not reaped")
 	}
 	_ = stdin.Close()
+	// A launcher's Close need not interrupt a pending Write, so bound the join.
+	select {
+	case <-writeDone:
+	case <-time.After(spec.TeardownTimeout):
+		s.markUncertain()
+	}
 	select {
 	case <-stderrOver:
 		overflow = errOutputLimit
