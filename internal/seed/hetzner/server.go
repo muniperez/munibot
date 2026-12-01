@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/hetznercloud/hcloud-go/v2/hcloud"
@@ -47,20 +48,61 @@ func (s *serverStage) Describe(_ context.Context, pc seed.PlanContext) (seed.Sta
 	return sp, nil
 }
 
-func (s *serverStage) find(ctx context.Context, c *hcloud.Client, in seed.Inputs, n names) (*hcloud.Server, error) {
+func (s *serverStage) find(ctx context.Context, c *hcloud.Client, in seed.Inputs, n names, fwID int64) (*hcloud.Server, error) {
 	srv, _, err := c.Server.GetByName(ctx, n.server)
 	if err != nil {
 		return nil, classify("look up server", err, false)
 	}
-	if srv != nil && !isOwned(srv.Labels, in.InstanceID) {
+	if srv == nil {
+		return nil, nil
+	}
+	if !isOwned(srv.Labels, in.InstanceID) {
 		return nil, conflict("server", n.server)
 	}
+	if err := validateServer(srv, in, n, fwID); err != nil {
+		return nil, err
+	}
 	return srv, nil
+}
+
+// validateServer blocks when a reused server differs from the plan or has
+// unplanned firewalls attached (Hetzner unions the allow rules of all
+// attached firewalls, so an extra one could open inbound ports). The adapter
+// never replaces or reconfigures such a server.
+func validateServer(srv *hcloud.Server, in seed.Inputs, n names, fwID int64) error {
+	var diffs []string
+	if srv.ServerType == nil || srv.ServerType.Name != in.Settings[SettingServerType] {
+		diffs = append(diffs, "server_type")
+	}
+	if srv.Location == nil || srv.Location.Name != in.Provider.Region {
+		diffs = append(diffs, "location")
+	}
+	if srv.Image != nil && srv.Image.Name != "" && srv.Image.Name != in.Settings[SettingImage] {
+		diffs = append(diffs, "image")
+	}
+	if len(diffs) > 0 {
+		return seed.NeedsOperator(fmt.Errorf("existing hetzner server %q does not match the plan (%s); MuniBot never replaces servers, so change the plan or remove the server", n.server, strings.Join(diffs, ", ")))
+	}
+	for _, f := range srv.PublicNet.Firewalls {
+		if f != nil && f.Firewall.ID != fwID {
+			return seed.NeedsOperator(fmt.Errorf("hetzner server %q has unplanned firewall %d attached; detach it so the planned inbound rules are the only ones in effect", n.server, f.Firewall.ID))
+		}
+	}
+	return nil
 }
 
 func firewallAttached(srv *hcloud.Server, firewallID int64) bool {
 	for _, f := range srv.PublicNet.Firewalls {
 		if f != nil && f.Firewall.ID == firewallID {
+			return true
+		}
+	}
+	return false
+}
+
+func firewallApplied(srv *hcloud.Server, firewallID int64) bool {
+	for _, f := range srv.PublicNet.Firewalls {
+		if f != nil && f.Firewall.ID == firewallID && f.Status == hcloud.FirewallStatusApplied {
 			return true
 		}
 	}
@@ -104,11 +146,11 @@ func (s *serverStage) Check(ctx context.Context, sc *seed.StageContext) (bool, e
 		return false, err
 	}
 	n := resolveNames(in)
-	srv, err := s.find(ctx, c, in, n)
+	srv, err := s.find(ctx, c, in, n, fwID)
 	if err != nil || srv == nil {
 		return false, err
 	}
-	if srv.Status != hcloud.ServerStatusRunning || srv.PublicNet.IPv4.IP == nil || !firewallAttached(srv, fwID) {
+	if srv.Status != hcloud.ServerStatusRunning || srv.PublicNet.IPv4.IP == nil || !firewallApplied(srv, fwID) {
 		return false, nil
 	}
 	return true, s.record(ctx, sc, n, srv)
@@ -125,7 +167,7 @@ func (s *serverStage) Apply(ctx context.Context, sc *seed.StageContext) error {
 		return err
 	}
 	n := resolveNames(in)
-	srv, err := s.find(ctx, c, in, n)
+	srv, err := s.find(ctx, c, in, n, fwID)
 	if err != nil {
 		return err
 	}
@@ -137,29 +179,35 @@ func (s *serverStage) Apply(ctx context.Context, sc *seed.StageContext) error {
 		return err
 	}
 
-	if srv, err = s.waitRunning(ctx, c, sc, srv); err != nil {
-		return err
-	}
+	// Attach and verify the firewall before an existing stopped server is
+	// powered on.
 	if !firewallAttached(srv, fwID) {
-		actions, _, err := c.Firewall.ApplyResources(ctx, &hcloud.Firewall{ID: fwID}, []hcloud.FirewallResource{{
-			Type: hcloud.FirewallResourceTypeServer, Server: &hcloud.FirewallResourceServer{ID: srv.ID},
-		}})
-		if err != nil {
-			return classify("attach firewall", err, true)
-		}
-		if err := c.Action.WaitFor(ctx, actions...); err != nil {
-			return classify("wait for firewall attach", err, true)
+		if err := s.attachFirewall(ctx, c, srv, fwID); err != nil {
+			return err
 		}
 		reloaded, _, err := c.Server.GetByID(ctx, srv.ID)
 		if err != nil {
 			return classify("reload server", err, false)
 		}
-		if reloaded == nil {
-			return seed.Terminal(fmt.Errorf("server %d disappeared after attaching the firewall", srv.ID))
+		if reloaded == nil || !firewallAttached(reloaded, fwID) {
+			return seed.Transient(fmt.Errorf("firewall %d is not attached to server %d yet", fwID, srv.ID))
 		}
 		srv = reloaded
 	}
+	if srv, err = s.waitReady(ctx, c, srv, fwID); err != nil {
+		return err
+	}
 	return s.record(ctx, sc, n, srv)
+}
+
+func (s *serverStage) attachFirewall(ctx context.Context, c *hcloud.Client, srv *hcloud.Server, fwID int64) error {
+	actions, _, err := c.Firewall.ApplyResources(ctx, &hcloud.Firewall{ID: fwID}, []hcloud.FirewallResource{{
+		Type: hcloud.FirewallResourceTypeServer, Server: &hcloud.FirewallResourceServer{ID: srv.ID},
+	}})
+	if err != nil {
+		return classify("attach firewall", err, true)
+	}
+	return s.a.waitActions(ctx, c, "attach firewall", actions...)
 }
 
 func (s *serverStage) create(ctx context.Context, c *hcloud.Client, sc *seed.StageContext, n names, fwID int64) (*hcloud.Server, error) {
@@ -191,45 +239,59 @@ func (s *serverStage) create(ctx context.Context, c *hcloud.Client, sc *seed.Sta
 		return nil, err
 	}
 	actions := append([]*hcloud.Action{res.Action}, res.NextActions...)
-	if err := c.Action.WaitFor(ctx, actions...); err != nil {
-		return nil, classify("wait for server create", err, false)
+	if err := s.a.waitActions(ctx, c, "server create", actions...); err != nil {
+		return nil, err
 	}
 	return srv, nil
 }
 
-// waitRunning powers on an off server and polls until it is running with a
-// public IPv4 address.
-func (s *serverStage) waitRunning(ctx context.Context, c *hcloud.Client, sc *seed.StageContext, srv *hcloud.Server) (*hcloud.Server, error) {
-	deadline := time.Now().Add(s.a.cfg.ServerTimeout)
+// waitReady powers on a stopped server and polls until it is running with a
+// public IPv4 address and the planned firewall reports applied. The whole
+// wait is bounded by ServerTimeout.
+func (s *serverStage) waitReady(ctx context.Context, c *hcloud.Client, srv *hcloud.Server, fwID int64) (*hcloud.Server, error) {
+	wctx, cancel := context.WithTimeout(ctx, s.a.cfg.ServerTimeout)
+	defer cancel()
+	timedOut := func(cur *hcloud.Server) error {
+		status := "unknown"
+		if cur != nil {
+			status = string(cur.Status)
+		}
+		return seed.Transient(fmt.Errorf("server %d not ready (status %q) within %s", srv.ID, status, s.a.cfg.ServerTimeout))
+	}
 	powered := false
+	var cur *hcloud.Server
 	for {
-		cur, _, err := c.Server.GetByID(ctx, srv.ID)
+		var err error
+		cur, _, err = c.Server.GetByID(wctx, srv.ID)
 		if err != nil {
+			if ctx.Err() == nil && wctx.Err() != nil {
+				return nil, timedOut(cur)
+			}
 			return nil, classify("poll server", err, false)
 		}
 		if cur == nil {
 			return nil, seed.Terminal(fmt.Errorf("server %d disappeared while waiting for it to run", srv.ID))
 		}
-		switch {
-		case cur.Status == hcloud.ServerStatusRunning && cur.PublicNet.IPv4.IP != nil:
+		if cur.Status == hcloud.ServerStatusRunning && cur.PublicNet.IPv4.IP != nil && firewallApplied(cur, fwID) {
 			return cur, nil
-		case cur.Status == hcloud.ServerStatusOff && !powered:
-			action, _, err := c.Server.Poweron(ctx, cur)
+		}
+		if cur.Status == hcloud.ServerStatusOff && !powered {
+			action, _, err := c.Server.Poweron(wctx, cur)
 			if err != nil {
 				return nil, classify("power on server", err, true)
 			}
-			if err := c.Action.WaitFor(ctx, action); err != nil {
-				return nil, classify("wait for power on", err, false)
+			if err := s.a.waitActions(wctx, c, "power on", action); err != nil {
+				return nil, err
 			}
 			powered = true
 			continue
 		}
-		if time.Now().After(deadline) {
-			return nil, seed.Transient(fmt.Errorf("server %d is %q after %s, not running", cur.ID, cur.Status, s.a.cfg.ServerTimeout))
-		}
 		select {
-		case <-ctx.Done():
-			return nil, fmt.Errorf("wait for server: %w", ctx.Err())
+		case <-wctx.Done():
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("wait for server: %w", ctx.Err())
+			}
+			return nil, timedOut(cur)
 		case <-time.After(s.a.cfg.PollInterval):
 		}
 	}

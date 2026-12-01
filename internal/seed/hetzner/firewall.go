@@ -141,6 +141,9 @@ func (s *firewallStage) Apply(ctx context.Context, sc *seed.StageContext) error 
 	}
 	n := resolveNames(in)
 	want, _ := desiredRules(in)
+	if want == nil {
+		want = []hcloud.FirewallRule{} // clearing must send [], not null
+	}
 	fw, err := s.find(ctx, c, in, n)
 	if err != nil {
 		return err
@@ -157,22 +160,40 @@ func (s *firewallStage) Apply(ctx context.Context, sc *seed.StageContext) error 
 		if err := s.record(ctx, sc, n, fw); err != nil {
 			return err
 		}
-		if err := c.Action.WaitFor(ctx, res.Actions...); err != nil {
-			return classify("wait for firewall actions", err, true)
-		}
-		return nil
+		return s.a.waitActions(ctx, c, "firewall create", res.Actions...)
 	}
 	if err := s.record(ctx, sc, n, fw); err != nil {
 		return err
 	}
 	if !rulesEqual(fw.Rules, want) {
+		if err := s.checkExclusive(ctx, c, in, n, fw); err != nil {
+			return err
+		}
 		actions, _, err := c.Firewall.SetRules(ctx, fw, hcloud.FirewallSetRulesOpts{Rules: want})
 		if err != nil {
 			return classify("set firewall rules", err, true)
 		}
-		if err := c.Action.WaitFor(ctx, actions...); err != nil {
-			return classify("wait for firewall rules", err, true)
+		return s.a.waitActions(ctx, c, "firewall rules", actions...)
+	}
+	return nil
+}
+
+// checkExclusive blocks rule changes that would also affect resources other
+// than the planned server: SetRules applies to everything the firewall is
+// attached to, including label selectors.
+func (s *firewallStage) checkExclusive(ctx context.Context, c *hcloud.Client, in seed.Inputs, n names, fw *hcloud.Firewall) error {
+	if len(fw.AppliedTo) == 0 {
+		return nil
+	}
+	srv, _, err := c.Server.GetByName(ctx, n.server)
+	if err != nil {
+		return classify("look up server", err, false)
+	}
+	for _, r := range fw.AppliedTo {
+		if r.Type == hcloud.FirewallResourceTypeServer && r.Server != nil && srv != nil && r.Server.ID == srv.ID {
+			continue
 		}
+		return seed.NeedsOperator(fmt.Errorf("hetzner firewall %q is applied to resources other than the planned server (%s); changing its rules would affect them, so detach them or use a dedicated firewall", n.firewall, r.Type))
 	}
 	return nil
 }

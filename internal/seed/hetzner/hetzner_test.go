@@ -44,6 +44,10 @@ type fakeAPI struct {
 	failCreateAfter map[string]bool // kind → create the resource but answer 500 once
 	startStatus     string          // status of newly created servers
 	lastServerBody  map[string]any
+	pendingPolls    int      // GET /servers/{id} calls that report the firewall pending
+	setRulesBody    string   // raw body of the last set_rules call
+	calls           []string // "METHOD last-path-segment" of mutating calls
+	stall           time.Duration
 }
 
 func newFakeAPI(t *testing.T) (*fakeAPI, *httptest.Server) {
@@ -91,9 +95,19 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var body map[string]any
 	if r.Method == http.MethodPost {
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &body)
+		if strings.HasSuffix(r.URL.Path, "/set_rules") {
+			f.setRulesBody = string(raw)
+		}
+	}
+	if f.stall > 0 {
+		time.Sleep(f.stall)
 	}
 	path := strings.Trim(r.URL.Path, "/")
+	if r.Method == http.MethodPost {
+		f.calls = append(f.calls, path)
+	}
 	q := r.URL.Query()
 	parts := strings.Split(path, "/")
 
@@ -109,9 +123,15 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fwIDs := []any{}
 		for _, fw := range asSlice(body["firewalls"]) {
 			fwIDs = append(fwIDs, map[string]any{"id": fw.(map[string]any)["firewall"], "status": "applied"})
+			if f.pendingPolls > 0 {
+				fwIDs[len(fwIDs)-1].(map[string]any)["status"] = "pending"
+			}
 		}
 		s := fakeResource{
 			"id": f.id(), "name": body["name"], "status": f.startStatus, "labels": body["labels"],
+			"server_type": map[string]any{"name": body["server_type"]},
+			"location":    map[string]any{"name": body["location"]},
+			"image":       map[string]any{"name": body["image"]},
 			"public_net": map[string]any{
 				"ipv4": map[string]any{"ip": "192.0.2.10"}, "ipv6": map[string]any{"ip": "2001:db8::/64"},
 				"firewalls": fwIDs,
@@ -127,6 +147,12 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case len(parts) == 2 && parts[0] == "servers" && r.Method == http.MethodGet:
 		for _, s := range f.servers {
 			if fmt.Sprint(s["id"]) == parts[1] {
+				if f.pendingPolls > 0 {
+					f.pendingPolls--
+					if f.pendingPolls == 0 {
+						markApplied(s)
+					}
+				}
 				f.writeJSON(w, 200, map[string]any{"server": s})
 				return
 			}
@@ -191,6 +217,12 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func markApplied(s fakeResource) {
+	for _, fw := range asSlice(s["public_net"].(map[string]any)["firewalls"]) {
+		fw.(map[string]any)["status"] = "applied"
+	}
+}
+
 func asSlice(v any) []any {
 	s, _ := v.([]any)
 	return s
@@ -224,12 +256,16 @@ func inputs(key string) seed.Inputs {
 	}
 }
 
-func newEngine(t *testing.T, j seed.Journal, endpoint string) *seed.Engine {
+func newEngine(t *testing.T, j seed.Journal, endpoint string, mods ...func(*Config)) *seed.Engine {
 	t.Helper()
+	cfg := Config{Endpoint: endpoint, PollInterval: time.Millisecond, ServerTimeout: 2 * time.Second}
+	for _, m := range mods {
+		m(&cfg)
+	}
 	n := 0
 	e, err := seed.New(seed.Config{
 		Journal: j,
-		Stages:  Stages(Config{Endpoint: endpoint, PollInterval: time.Millisecond, ServerTimeout: 2 * time.Second}),
+		Stages:  Stages(cfg),
 		Secrets: seed.SecretSourceFunc(func(context.Context, seed.SecretRef) (seed.Secret, error) {
 			return seed.NewSecret(testToken), nil
 		}),
@@ -418,8 +454,10 @@ func TestExistingOffServerIsPoweredOnAndFirewallAttached(t *testing.T) {
 	f, srv := newFakeAPI(t)
 	f.servers = append(f.servers, fakeResource{
 		"id": 9, "name": "munibot-inst-1", "status": "off",
-		"labels":     map[string]any{LabelInstance: "inst-1", LabelRun: "old"},
-		"public_net": map[string]any{"ipv4": map[string]any{"ip": "192.0.2.9"}, "firewalls": []any{}},
+		"server_type": map[string]any{"name": "cx22"},
+		"location":    map[string]any{"name": "fsn1"},
+		"labels":      map[string]any{LabelInstance: "inst-1", LabelRun: "old"},
+		"public_net":  map[string]any{"ipv4": map[string]any{"ip": "192.0.2.9"}, "firewalls": []any{}},
 	})
 	run, err := planAndApply(t, newEngine(t, seed.NewMemoryJournal(), srv.URL), inputs(""))
 	if err != nil {
@@ -454,5 +492,113 @@ func TestPlanBlocksInvalidInputsWithoutSecrets(t *testing.T) {
 				t.Errorf("describe is offline; got action %q", r.Action)
 			}
 		}
+	}
+}
+
+func ownedServer(id int, extra map[string]any) fakeResource {
+	s := fakeResource{
+		"id": id, "name": "munibot-inst-1", "status": "running",
+		"labels":      map[string]any{LabelInstance: "inst-1", LabelRun: "old"},
+		"server_type": map[string]any{"name": "cx22"},
+		"location":    map[string]any{"name": "fsn1"},
+		"public_net":  map[string]any{"ipv4": map[string]any{"ip": "192.0.2.9"}, "firewalls": []any{}},
+	}
+	for k, v := range extra {
+		s[k] = v
+	}
+	return s
+}
+
+func TestPublicToPrivateSendsEmptyRules(t *testing.T) {
+	f, srv := newFakeAPI(t)
+	f.firewalls = append(f.firewalls, fakeResource{"id": 5, "name": "munibot-inst-1-fw",
+		"labels": map[string]any{LabelInstance: "inst-1", LabelRun: "old"},
+		"rules":  []any{map[string]any{"direction": "in", "protocol": "tcp", "port": "443", "source_ips": []any{"0.0.0.0/0", "::/0"}}}})
+	if _, err := planAndApply(t, newEngine(t, seed.NewMemoryJournal(), srv.URL), inputs("")); err != nil {
+		t.Fatal(err)
+	}
+	if f.setRules != 1 || !strings.Contains(f.setRulesBody, `"rules":[]`) {
+		t.Fatalf("setRules=%d body=%s, want empty array", f.setRules, f.setRulesBody)
+	}
+}
+
+func TestSharedFirewallBlocksRuleChange(t *testing.T) {
+	for name, applied := range map[string]any{
+		"other server":   map[string]any{"type": "server", "server": map[string]any{"id": 999}},
+		"label selector": map[string]any{"type": "label_selector", "label_selector": map[string]any{"selector": "env=prod"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, srv := newFakeAPI(t)
+			f.firewalls = append(f.firewalls, fakeResource{"id": 5, "name": "munibot-inst-1-fw",
+				"labels":     map[string]any{LabelInstance: "inst-1"},
+				"rules":      []any{map[string]any{"direction": "in", "protocol": "tcp", "port": "22", "source_ips": []any{"0.0.0.0/0"}}},
+				"applied_to": []any{applied}})
+			_, err := planAndApply(t, newEngine(t, seed.NewMemoryJournal(), srv.URL), inputs(""))
+			if !errors.Is(err, seed.ErrNeedsOperator) || f.setRules != 0 {
+				t.Fatalf("err=%v setRules=%d, want blocked without changes", err, f.setRules)
+			}
+		})
+	}
+}
+
+func TestServerPlanMismatchAndExtraFirewallBlock(t *testing.T) {
+	cases := map[string]fakeResource{
+		"type":     ownedServer(9, map[string]any{"server_type": map[string]any{"name": "cx52"}}),
+		"location": ownedServer(9, map[string]any{"location": map[string]any{"name": "nbg1"}}),
+		"extra firewall": ownedServer(9, map[string]any{"public_net": map[string]any{
+			"ipv4":      map[string]any{"ip": "192.0.2.9"},
+			"firewalls": []any{map[string]any{"id": 4242, "status": "applied"}}}}),
+	}
+	for name, existing := range cases {
+		t.Run(name, func(t *testing.T) {
+			f, srv := newFakeAPI(t)
+			f.servers = append(f.servers, existing)
+			_, err := planAndApply(t, newEngine(t, seed.NewMemoryJournal(), srv.URL), inputs(""))
+			if !errors.Is(err, seed.ErrNeedsOperator) || f.creates["server"] != 0 || f.poweron != 0 {
+				t.Fatalf("err=%v creates=%d poweron=%d", err, f.creates["server"], f.poweron)
+			}
+		})
+	}
+}
+
+func TestFirewallAttachedBeforePowerOn(t *testing.T) {
+	f, srv := newFakeAPI(t)
+	f.servers = append(f.servers, ownedServer(9, map[string]any{"status": "off"}))
+	if _, err := planAndApply(t, newEngine(t, seed.NewMemoryJournal(), srv.URL), inputs("")); err != nil {
+		t.Fatal(err)
+	}
+	attach, power := -1, -1
+	for i, c := range f.calls {
+		if strings.HasSuffix(c, "apply_to_resources") {
+			attach = i
+		}
+		if strings.HasSuffix(c, "poweron") {
+			power = i
+		}
+	}
+	if attach < 0 || power < 0 || attach > power {
+		t.Fatalf("calls = %v, want firewall attach before poweron", f.calls)
+	}
+}
+
+func TestPendingFirewallWaitsUntilApplied(t *testing.T) {
+	f, srv := newFakeAPI(t)
+	f.pendingPolls = 3
+	run, err := planAndApply(t, newEngine(t, seed.NewMemoryJournal(), srv.URL), inputs(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.pendingPolls != 0 || run.Outputs[OutputServerID] == "" {
+		t.Errorf("pendingPolls=%d outputs=%v", f.pendingPolls, run.Outputs)
+	}
+}
+
+func TestStalledRequestsTimeOutAsRetryable(t *testing.T) {
+	f, srv := newFakeAPI(t)
+	f.stall = 300 * time.Millisecond
+	e := newEngine(t, seed.NewMemoryJournal(), srv.URL, func(c *Config) { c.CallTimeout = 20 * time.Millisecond })
+	_, err := planAndApply(t, e, inputs(""))
+	if !errors.Is(err, seed.ErrRecoverable) || errors.Is(err, seed.ErrNeedsOperator) {
+		t.Fatalf("err = %v, want recoverable failure", err)
 	}
 }

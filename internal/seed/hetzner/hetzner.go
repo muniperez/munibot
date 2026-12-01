@@ -75,9 +75,12 @@ type Config struct {
 	// PollInterval is the delay between status and action polls.
 	// Defaults to 3s.
 	PollInterval time.Duration
-	// ServerTimeout bounds waiting for a server to become running.
-	// Defaults to 5m.
+	// ServerTimeout bounds waiting for a server to become ready and for
+	// provider actions to finish. Defaults to 5m.
 	ServerTimeout time.Duration
+	// CallTimeout bounds each individual API request so a stalled
+	// connection cannot hang a stage. Defaults to 30s.
+	CallTimeout time.Duration
 }
 
 type adapter struct {
@@ -94,6 +97,9 @@ func Stages(cfg Config) []seed.Stage {
 	}
 	if cfg.ServerTimeout <= 0 {
 		cfg.ServerTimeout = 5 * time.Minute
+	}
+	if cfg.CallTimeout <= 0 {
+		cfg.CallTimeout = 30 * time.Second
 	}
 	a := &adapter{cfg: cfg}
 	return []seed.Stage{&sshKeyStage{a}, &firewallStage{a}, &serverStage{a}}
@@ -153,7 +159,26 @@ func (a *adapter) validateInputs(in seed.Inputs) []seed.Check {
 	})
 }
 
+// waitActions waits for provider actions, bounded by ServerTimeout. A timeout
+// is retryable; the next Check inspects the real state.
+func (a *adapter) waitActions(ctx context.Context, c *hcloud.Client, op string, actions ...*hcloud.Action) error {
+	wctx, cancel := context.WithTimeout(ctx, a.cfg.ServerTimeout)
+	defer cancel()
+	if err := c.Action.WaitFor(wctx, actions...); err != nil {
+		if ctx.Err() == nil && wctx.Err() != nil {
+			return seed.Transient(fmt.Errorf("wait for %s: timed out after %s", op, a.cfg.ServerTimeout))
+		}
+		return classify("wait for "+op, err, false)
+	}
+	return nil
+}
+
 // client builds an API client from the token declared in the plan.
+//
+// Project binding is not verified: Hetzner tokens are scoped to one project
+// but the API exposes no endpoint that reports the project of the calling
+// token. Provider.Project is therefore informational; the operator must
+// create the token in the intended project.
 func (a *adapter) client(ctx context.Context, sc *seed.StageContext) (*hcloud.Client, error) {
 	tok, err := sc.Secret(ctx, a.cfg.TokenPurpose)
 	if err != nil {
@@ -171,9 +196,15 @@ func (a *adapter) client(ctx context.Context, sc *seed.StageContext) (*hcloud.Cl
 	if a.cfg.Endpoint != "" {
 		opts = append(opts, hcloud.WithEndpoint(a.cfg.Endpoint))
 	}
+	// Client.Timeout bounds every request, including each action poll. Adapter
+	// timeouts surface as retryable (Uncertain for mutations) via classify.
+	httpClient := &http.Client{}
 	if a.cfg.HTTPClient != nil {
-		opts = append(opts, hcloud.WithHTTPClient(a.cfg.HTTPClient))
+		cp := *a.cfg.HTTPClient
+		httpClient = &cp
 	}
+	httpClient.Timeout = a.cfg.CallTimeout
+	opts = append(opts, hcloud.WithHTTPClient(httpClient))
 	return hcloud.NewClient(opts...), nil
 }
 
@@ -204,7 +235,7 @@ func classify(op string, err error, mutation bool) error {
 		return nil
 	}
 	err = fmt.Errorf("%s: %w", op, err)
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) {
 		return err
 	}
 	switch {
