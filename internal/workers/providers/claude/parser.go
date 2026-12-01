@@ -3,6 +3,7 @@ package claude
 import (
 	"encoding/json"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/muniperez/munibot/internal/workers"
@@ -25,6 +26,7 @@ type record struct {
 	TotalCostUSD    *float64       `json:"total_cost_usd"`
 	Usage           *tokenUsage    `json:"usage"`
 	Error           string         `json:"error"`
+	Errors          []string       `json:"errors"`
 	RetryDelayMS    *int64         `json:"retry_delay_ms"`
 	RateLimit       *rateLimitInfo `json:"rate_limit_info"`
 }
@@ -136,7 +138,7 @@ func mapResult(r *record) []headless.Item {
 }
 
 func classifyResult(r *record) *workers.Error {
-	e := headless.ClassifyText(headless.DefaultRules, r.Result)
+	e := headless.ClassifyText(headless.DefaultRules, r.Result+"\n"+strings.Join(r.Errors, "\n"))
 	if e == nil && r.APIErrorStatus != nil {
 		switch *r.APIErrorStatus {
 		case 401, 403:

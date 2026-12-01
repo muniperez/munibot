@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/muniperez/munibot/internal/workers"
 	"github.com/muniperez/munibot/internal/workers/headless"
@@ -17,7 +18,8 @@ import (
 
 const (
 	testCredential workers.CredentialRef = "test-account"
-	loggedIn                             = `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}`
+	testConfigDir                        = "/synthetic/claude-home"
+	loggedIn                             = `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","configDirectory":"/synthetic/claude-home"}`
 )
 
 func TestCapabilitiesProbe(t *testing.T) {
@@ -28,6 +30,8 @@ func TestCapabilitiesProbe(t *testing.T) {
 	}{
 		{name: "authenticated", version: "2.1.318 (Claude Code)", status: loggedIn},
 		{name: "logged out", version: "2.1.318 (Claude Code)", status: `{"loggedIn":false,"authMethod":"none"}`, statusFails: true, wantErr: workers.ErrAuthenticationRequired},
+		{name: "wrong config dir", version: "2.1.318 (Claude Code)", status: `{"loggedIn":true,"authMethod":"claude.ai","configDirectory":"/home/host/.claude"}`, wantErr: workers.ErrAuthenticationRequired},
+		{name: "no config dir reported", version: "2.1.318 (Claude Code)", status: `{"loggedIn":true,"authMethod":"claude.ai"}`, wantErr: workers.ErrAuthenticationRequired},
 		{name: "status missing loggedIn", version: "2.1.318 (Claude Code)", status: `{}`, wantErr: workers.ErrAuthenticationRequired},
 		{name: "status not json", version: "2.1.318 (Claude Code)", status: `oops`, wantErr: workers.ErrAuthenticationRequired},
 		{name: "unpinned version", version: "2.1.999 (Claude Code)", status: loggedIn, wantErr: workers.ErrTransportUnavailable},
@@ -48,7 +52,7 @@ func TestCapabilitiesProbe(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if caps.Authentication != workers.Supported || caps.Verification.At.IsZero() || caps.Verification.TestedRange == "" {
+			if caps.Authentication != workers.Supported || !caps.Verification.At.IsZero() {
 				t.Fatalf("authentication/verification incomplete: %+v", caps)
 			}
 			if caps.Runtime.CLIVersion != "2.1.318" || caps.Features[workers.FeatureResume] != workers.Unsupported {
@@ -58,12 +62,98 @@ func TestCapabilitiesProbe(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := reg.Select(context.Background(), workers.SelectionRequest{
+			_, err = reg.Select(context.Background(), workers.SelectionRequest{
 				Provider: workers.ProviderClaudeCode, Headless: Transport, CredentialRef: testCredential,
-			}); err != nil {
-				t.Fatalf("Select() = %v", err)
+			})
+			var got *workers.Error
+			if !errors.As(err, &got) || got.Kind != workers.ErrTransportUnavailable {
+				t.Fatalf("unverified Select() = %v, want transport unavailable", err)
 			}
 		})
+	}
+}
+
+func TestVerifiedConfigIsSelectable(t *testing.T) {
+	w, err := New(Config{
+		Executable: "/synthetic/claude", CLIVersions: []string{"2.1.318"}, CredentialRef: testCredential,
+		ConfigDir: testConfigDir, Launcher: &fakeLauncher{version: "2.1.318", status: loggedIn},
+		Verification: Verification{At: time.Unix(1, 0), TestedRange: "2.1.318 smoke"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := workers.NewRegistry(workers.Registration{Transport: Transport, Worker: w})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Select(context.Background(), workers.SelectionRequest{
+		Provider: workers.ProviderClaudeCode, Headless: Transport, CredentialRef: testCredential,
+	}); err != nil {
+		t.Fatalf("Select() = %v", err)
+	}
+}
+
+func TestProcessesAreBoundToIsolatedConfigDir(t *testing.T) {
+	l := &fakeLauncher{version: "2.1.318", status: loggedIn, session: `{"type":"result","subtype":"success","session_id":"s"}` + "\n"}
+	w := newTestWorker(t, l)
+	dir, _ := os.Getwd()
+	req := startRequest(dir, "p")
+	req.EnvAllowlist = []string{"PATH", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "HOME"}
+	s, err := w.Start(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range s.Events() {
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.requests) < 3 {
+		t.Fatalf("launched %d processes", len(l.requests))
+	}
+	for _, r := range l.requests {
+		if r.Executable != "/usr/bin/env" || r.Args[0] != "CLAUDE_CONFIG_DIR="+testConfigDir || r.Args[1] != "HOME="+testConfigDir || r.Args[2] != "/synthetic/claude" {
+			t.Fatalf("not isolated: %s %v", r.Executable, r.Args)
+		}
+		for _, n := range r.EnvAllowlist {
+			if credentialEnv(n) {
+				t.Fatalf("credential env %q passed through", n)
+			}
+		}
+	}
+	last := strings.Join(l.requests[len(l.requests)-1].Args, " ")
+	for _, f := range []string{"--setting-sources user", "--strict-mcp-config", `--mcp-config {"mcpServers":{}}`} {
+		if !strings.Contains(last, f) {
+			t.Fatalf("args %q missing %q", last, f)
+		}
+	}
+}
+
+func TestNewRejectsHostFallback(t *testing.T) {
+	base := Config{Executable: "/synthetic/claude", CLIVersions: []string{"2.1.318"}, CredentialRef: testCredential, ConfigDir: testConfigDir}
+	for name, mutate := range map[string]func(*Config){
+		"no config dir":       func(c *Config) { c.ConfigDir = "" },
+		"relative config dir": func(c *Config) { c.ConfigDir = "rel" },
+		"api key env":         func(c *Config) { c.EnvAllowlist = []string{"ANTHROPIC_API_KEY"} },
+		"oauth env":           func(c *Config) { c.EnvAllowlist = []string{"CLAUDE_CODE_OAUTH_TOKEN"} },
+		"home env":            func(c *Config) { c.EnvAllowlist = []string{"HOME"} },
+	} {
+		cfg := base
+		mutate(&cfg)
+		if _, err := New(cfg); err == nil {
+			t.Fatalf("%s: New() accepted unsafe config", name)
+		}
+	}
+}
+
+func TestResultErrorsArrayAndRealShape(t *testing.T) {
+	line := `{"type":"result","subtype":"error_during_execution","duration_ms":812,"duration_api_ms":0,"is_error":true,"num_turns":1,"stop_reason":null,"session_id":"0b0e6b9c-1111-4222-8333-444455556666","total_cost_usd":0,"usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0,"server_tool_use":{"web_search_requests":0}},"modelUsage":{},"permission_denials":[],"errors":["Rate limit reached: too many requests"],"uuid":"a1b2c3d4-0000-4000-8000-000000000001"}`
+	items, err := newParser().Parse([]byte(line))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fin := items[len(items)-1]
+	if fin.SessionID == "" || fin.Finish == nil || fin.Finish.Error == nil || fin.Finish.Error.Kind != workers.ErrRateLimited || fin.Finish.Error.ProviderCode != "error_during_execution" {
+		t.Fatalf("finish = %+v", fin.Finish)
 	}
 }
 
@@ -211,7 +301,7 @@ func TestSmokeLiveCLI(t *testing.T) {
 	if _, err := exec.LookPath(bin); err != nil {
 		t.Skipf("claude binary unavailable: %v", err)
 	}
-	w, err := New(Config{Executable: bin, CLIVersions: []string{version}, CredentialRef: testCredential})
+	w, err := New(Config{Executable: bin, CLIVersions: []string{version}, CredentialRef: testCredential, ConfigDir: os.Getenv("CLAUDE_CONFIG_DIR")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +349,7 @@ func newTestWorker(t *testing.T, l workers.Launcher) workers.Worker {
 	t.Helper()
 	w, err := New(Config{
 		Executable: "/synthetic/claude", CLIVersions: []string{"2.1.318"},
-		CredentialRef: testCredential, Launcher: l,
+		CredentialRef: testCredential, ConfigDir: testConfigDir, Launcher: l,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -283,7 +373,7 @@ func (l *fakeLauncher) Start(_ context.Context, req workers.LaunchRequest) (work
 	l.requests = append(l.requests, req)
 	var out string
 	var waitErr error
-	switch strings.Join(req.Args, " ") {
+	switch strings.Join(req.Args[3:], " ") {
 	case "--version":
 		out = l.version
 	case "auth status --json":

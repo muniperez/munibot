@@ -10,6 +10,7 @@ package claude
 
 import (
 	"log/slog"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -22,23 +23,16 @@ const (
 	// Transport names the Claude Code headless stream-json mode.
 	Transport      workers.Transport = "claude-stream-json"
 	adapterVersion                   = "0.1.0"
-
-	testedRange = "docs-reviewed >=2.1.259 (exact CLI pin required)"
 )
-
-// DocsReviewedAt is the date the documented facts were checked.
-var DocsReviewedAt = time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 
 // DefaultAllowedTools are the tools that run without a prompt. Shell access is
 // deliberately absent; operators opt in with narrow patterns such as
 // "Bash(go test *)".
 var DefaultAllowedTools = []string{"Read", "Edit", "Write", "Glob", "Grep"}
 
-// DefaultEnvAllowlist names the variables the CLI may receive. CLAUDE_CONFIG_DIR
-// points at the isolated provider home that holds the stored login.
-// ANTHROPIC_API_KEY is excluded on purpose: when present it overrides the
-// subscription login, so it must be listed explicitly to be used.
-var DefaultEnvAllowlist = []string{"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"}
+// DefaultEnvAllowlist names the host variables the CLI may inherit. Credentials
+// are never inherited: the account login lives only in Config.ConfigDir.
+var DefaultEnvAllowlist = []string{"PATH", "LANG", "LC_ALL"}
 
 // Config selects one installed Claude Code CLI and account.
 type Config struct {
@@ -48,15 +42,33 @@ type Config struct {
 	// "2.1.318") the operator pinned. At least one is required.
 	CLIVersions   []string
 	CredentialRef workers.CredentialRef
-	Launcher      workers.Launcher
-	ProbeDir      string
-	// EnvAllowlist overrides DefaultEnvAllowlist.
+	// ConfigDir is the absolute isolated provider home for this account. It
+	// becomes CLAUDE_CONFIG_DIR and HOME for every process, and the probe must
+	// report the same configDirectory, so host logins are never used.
+	ConfigDir string
+	// EnvPath is the absolute env(1) used to set those variables. Default
+	// /usr/bin/env.
+	EnvPath  string
+	Launcher workers.Launcher
+	ProbeDir string
+	// Verification is recorded only after a live smoke run of the pinned
+	// release (see docs/providers/claude.md). While zero, the registry will not
+	// select this worker.
+	Verification Verification
+	// EnvAllowlist overrides DefaultEnvAllowlist. Credential variables
+	// (ANTHROPIC_*, CLAUDE_CODE_*, CLAUDE_CONFIG_DIR, HOME) are rejected.
 	EnvAllowlist []string
 	// AllowedTools overrides DefaultAllowedTools.
 	AllowedTools []string
 	// SessionIDKey (32+ bytes of operator-held key material) enables resume.
 	SessionIDKey []byte
 	Logger       *slog.Logger
+}
+
+// Verification is the evidence from a live smoke run of an exact CLI release.
+type Verification struct {
+	At          time.Time
+	TestedRange string
 }
 
 // New configures a Claude Code headless worker. The returned worker is
@@ -71,9 +83,24 @@ func New(cfg Config) (workers.Worker, error) {
 	if len(versions) == 0 {
 		return nil, invalid("pin at least one exact Claude Code CLI version")
 	}
+	if !filepath.IsAbs(cfg.ConfigDir) || filepath.Clean(cfg.ConfigDir) != cfg.ConfigDir {
+		return nil, invalid("ConfigDir must be a clean absolute isolated provider home")
+	}
+	envPath := cfg.EnvPath
+	if envPath == "" {
+		envPath = "/usr/bin/env"
+	}
+	if !filepath.IsAbs(envPath) {
+		return nil, invalid("EnvPath must be absolute")
+	}
 	env := slices.Clone(cfg.EnvAllowlist)
 	if len(env) == 0 {
 		env = slices.Clone(DefaultEnvAllowlist)
+	}
+	for _, name := range env {
+		if credentialEnv(name) {
+			return nil, invalid("credential environment variables cannot be inherited; log in inside ConfigDir")
+		}
 	}
 	tools := slices.Clone(cfg.AllowedTools)
 	if tools == nil {
@@ -94,11 +121,11 @@ func New(cfg Config) (workers.Worker, error) {
 		Transport:      Transport,
 		CredentialRef:  cfg.CredentialRef,
 		Executable:     cfg.Executable,
-		Launcher:       probeLauncher{next: launcher, executable: cfg.Executable},
+		Launcher:       isolatedLauncher{next: launcher, envPath: envPath, configDir: cfg.ConfigDir},
 		ProbeDir:       cfg.ProbeDir,
 		EnvAllowlist:   env,
 		ProbeArgs:      probeArgs,
-		ParseProbe:     parseProbe,
+		ParseProbe:     func(o headless.ProbeOutput) (headless.ProbeResult, error) { return parseProbe(o, cfg.ConfigDir) },
 		AcceptVersion:  func(v string) bool { return slices.Contains(versions, v) },
 		BuildCommand:   commandBuilder(tools),
 		SupportsResume: resume,
@@ -126,17 +153,24 @@ func New(cfg Config) (workers.Worker, error) {
 		RateLimitSignals: []workers.SignalCapability{{Unit: "status", Source: "rate_limit_event, system/api_retry"}},
 		ControlLimits: "Runs with --permission-mode acceptEdits and --permission-prompts none: anything outside the allowed tools is denied, " +
 			"never surfaced as a mediated request. Claude Code's own sandbox is not controlled by this adapter. " +
-			"Project hooks and MCP servers in the worktree are loaded by the CLI.",
+			"Only user-level settings load (--setting-sources user) and MCP servers are disabled, so repository hooks and .mcp.json do not run.",
 		ResumeNote:     resumeNote,
-		TestedRange:    testedRange,
+		TestedRange:    cfg.Verification.TestedRange,
 		AdapterVersion: adapterVersion,
-		VerifiedAt:     DocsReviewedAt,
+		VerifiedAt:     cfg.Verification.At,
 		Logger:         cfg.Logger,
 	})
 	if err != nil {
 		return nil, err
 	}
 	return w, nil
+}
+
+// credentialEnv reports variables that could select a host account.
+func credentialEnv(name string) bool {
+	u := strings.ToUpper(name)
+	return strings.HasPrefix(u, "ANTHROPIC_") || strings.HasPrefix(u, "CLAUDE_") || strings.HasPrefix(u, "AWS_") ||
+		strings.HasPrefix(u, "GOOGLE_") || strings.HasPrefix(u, "CLOUD_ML_") || u == "HOME" || u == "XDG_CONFIG_HOME"
 }
 
 func invalid(diagnostic string) error {

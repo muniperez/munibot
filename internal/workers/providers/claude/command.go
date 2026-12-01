@@ -26,6 +26,10 @@ func commandBuilder(allowedTools []string) func(headless.CommandRequest) (headle
 		args := []string{
 			"-p", "--output-format", "stream-json", "--verbose",
 			"--permission-mode", "acceptEdits", "--permission-prompts", "none",
+			// Repository hooks, env, helpers and .mcp.json would run
+			// under -p without a trust prompt; load user settings only.
+			"--setting-sources", "user",
+			"--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`,
 		}
 		if len(allowedTools) > 0 {
 			args = append(args, "--allowedTools", strings.Join(allowedTools, ","))

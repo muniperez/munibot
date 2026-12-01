@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -19,14 +20,24 @@ import (
 // the single sentinel probe by running both and joining them as JSON.
 var probeArgs = []string{"auth", "status", "--json"}
 
-type probeLauncher struct {
-	next       workers.Launcher
-	executable string
+type isolatedLauncher struct {
+	next      workers.Launcher
+	envPath   string
+	configDir string
 }
 
-func (l probeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (workers.Process, error) {
+// Start pins every process to the account's config directory and drops
+// credential variables that a request's allowlist might name.
+func (l isolatedLauncher) Start(ctx context.Context, req workers.LaunchRequest) (workers.Process, error) {
+	var allow []string
+	for _, n := range req.EnvAllowlist {
+		if !credentialEnv(n) {
+			allow = append(allow, n)
+		}
+	}
+	req.EnvAllowlist = allow
 	if !slices.Equal(req.Args, probeArgs) {
-		return l.next.Start(ctx, req)
+		return l.next.Start(ctx, l.wrap(req))
 	}
 	version, _, err := l.run(ctx, req, []string{"--version"})
 	if err != nil {
@@ -43,6 +54,15 @@ func (l probeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (wo
 	return &bufferedProcess{stdout: combined, waitErr: statusErr}, nil
 }
 
+// wrap runs the CLI under env(1) so CLAUDE_CONFIG_DIR and HOME are fixed
+// regardless of the host environment. The directory is not a secret.
+func (l isolatedLauncher) wrap(req workers.LaunchRequest) workers.LaunchRequest {
+	args := []string{"CLAUDE_CONFIG_DIR=" + l.configDir, "HOME=" + l.configDir, req.Executable}
+	req.Args = append(args, req.Args...)
+	req.Executable = l.envPath
+	return req
+}
+
 func statusOrNull(b []byte) []byte {
 	if b = bytes.TrimSpace(b); json.Valid(b) {
 		return b
@@ -53,9 +73,9 @@ func statusOrNull(b []byte) []byte {
 // run executes one command to completion. A non-zero exit is returned as the
 // second value, not as a failure to launch: `auth status` exits 1 when logged
 // out but still prints its JSON.
-func (l probeLauncher) run(ctx context.Context, base workers.LaunchRequest, args []string) ([]byte, error, error) {
+func (l isolatedLauncher) run(ctx context.Context, base workers.LaunchRequest, args []string) ([]byte, error, error) {
 	base.Args = args
-	proc, err := l.next.Start(ctx, base)
+	proc, err := l.next.Start(ctx, l.wrap(base))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -117,11 +137,13 @@ type probeDoc struct {
 type authStatus struct {
 	LoggedIn *bool  `json:"loggedIn"`
 	Method   string `json:"authMethod"`
+	// ConfigDirectory is reported by Claude Code v2.1.268 and later.
+	ConfigDirectory string `json:"configDirectory"`
 }
 
 // parseProbe requires a version and a positive loggedIn. Anything else fails
 // closed as unauthenticated rather than guessing.
-func parseProbe(out headless.ProbeOutput) (headless.ProbeResult, error) {
+func parseProbe(out headless.ProbeOutput, configDir string) (headless.ProbeResult, error) {
 	fail := func(kind workers.ErrorKind, diagnostic string, cause error) (headless.ProbeResult, error) {
 		return headless.ProbeResult{}, &workers.Error{
 			Kind: kind, Provider: workers.ProviderClaudeCode, Transport: Transport, Diagnostic: diagnostic, Cause: cause,
@@ -141,6 +163,9 @@ func parseProbe(out headless.ProbeOutput) (headless.ProbeResult, error) {
 	}
 	if !*st.LoggedIn || st.Method == "none" {
 		return fail(workers.ErrAuthenticationRequired, "Claude Code is not logged in for the configured account", nil)
+	}
+	if filepath.Clean(st.ConfigDirectory) != configDir || st.ConfigDirectory == "" {
+		return fail(workers.ErrAuthenticationRequired, "Claude Code is not using the account's isolated config directory", nil)
 	}
 	return headless.ProbeResult{CLIVersion: version, Authentication: workers.Supported}, nil
 }
