@@ -477,12 +477,16 @@ func (m *Manager) buildCreate(spec ports.SandboxSpec) (client.ContainerCreateOpt
 	}
 
 	var dns []netip.Addr
+	var dnsSearch []string
 	var sysctls map[string]string
 	if spec.Network == ports.NetworkAllowlist {
 		// Docker's embedded resolver still answers for the proxy alias;
 		// pointing its upstream at the sandbox's own loopback refuses every
 		// other name, so DNS cannot be used to tunnel out.
 		dns = []netip.Addr{netip.MustParseAddr("127.0.0.1")}
+		// "." drops the host's search domains, so bare names like the proxy
+		// alias are looked up as given.
+		dnsSearch = []string{"."}
 		// No IPv6, so not even link-local addresses reach the host bridge.
 		sysctls = map[string]string{"net.ipv6.conf.all.disable_ipv6": "1", "net.ipv6.conf.default.disable_ipv6": "1"}
 	}
@@ -518,8 +522,9 @@ func (m *Manager) buildCreate(spec ports.SandboxSpec) (client.ContainerCreateOpt
 				"/tmp":    tmpfsOpts + ",mode=1777",
 				o.HomeDir: fmt.Sprintf("%s,mode=0700,uid=%d,gid=%d", tmpfsOpts, ug.uid, ug.gid),
 			},
-			DNS:     dns,
-			Sysctls: sysctls,
+			DNS:       dns,
+			DNSSearch: dnsSearch,
+			Sysctls:   sysctls,
 			Resources: container.Resources{
 				NanoCPUs:   int64(math.Round(limits.CPUs * 1e9)),
 				Memory:     memory,

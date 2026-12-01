@@ -253,7 +253,7 @@ func TestAllowlistSandboxGetsPrivateEgressNetwork(t *testing.T) {
 		}
 	}
 	h := create.HostConfig
-	if string(h.NetworkMode) != netName || !slices.Equal(h.DNS, []netip.Addr{netip.MustParseAddr("127.0.0.1")}) ||
+	if string(h.NetworkMode) != netName || !slices.Equal(h.DNS, []netip.Addr{netip.MustParseAddr("127.0.0.1")}) || !slices.Equal(h.DNSSearch, []string{"."}) ||
 		h.Sysctls["net.ipv6.conf.all.disable_ipv6"] != "1" {
 		t.Fatalf("sandbox host config: network=%q dns=%v sysctls=%v", h.NetworkMode, h.DNS, h.Sysctls)
 	}
