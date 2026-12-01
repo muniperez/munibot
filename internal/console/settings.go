@@ -21,17 +21,18 @@ var settingsTemplateFS embed.FS
 
 // SettingsStore reads and persists the effective instance configuration for a
 // workspace. The composition root supplies the implementation. Apply receives
-// a configuration already validated by [config.Config.Validate].
+// a configuration already validated by [config.Config.Validate], and must
+// write it only if revision still matches the stored revision, returning an
+// error matching [domain.ErrConflict] otherwise. A new revision is issued on
+// every successful write.
 type SettingsStore interface {
-	Config(ctx context.Context, ws domain.WorkspaceID) (config.Config, error)
-	Apply(ctx context.Context, ws domain.WorkspaceID, cfg config.Config) error
+	Config(ctx context.Context, ws domain.WorkspaceID) (cfg config.Config, revision string, err error)
+	Apply(ctx context.Context, ws domain.WorkspaceID, cfg config.Config, revision string) error
 }
 
 // SecretStatus describes a stored secret without revealing it.
 type SecretStatus struct {
 	Set bool
-	// Last4 is at most the last four characters of the value, or empty.
-	Last4 string
 }
 
 // SettingsSecrets is the write-only secret store API. Values are passed to
@@ -81,7 +82,8 @@ func (m *SettingsModule) RegisterRoutes(r *Router) {
 	r.HandleFunc("POST /settings/instance", act, m.edit(m.applyInstance))
 	r.HandleFunc("POST /settings/providers", act, m.edit(m.applyProviders))
 	r.HandleFunc("POST /settings/policy", act, m.edit(m.applyPolicy))
-	r.HandleFunc("POST /settings/projects", act, m.edit(m.applyProject))
+	r.HandleFunc("POST /settings/projects", act, m.edit(m.applyProjectCreate))
+	r.HandleFunc("POST /settings/projects/update", act, m.edit(m.applyProjectUpdate))
 	r.HandleFunc("POST /settings/projects/delete", act, m.edit(m.applyProjectDelete))
 	r.HandleFunc("POST /settings/secrets", act, m.setSecret)
 }
@@ -90,7 +92,6 @@ type settingsSecretRow struct {
 	Name   string
 	Ref    string
 	Set    bool
-	Last4  string
 	Status string
 }
 
@@ -110,6 +111,7 @@ type settingsProjectRow struct {
 
 type settingsView struct {
 	Saved     string
+	Revision  string
 	Error     string
 	Issues    []config.Issue
 	Hostname  string
@@ -130,20 +132,21 @@ type settingsView struct {
 
 func (m *SettingsModule) show(w http.ResponseWriter, r *http.Request) {
 	sess, _ := SessionFrom(r.Context())
-	cfg, err := m.store.Config(r.Context(), sess.WorkspaceID)
+	cfg, rev, err := m.store.Config(r.Context(), sess.WorkspaceID)
 	if err != nil {
 		m.fail(w, "load config", err)
 		return
 	}
-	v := m.view(r.Context(), sess.WorkspaceID, cfg)
+	v := m.view(r.Context(), sess.WorkspaceID, cfg, rev)
 	if s := r.URL.Query().Get("saved"); slices.Contains([]string{"instance", "providers", "policy", "projects", "secret"}, s) {
 		v.Saved = s
 	}
 	m.r.Render(w, r, http.StatusOK, "settings", v)
 }
 
-func (m *SettingsModule) view(ctx context.Context, ws domain.WorkspaceID, cfg config.Config) settingsView {
+func (m *SettingsModule) view(ctx context.Context, ws domain.WorkspaceID, cfg config.Config, rev string) settingsView {
 	v := settingsView{
+		Revision:  rev,
 		Hostname:  cfg.Tailscale.Hostname,
 		Timeout:   cfg.Sandbox.SessionTimeout.String(),
 		Discord:   cfg.Discord.Enabled,
@@ -179,7 +182,6 @@ func (m *SettingsModule) view(ctx context.Context, ws domain.WorkspaceID, cfg co
 				row.Status = "unknown"
 			} else if st.Set {
 				row.Set = true
-				row.Last4 = settingsLast4(st.Last4)
 			}
 		}
 		v.Secrets = append(v.Secrets, row)
@@ -212,14 +214,6 @@ func settingsRef(r config.SecretRef) string {
 	return ""
 }
 
-func settingsLast4(s string) string {
-	rs := []rune(s)
-	if len(rs) > 4 {
-		rs = rs[len(rs)-4:]
-	}
-	return string(rs)
-}
-
 // settingsMutation edits a copy of the configuration from a submitted form
 // and returns any field problems found while parsing.
 type settingsMutation func(cfg *config.Config, r *http.Request) []config.Issue
@@ -227,9 +221,17 @@ type settingsMutation func(cfg *config.Config, r *http.Request) []config.Issue
 func (m *SettingsModule) edit(mutate settingsMutation) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		sess, _ := SessionFrom(r.Context())
-		cur, err := m.store.Config(r.Context(), sess.WorkspaceID)
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+			return
+		}
+		cur, rev, err := m.store.Config(r.Context(), sess.WorkspaceID)
 		if err != nil {
 			m.fail(w, "load config", err)
+			return
+		}
+		if r.PostForm.Get("revision") != rev {
+			m.conflict(w, r, sess.WorkspaceID, cur, rev)
 			return
 		}
 		cand := settingsClone(cur)
@@ -245,17 +247,30 @@ func (m *SettingsModule) edit(mutate settingsMutation) http.HandlerFunc {
 			}
 		}
 		if len(issues) > 0 {
-			v := m.view(r.Context(), sess.WorkspaceID, cand)
+			v := m.view(r.Context(), sess.WorkspaceID, cand, rev)
 			v.Issues = issues
 			m.r.Render(w, r, http.StatusUnprocessableEntity, "settings", v)
 			return
 		}
-		if err := m.store.Apply(r.Context(), sess.WorkspaceID, cand); err != nil {
+		if err := m.store.Apply(r.Context(), sess.WorkspaceID, cand, rev); err != nil {
+			if errors.Is(err, domain.ErrConflict) {
+				if cur, rev, lerr := m.store.Config(r.Context(), sess.WorkspaceID); lerr == nil {
+					m.conflict(w, r, sess.WorkspaceID, cur, rev)
+					return
+				}
+			}
 			m.fail(w, "apply config", err)
 			return
 		}
 		http.Redirect(w, r, "/settings?saved="+settingsSection(r.URL.Path), http.StatusSeeOther)
 	}
+}
+
+// conflict shows the current settings with a stale-edit message; nothing is saved.
+func (m *SettingsModule) conflict(w http.ResponseWriter, r *http.Request, ws domain.WorkspaceID, cur config.Config, rev string) {
+	v := m.view(r.Context(), ws, cur, rev)
+	v.Issues = []config.Issue{{Path: "settings", Message: "settings changed since this page was loaded; review the current values below and submit again"}}
+	m.r.Render(w, r, http.StatusConflict, "settings", v)
 }
 
 func settingsSection(path string) string {
@@ -375,7 +390,7 @@ func (m *SettingsModule) applyPolicy(cfg *config.Config, r *http.Request) []conf
 	return nil
 }
 
-func (m *SettingsModule) applyProject(cfg *config.Config, r *http.Request) []config.Issue {
+func settingsProjectFromForm(r *http.Request) config.Project {
 	p := config.Project{
 		Name:            strings.TrimSpace(r.PostFormValue("name")),
 		Repo:            strings.TrimSpace(r.PostFormValue("repo")),
@@ -389,12 +404,27 @@ func (m *SettingsModule) applyProject(cfg *config.Config, r *http.Request) []con
 	if len(p.AllowedBranches) == 0 {
 		p.AllowedBranches = []string{p.BaseBranch}
 	}
-	orig := strings.TrimSpace(r.PostFormValue("original_name"))
-	if i := slices.IndexFunc(cfg.Projects, func(x config.Project) bool { return x.Name == orig }); orig != "" && i >= 0 {
-		cfg.Projects[i] = p
-	} else {
-		cfg.Projects = append(cfg.Projects, p)
+	return p
+}
+
+// applyProjectCreate adds a project and never replaces an existing one.
+func (m *SettingsModule) applyProjectCreate(cfg *config.Config, r *http.Request) []config.Issue {
+	p := settingsProjectFromForm(r)
+	if slices.ContainsFunc(cfg.Projects, func(x config.Project) bool { return x.Name == p.Name }) {
+		return []config.Issue{{Path: "projects", Message: "a project with that name already exists"}}
 	}
+	cfg.Projects = append(cfg.Projects, p)
+	return nil
+}
+
+// applyProjectUpdate edits an existing project, identified by original_name.
+func (m *SettingsModule) applyProjectUpdate(cfg *config.Config, r *http.Request) []config.Issue {
+	orig := r.PostFormValue("original_name")
+	i := slices.IndexFunc(cfg.Projects, func(x config.Project) bool { return x.Name == orig })
+	if i < 0 {
+		return []config.Issue{{Path: "projects", Message: "project not found; it may have been removed or renamed"}}
+	}
+	cfg.Projects[i] = settingsProjectFromForm(r)
 	return nil
 }
 
@@ -432,12 +462,12 @@ func (m *SettingsModule) setSecret(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/settings?saved=secret", http.StatusSeeOther)
 		return
 	}
-	cfg, err := m.store.Config(r.Context(), sess.WorkspaceID)
+	cfg, rev, err := m.store.Config(r.Context(), sess.WorkspaceID)
 	if err != nil {
 		m.fail(w, "load config", err)
 		return
 	}
-	v := m.view(r.Context(), sess.WorkspaceID, cfg)
+	v := m.view(r.Context(), sess.WorkspaceID, cfg, rev)
 	v.Issues = []config.Issue{{Path: "secret", Message: problem}}
 	m.r.Render(w, r, http.StatusUnprocessableEntity, "settings", v)
 }
