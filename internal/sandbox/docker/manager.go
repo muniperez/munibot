@@ -1,0 +1,181 @@
+package docker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"time"
+
+	cerrdefs "github.com/containerd/errdefs"
+	"github.com/google/uuid"
+	"github.com/moby/moby/client"
+
+	"github.com/muniperez/munibot/internal/domain"
+	"github.com/muniperez/munibot/internal/ports"
+)
+
+// Manager implements ports.SandboxManager on a Docker Engine.
+type Manager struct {
+	engine Engine
+	opts   Options
+	ids    uidGID
+}
+
+var _ ports.SandboxManager = (*Manager)(nil)
+
+// NewManager validates opts and returns a manager using engine.
+func NewManager(engine Engine, opts Options) (*Manager, error) {
+	if engine == nil {
+		return nil, fmt.Errorf("docker engine is required: %w", domain.ErrInvalid)
+	}
+	o, ids, err := opts.withDefaults()
+	if err != nil {
+		return nil, err
+	}
+	return &Manager{engine: engine, opts: o, ids: ids}, nil
+}
+
+func newSuffix() string { return uuid.NewString() }
+
+// CreateSandbox creates and starts a hardened container for spec. The image
+// must already be present; it is never pulled implicitly.
+func (m *Manager) CreateSandbox(ctx context.Context, spec ports.SandboxSpec) (ports.Sandbox, error) {
+	create, err := m.buildCreate(spec)
+	if err != nil {
+		return ports.Sandbox{}, err
+	}
+	res, err := m.engine.ContainerCreate(ctx, create)
+	if err != nil {
+		return ports.Sandbox{}, engineErr("create sandbox container", err)
+	}
+	log := m.opts.Logger.With("sandbox", res.ID, "workspace", spec.Owner.WorkspaceID.String(),
+		"job", spec.Owner.JobID.String(), "run", spec.Owner.RunID.String())
+	if _, err := m.engine.ContainerStart(ctx, res.ID, client.ContainerStartOptions{}); err != nil {
+		if _, rmErr := m.engine.ContainerRemove(context.WithoutCancel(ctx), res.ID, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true}); rmErr != nil {
+			log.Warn("remove sandbox after failed start", "error", rmErr)
+		}
+		return ports.Sandbox{}, engineErr("start sandbox container", err)
+	}
+	log.Info("sandbox started", "image", spec.Image, "network", create.HostConfig.NetworkMode, "provider", spec.Provider)
+	return ports.Sandbox{ID: res.ID, Owner: spec.Owner}, nil
+}
+
+// StopSandbox stops the container, killing it after grace, and returns once
+// the engine reports it is no longer running.
+func (m *Manager) StopSandbox(ctx context.Context, id string, grace time.Duration) error {
+	running, err := m.managedRunning(ctx, id)
+	if err != nil || !running {
+		return err
+	}
+	secs := max(0, int(math.Ceil(grace.Seconds())))
+	if _, err := m.engine.ContainerStop(ctx, id, client.ContainerStopOptions{Timeout: &secs}); err != nil && !cerrdefs.IsNotFound(err) {
+		return engineErr("stop sandbox container", err)
+	}
+	for {
+		running, err := m.managedRunning(ctx, id)
+		if errors.Is(err, domain.ErrNotFound) {
+			return nil
+		}
+		if err != nil || !running {
+			if err == nil {
+				m.opts.Logger.Info("sandbox stopped", "sandbox", id)
+			}
+			return err
+		}
+		if err := m.kill(ctx, id); err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("confirm sandbox stop: %w", ctx.Err())
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// RemoveSandbox force-removes the container and its anonymous volumes.
+// Removing a missing sandbox is a no-op.
+func (m *Manager) RemoveSandbox(ctx context.Context, id string) error {
+	if _, err := m.managedRunning(ctx, id); err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	if _, err := m.engine.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true}); err != nil && !cerrdefs.IsNotFound(err) {
+		return engineErr("remove sandbox container", err)
+	}
+	m.opts.Logger.Info("sandbox removed", "sandbox", id)
+	return nil
+}
+
+// ListSandboxes lists this instance's attributed containers, running or
+// not. Containers with malformed attribution labels are skipped and logged.
+func (m *Manager) ListSandboxes(ctx context.Context) ([]ports.Sandbox, error) {
+	filters := make(client.Filters).
+		Add("label", LabelManaged+"=true", LabelInstance+"="+m.opts.Instance)
+	res, err := m.engine.ContainerList(ctx, client.ContainerListOptions{All: true, Filters: filters})
+	if err != nil {
+		return nil, engineErr("list sandbox containers", err)
+	}
+	out := make([]ports.Sandbox, 0, len(res.Items))
+	for _, c := range res.Items {
+		if !m.ours(c.Labels) {
+			continue
+		}
+		owner, ok := ownerFromLabels(c.Labels)
+		if !ok {
+			m.opts.Logger.Warn("skipping sandbox with malformed attribution labels", "sandbox", c.ID)
+			continue
+		}
+		out = append(out, ports.Sandbox{ID: c.ID, Owner: owner})
+	}
+	return out, nil
+}
+
+func (m *Manager) ours(labels map[string]string) bool {
+	return labels[LabelManaged] == "true" && labels[LabelInstance] == m.opts.Instance
+}
+
+// managedRunning inspects id, refusing containers this instance does not
+// manage so callers cannot act on arbitrary containers by ID.
+func (m *Manager) managedRunning(ctx context.Context, id string) (bool, error) {
+	if id == "" {
+		return false, fmt.Errorf("sandbox ID is required: %w", domain.ErrInvalid)
+	}
+	res, err := m.engine.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+	if err != nil {
+		return false, engineErr("inspect sandbox container", err)
+	}
+	if res.Container.Config == nil || !m.ours(res.Container.Config.Labels) {
+		return false, fmt.Errorf("container is not a sandbox managed by this instance: %w", domain.ErrNotFound)
+	}
+	return res.Container.State != nil && res.Container.State.Running, nil
+}
+
+func (m *Manager) kill(ctx context.Context, id string) error {
+	_, err := m.engine.ContainerKill(ctx, id, client.ContainerKillOptions{Signal: "KILL"})
+	if err != nil && !cerrdefs.IsNotFound(err) && !cerrdefs.IsConflict(err) {
+		return engineErr("kill sandbox container", err)
+	}
+	return nil
+}
+
+// engineErr maps Docker errors to domain error kinds, wrapping the cause.
+func engineErr(op string, err error) error {
+	switch {
+	case cerrdefs.IsNotFound(err):
+		return domain.Permanent(domain.KindNotFound, "sandbox_not_found", op, err)
+	case cerrdefs.IsConflict(err):
+		return domain.Permanent(domain.KindConflict, "sandbox_conflict", op, err)
+	case cerrdefs.IsInvalidArgument(err):
+		return domain.Permanent(domain.KindInvalid, "sandbox_invalid", op, err)
+	case cerrdefs.IsPermissionDenied(err):
+		return domain.Permanent(domain.KindPermissionDenied, "sandbox_denied", op, err)
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("%s: %w", op, err)
+	default:
+		return domain.Transient(domain.KindUnavailable, "docker_unavailable", op, err)
+	}
+}
