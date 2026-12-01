@@ -70,17 +70,31 @@ const (
 	GateRevise  GateDecision = "revise"
 )
 
-// Gate is an open approval gate. A plan gate binds its one-use token to
-// PlanRevision. A publish gate binds it to (PlanRevision, ValidatedHeadSHA,
-// RepositoryID, BaseRef). Changing a bound input invalidates the gate.
-type Gate struct {
-	Kind             GateKind
-	Token            string
+// GateBinding is the candidate a gate decision applies to. A plan gate
+// binds only PlanRevision; a publish gate binds all four fields.
+type GateBinding struct {
 	PlanRevision     int
 	ValidatedHeadSHA string
 	RepositoryID     int64
 	BaseRef          string
-	OpenedAt         time.Time
+}
+
+// Matches reports whether b binds the same candidate as cur for a gate of
+// kind k.
+func (b GateBinding) Matches(k GateKind, cur GateBinding) bool {
+	if k == GatePlan {
+		return b.PlanRevision > 0 && b.PlanRevision == cur.PlanRevision
+	}
+	return b.PlanRevision > 0 && b.ValidatedHeadSHA != "" && b.RepositoryID != 0 && b.BaseRef != "" && b == cur
+}
+
+// Gate is an open approval gate. Its one-use token is bound to Binding;
+// changing a bound input on the job invalidates the gate.
+type Gate struct {
+	Kind  GateKind
+	Token string
+	GateBinding
+	OpenedAt time.Time
 	// ExpiresAt is zero when the gate does not expire.
 	ExpiresAt time.Time
 }

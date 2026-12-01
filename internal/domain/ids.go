@@ -113,6 +113,8 @@ type (
 	quotaKind       struct{}
 	usageKind       struct{}
 	chatMessageKind struct{}
+	receiptKind     struct{}
+	codeKind        struct{}
 )
 
 func (userKind) kindName() string        { return "UserID" }
@@ -129,6 +131,8 @@ func (deliveryKind) kindName() string    { return "DeliveryID" }
 func (quotaKind) kindName() string       { return "QuotaRecordID" }
 func (usageKind) kindName() string       { return "UsageObservationID" }
 func (chatMessageKind) kindName() string { return "ChatMessageID" }
+func (receiptKind) kindName() string     { return "ReceiptID" }
+func (codeKind) kindName() string        { return "OneTimeCodeID" }
 
 // Entity identifiers.
 type (
@@ -146,4 +150,6 @@ type (
 	QuotaRecordID      = ID[quotaKind]
 	UsageObservationID = ID[usageKind]
 	ChatMessageID      = ID[chatMessageKind]
+	ReceiptID          = ID[receiptKind]
+	OneTimeCodeID      = ID[codeKind]
 )

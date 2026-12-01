@@ -57,6 +57,8 @@ type state struct {
 	leases       map[domain.LeaseKey]domain.Lease
 	leaseSeq     int64
 	slots        map[domain.RunID]ports.SlotRequest
+	receipts     map[domain.ReceiptID]domain.Receipt
+	codes        map[domain.OneTimeCodeID]domain.OneTimeCode
 	wakeups      []ports.Wakeup
 }
 
@@ -80,11 +82,14 @@ func newState() *state {
 		chat:         map[memberKey][]domain.ChatMessage{},
 		leases:       map[domain.LeaseKey]domain.Lease{},
 		slots:        map[domain.RunID]ports.SlotRequest{},
+		receipts:     map[domain.ReceiptID]domain.Receipt{},
+		codes:        map[domain.OneTimeCodeID]domain.OneTimeCode{},
 	}
 }
 
-// clone copies the maps. Slices stored in maps are never mutated in place
-// (writers copy before modifying), so sharing them with the snapshot is safe.
+// clone copies the maps. Stored values are deep-copied on ingress and
+// egress, and slices stored in maps are never mutated in place (writers copy
+// before modifying), so sharing them with the snapshot is safe.
 func (s *state) clone() *state {
 	c := *s
 	c.users = maps.Clone(s.users)
@@ -107,14 +112,18 @@ func (s *state) clone() *state {
 	c.chat = maps.Clone(s.chat)
 	c.leases = maps.Clone(s.leases)
 	c.slots = maps.Clone(s.slots)
+	c.receipts = maps.Clone(s.receipts)
+	c.codes = maps.Clone(s.codes)
 	c.wakeups = slices.Clip(s.wakeups)
 	return &c
 }
 
 type txKey struct{}
 
-// Store is an in-memory implementation of [ports.Store] and [ports.Queue].
-// It is safe for concurrent use; transactions are serialized.
+// Store is an in-memory implementation of [ports.Store] and [ports.Queue];
+// [Store.Recovery] returns its [ports.RecoveryScanner]. It is safe for
+// concurrent use; transactions are serialized. Records are deep-copied in
+// and out, so callers never alias stored state.
 type Store struct {
 	mu    sync.Mutex
 	st    *state
@@ -188,6 +197,29 @@ func (s *Store) Quota() ports.QuotaRepository              { return s }
 func (s *Store) Chat() ports.ChatRepository                { return s }
 func (s *Store) Leases() ports.LeaseRepository             { return s }
 func (s *Store) Capacity() ports.CapacityRepository        { return s }
+func (s *Store) Receipts() ports.ReceiptRepository         { return s }
+func (s *Store) Codes() ports.CodeRepository               { return s }
+
+// Recovery returns the privileged cross-workspace scanner.
+func (s *Store) Recovery() ports.RecoveryScanner { return recovery{s} }
+
+type recovery struct{ s *Store }
+
+// checkFence verifies f names an unexpired lease in ws holding f.Token. A
+// zero fence passes only when !required.
+func (s *Store) checkFence(st *state, ws domain.WorkspaceID, f domain.Fence, required bool) error {
+	if f.IsZero() {
+		if required {
+			return domain.Permanent(domain.KindInvalid, "fence_required", "write requires a lease fence", nil)
+		}
+		return nil
+	}
+	l, ok := st.leases[f.Key]
+	if !ok || f.Key.WorkspaceID != ws || l.Token != f.Token || !s.clock.Now().Before(l.ExpiresAt) {
+		return conflict("lease_lost")
+	}
+	return nil
+}
 
 func notFound() error {
 	return domain.Permanent(domain.KindNotFound, "not_found", "not found", nil)
@@ -463,6 +495,9 @@ func (s *Store) CreateProject(ctx context.Context, p domain.Project) error {
 
 func cloneProject(p domain.Project) domain.Project {
 	p.Checks = slices.Clone(p.Checks)
+	for i := range p.Checks {
+		p.Checks[i].Argv = slices.Clone(p.Checks[i].Argv)
+	}
 	p.ProtectedPathOptIns = slices.Clone(p.ProtectedPathOptIns)
 	p.ExtraProtectedPaths = slices.Clone(p.ExtraProtectedPaths)
 	return p
@@ -532,15 +567,15 @@ func (s *Store) CreateRequest(ctx context.Context, r domain.Request) (stored dom
 		}
 		for _, q := range st.requests {
 			if q.WorkspaceID == r.WorkspaceID && q.Source.Source == r.Source.Source && q.Source.Key == r.Source.Key {
-				stored = q
+				stored = cloneRequest(q)
 				return nil
 			}
 		}
 		if _, ok := st.requests[r.ID]; ok {
 			return conflict("duplicate_request")
 		}
-		st.requests[r.ID] = r
-		stored, created = r, true
+		st.requests[r.ID] = cloneRequest(r)
+		stored, created = cloneRequest(r), true
 		return nil
 	})
 	return stored, created, err
@@ -553,7 +588,7 @@ func (s *Store) GetRequest(ctx context.Context, ws domain.WorkspaceID, id domain
 		if !ok || q.WorkspaceID != ws {
 			return notFound()
 		}
-		r = q
+		r = cloneRequest(q)
 		return nil
 	})
 	return r, err
@@ -564,7 +599,7 @@ func (s *Store) RequestBySource(ctx context.Context, ws domain.WorkspaceID, sour
 	err = s.do(ctx, func(st *state) error {
 		for _, q := range st.requests {
 			if q.WorkspaceID == ws && q.Source.Source == source && q.Source.Key == key {
-				r = q
+				r = cloneRequest(q)
 				return nil
 			}
 		}
@@ -573,7 +608,58 @@ func (s *Store) RequestBySource(ctx context.Context, ws domain.WorkspaceID, sour
 	return r, err
 }
 
+func cloneRequest(r domain.Request) domain.Request {
+	r.Issue = clonePtr(r.Issue)
+	r.Snapshot = clonePtr(r.Snapshot)
+	return r
+}
+
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneEvent(e domain.JobEvent) domain.JobEvent {
+	e.Cancellation = clonePtr(e.Cancellation)
+	return e
+}
+
+func cloneTask(t domain.PlanTask) domain.PlanTask {
+	t.OwnedPaths = slices.Clone(t.OwnedPaths)
+	t.DependsOn = slices.Clone(t.DependsOn)
+	t.Acceptance = slices.Clone(t.Acceptance)
+	return t
+}
+
+func clonePlan(p domain.Plan) domain.Plan {
+	p.Document.Acceptance = slices.Clone(p.Document.Acceptance)
+	p.Document.Subtasks = slices.Clone(p.Document.Subtasks)
+	for i := range p.Document.Subtasks {
+		p.Document.Subtasks[i] = cloneTask(p.Document.Subtasks[i])
+	}
+	return p
+}
+
+func cloneSubtask(t domain.Subtask) domain.Subtask {
+	t.Spec = cloneTask(t.Spec)
+	return t
+}
+
+func cloneWorkerEvent(e domain.WorkerEvent) domain.WorkerEvent {
+	e.Attributes = maps.Clone(e.Attributes)
+	return e
+}
+
+func cloneArtifact(a domain.Artifact) domain.Artifact {
+	a.Attributes = maps.Clone(a.Attributes)
+	return a
+}
+
 func cloneJob(j domain.Job) domain.Job {
+	j.ApprovedPublish = clonePtr(j.ApprovedPublish)
 	if j.Gate != nil {
 		g := *j.Gate
 		j.Gate = &g
@@ -600,7 +686,7 @@ func appendJobEvents(st *state, j domain.Job, events []domain.JobEvent) error {
 			return conflict("stale_event_seq")
 		}
 		last = e.Seq
-		next = append(next, e)
+		next = append(next, cloneEvent(e))
 	}
 	st.jobEvents[j.ID] = next
 	return nil
@@ -678,11 +764,14 @@ func (s *Store) ListJobs(ctx context.Context, ws domain.WorkspaceID, f ports.Job
 }
 
 // UpdateJob implements [ports.JobRepository].
-func (s *Store) UpdateJob(ctx context.Context, j domain.Job, expectedVersion int64, events ...domain.JobEvent) error {
+func (s *Store) UpdateJob(ctx context.Context, j domain.Job, expectedVersion int64, fence domain.Fence, events ...domain.JobEvent) error {
 	return s.do(ctx, func(st *state) error {
 		q, ok := st.jobs[j.ID]
 		if !ok || q.WorkspaceID != j.WorkspaceID {
 			return notFound()
+		}
+		if err := s.checkFence(st, j.WorkspaceID, fence, false); err != nil {
+			return err
 		}
 		if q.Version != expectedVersion {
 			return conflict("version_conflict")
@@ -710,7 +799,7 @@ func (s *Store) ListJobEvents(ctx context.Context, ws domain.WorkspaceID, id dom
 		}
 		for _, e := range st.jobEvents[id] {
 			if e.Seq > afterSeq {
-				out = append(out, e)
+				out = append(out, cloneEvent(e))
 			}
 		}
 		return nil
@@ -737,9 +826,9 @@ func (s *Store) NonterminalJobForIssue(ctx context.Context, ws domain.WorkspaceI
 	return j, err
 }
 
-// ScanNonterminalJobs implements [ports.JobRepository].
-func (s *Store) ScanNonterminalJobs(ctx context.Context, after domain.JobID, limit int) (out []domain.Job, err error) {
-	err = s.do(ctx, func(st *state) error {
+// ScanNonterminalJobs implements [ports.RecoveryScanner].
+func (r recovery) ScanNonterminalJobs(ctx context.Context, after domain.JobID, limit int) (out []domain.Job, err error) {
+	err = r.s.do(ctx, func(st *state) error {
 		for _, j := range st.jobs {
 			if !j.State.Terminal() && idLess(after, j.ID) {
 				out = append(out, cloneJob(j))
@@ -770,7 +859,7 @@ func (s *Store) CreatePlan(ctx context.Context, p domain.Plan) error {
 		if _, ok := st.plans[k]; ok {
 			return conflict("duplicate_plan_revision")
 		}
-		st.plans[k] = p
+		st.plans[k] = clonePlan(p)
 		return nil
 	})
 }
@@ -782,7 +871,7 @@ func (s *Store) GetPlan(ctx context.Context, ws domain.WorkspaceID, job domain.J
 		if !ok || q.WorkspaceID != ws {
 			return notFound()
 		}
-		p = q
+		p = clonePlan(q)
 		return nil
 	})
 	return p, err
@@ -800,6 +889,7 @@ func (s *Store) LatestPlan(ctx context.Context, ws domain.WorkspaceID, job domai
 		if !found {
 			return notFound()
 		}
+		p = clonePlan(p)
 		return nil
 	})
 	return p, err
@@ -830,7 +920,7 @@ func (s *Store) CreateSubtasks(ctx context.Context, tasks ...domain.Subtask) err
 			}
 		}
 		for _, t := range tasks {
-			st.subtasks[t.ID] = t
+			st.subtasks[t.ID] = cloneSubtask(t)
 		}
 		return nil
 	})
@@ -843,7 +933,7 @@ func (s *Store) GetSubtask(ctx context.Context, ws domain.WorkspaceID, id domain
 		if !ok || q.WorkspaceID != ws {
 			return notFound()
 		}
-		t = q
+		t = cloneSubtask(q)
 		return nil
 	})
 	return t, err
@@ -854,7 +944,7 @@ func (s *Store) ListSubtasks(ctx context.Context, ws domain.WorkspaceID, job dom
 	err = s.do(ctx, func(st *state) error {
 		for _, t := range st.subtasks {
 			if t.WorkspaceID == ws && t.JobID == job {
-				out = append(out, t)
+				out = append(out, cloneSubtask(t))
 			}
 		}
 		sort.Slice(out, func(i, k int) bool { return out[i].Key < out[k].Key })
@@ -864,16 +954,19 @@ func (s *Store) ListSubtasks(ctx context.Context, ws domain.WorkspaceID, job dom
 }
 
 // UpdateSubtask implements [ports.SubtaskRepository].
-func (s *Store) UpdateSubtask(ctx context.Context, t domain.Subtask, expectedVersion int64) error {
+func (s *Store) UpdateSubtask(ctx context.Context, t domain.Subtask, expectedVersion int64, fence domain.Fence) error {
 	return s.do(ctx, func(st *state) error {
 		q, ok := st.subtasks[t.ID]
 		if !ok || q.WorkspaceID != t.WorkspaceID {
 			return notFound()
 		}
+		if err := s.checkFence(st, t.WorkspaceID, fence, true); err != nil {
+			return err
+		}
 		if q.Version != expectedVersion {
 			return conflict("version_conflict")
 		}
-		st.subtasks[t.ID] = t
+		st.subtasks[t.ID] = cloneSubtask(t)
 		return nil
 	})
 }
@@ -920,11 +1013,14 @@ func (s *Store) ListRuns(ctx context.Context, ws domain.WorkspaceID, job domain.
 }
 
 // UpdateRun implements [ports.RunRepository].
-func (s *Store) UpdateRun(ctx context.Context, r domain.Run, expectedVersion int64) error {
+func (s *Store) UpdateRun(ctx context.Context, r domain.Run, expectedVersion int64, fence domain.Fence) error {
 	return s.do(ctx, func(st *state) error {
 		q, ok := st.runs[r.ID]
 		if !ok || q.WorkspaceID != r.WorkspaceID {
 			return notFound()
+		}
+		if err := s.checkFence(st, r.WorkspaceID, fence, true); err != nil {
+			return err
 		}
 		if q.Version != expectedVersion {
 			return conflict("version_conflict")
@@ -934,9 +1030,9 @@ func (s *Store) UpdateRun(ctx context.Context, r domain.Run, expectedVersion int
 	})
 }
 
-// ScanActiveRuns implements [ports.RunRepository].
-func (s *Store) ScanActiveRuns(ctx context.Context, after domain.RunID, limit int) (out []domain.Run, err error) {
-	err = s.do(ctx, func(st *state) error {
+// ScanActiveRuns implements [ports.RecoveryScanner].
+func (r recovery) ScanActiveRuns(ctx context.Context, after domain.RunID, limit int) (out []domain.Run, err error) {
+	err = r.s.do(ctx, func(st *state) error {
 		for _, r := range st.runs {
 			if !r.Status.Terminal() && idLess(after, r.ID) {
 				out = append(out, r)
@@ -963,7 +1059,7 @@ func (s *Store) AppendWorkerEvents(ctx context.Context, events ...domain.WorkerE
 			if slices.ContainsFunc(cur, func(x domain.WorkerEvent) bool { return x.Seq == e.Seq }) {
 				continue
 			}
-			next := append(slices.Clone(cur), e)
+			next := append(slices.Clone(cur), cloneWorkerEvent(e))
 			sort.Slice(next, func(i, k int) bool { return next[i].Seq < next[k].Seq })
 			st.workerEvents[e.RunID] = next
 		}
@@ -980,7 +1076,7 @@ func (s *Store) ListWorkerEvents(ctx context.Context, ws domain.WorkspaceID, run
 		}
 		for _, e := range st.workerEvents[run] {
 			if e.Seq > afterSeq {
-				out = append(out, e)
+				out = append(out, cloneWorkerEvent(e))
 				if limit > 0 && len(out) == limit {
 					break
 				}
@@ -997,7 +1093,7 @@ func (s *Store) CreateArtifact(ctx context.Context, a domain.Artifact) error {
 		if err := checkOwned(a.Ownership, a.ID); err != nil {
 			return err
 		}
-		st.artifacts = append(st.artifacts, a)
+		st.artifacts = append(st.artifacts, cloneArtifact(a))
 		return nil
 	})
 }
@@ -1007,7 +1103,7 @@ func (s *Store) ListArtifacts(ctx context.Context, ws domain.WorkspaceID, job do
 	err = s.do(ctx, func(st *state) error {
 		for _, a := range st.artifacts {
 			if a.WorkspaceID == ws && a.JobID == job {
-				out = append(out, a)
+				out = append(out, cloneArtifact(a))
 			}
 		}
 		return nil
@@ -1063,11 +1159,14 @@ func (s *Store) ListDeliveries(ctx context.Context, ws domain.WorkspaceID, job d
 }
 
 // UpdateDelivery implements [ports.DeliveryRepository].
-func (s *Store) UpdateDelivery(ctx context.Context, d domain.Delivery, expectedVersion int64) error {
+func (s *Store) UpdateDelivery(ctx context.Context, d domain.Delivery, expectedVersion int64, fence domain.Fence) error {
 	return s.do(ctx, func(st *state) error {
 		q, ok := st.deliveries[d.ID]
 		if !ok || q.WorkspaceID != d.WorkspaceID {
 			return notFound()
+		}
+		if err := s.checkFence(st, d.WorkspaceID, fence, true); err != nil {
+			return err
 		}
 		if q.Version != expectedVersion {
 			return conflict("version_conflict")
@@ -1077,9 +1176,9 @@ func (s *Store) UpdateDelivery(ctx context.Context, d domain.Delivery, expectedV
 	})
 }
 
-// ScanUnconfirmedDeliveries implements [ports.DeliveryRepository].
-func (s *Store) ScanUnconfirmedDeliveries(ctx context.Context, after domain.DeliveryID, limit int) (out []domain.Delivery, err error) {
-	err = s.do(ctx, func(st *state) error {
+// ScanUnconfirmedDeliveries implements [ports.RecoveryScanner].
+func (r recovery) ScanUnconfirmedDeliveries(ctx context.Context, after domain.DeliveryID, limit int) (out []domain.Delivery, err error) {
+	err = r.s.do(ctx, func(st *state) error {
 		for _, d := range st.deliveries {
 			if d.Status != domain.DeliveryConfirmed && idLess(after, d.ID) {
 				out = append(out, d)
@@ -1169,6 +1268,9 @@ func (s *Store) AppendChatMessage(ctx context.Context, m domain.ChatMessage) (st
 		if err := checkOwned(m.Ownership, m.ID); err != nil {
 			return err
 		}
+		if m.Role == domain.ChatUser && (!m.Route.Private || m.Route.Destination == "") {
+			return domain.Permanent(domain.KindInvalid, "reply_route_not_private", "user turns require a private reply route", nil)
+		}
 		k := memberKey{m.WorkspaceID, m.OwnerID}
 		cur := st.chat[k]
 		if m.Role == domain.ChatUser && m.Source.Key != "" {
@@ -1240,14 +1342,17 @@ func (s *Store) UpdateChatMessage(ctx context.Context, m domain.ChatMessage) err
 }
 
 // AcquireLease implements [ports.LeaseRepository].
-func (s *Store) AcquireLease(ctx context.Context, key domain.LeaseKey, owner string, ttl time.Duration) (l domain.Lease, err error) {
+func (s *Store) AcquireLease(ctx context.Context, key domain.LeaseKey, owner domain.UserID, holder string, ttl time.Duration) (l domain.Lease, err error) {
 	err = s.do(ctx, func(st *state) error {
+		if key.WorkspaceID.IsZero() || owner.IsZero() || holder == "" || ttl <= 0 {
+			return domain.Permanent(domain.KindInvalid, "lease_incomplete", "lease requires workspace, owner, holder, and ttl", nil)
+		}
 		now := s.clock.Now()
 		if cur, ok := st.leases[key]; ok && now.Before(cur.ExpiresAt) {
 			return conflict("lease_held")
 		}
 		st.leaseSeq++
-		l = domain.Lease{Key: key, Owner: owner, Token: st.leaseSeq, ExpiresAt: now.Add(ttl)}
+		l = domain.Lease{Key: key, OwnerID: owner, Holder: holder, Token: st.leaseSeq, ExpiresAt: now.Add(ttl)}
 		st.leases[key] = l
 		return nil
 	})
@@ -1280,10 +1385,10 @@ func (s *Store) ReleaseLease(ctx context.Context, key domain.LeaseKey, token int
 	})
 }
 
-// ScanExpiredLeases implements [ports.LeaseRepository].
-func (s *Store) ScanExpiredLeases(ctx context.Context, limit int) (out []domain.Lease, err error) {
-	err = s.do(ctx, func(st *state) error {
-		now := s.clock.Now()
+// ScanExpiredLeases implements [ports.RecoveryScanner].
+func (r recovery) ScanExpiredLeases(ctx context.Context, limit int) (out []domain.Lease, err error) {
+	err = r.s.do(ctx, func(st *state) error {
+		now := r.s.clock.Now()
 		for _, l := range st.leases {
 			if !now.Before(l.ExpiresAt) {
 				out = append(out, l)
@@ -1349,6 +1454,9 @@ func (s *Store) Enqueue(ctx context.Context, w ...ports.Wakeup) error {
 			if x.Kind == "" || x.TargetID == "" {
 				return domain.Permanent(domain.KindInvalid, "wakeup_incomplete", "wake-up requires kind and target", nil)
 			}
+			if x.WorkspaceID.IsZero() || (x.Kind == ports.WakeChatTurn && x.OwnerID.IsZero()) {
+				return domain.Permanent(domain.KindInvalid, "wakeup_incomplete", "wake-up requires workspace (and owner for chat turns)", nil)
+			}
 			if x.UniqueKey != "" && slices.ContainsFunc(st.wakeups, func(y ports.Wakeup) bool { return y.UniqueKey == x.UniqueKey }) {
 				continue
 			}
@@ -1372,4 +1480,92 @@ func (s *Store) TakeWakeups() []ports.Wakeup {
 	w := s.st.wakeups
 	s.st.wakeups = nil
 	return w
+}
+
+// RecordReceipt implements [ports.ReceiptRepository].
+func (s *Store) RecordReceipt(ctx context.Context, r domain.Receipt) (stored domain.Receipt, created bool, err error) {
+	err = s.do(ctx, func(st *state) error {
+		if err := r.Validate(); err != nil {
+			return err
+		}
+		for _, q := range st.receipts {
+			if q.WorkspaceID == r.WorkspaceID && q.Source.Source == r.Source.Source && q.Source.Key == r.Source.Key {
+				stored = q
+				return nil
+			}
+		}
+		if _, ok := st.receipts[r.ID]; ok {
+			return conflict("duplicate_receipt")
+		}
+		st.receipts[r.ID] = r
+		stored, created = r, true
+		return nil
+	})
+	return stored, created, err
+}
+
+// ReceiptBySource implements [ports.ReceiptRepository].
+func (s *Store) ReceiptBySource(ctx context.Context, ws domain.WorkspaceID, source domain.Source, key string) (r domain.Receipt, err error) {
+	err = s.do(ctx, func(st *state) error {
+		for _, q := range st.receipts {
+			if q.WorkspaceID == ws && q.Source.Source == source && q.Source.Key == key {
+				r = q
+				return nil
+			}
+		}
+		return notFound()
+	})
+	return r, err
+}
+
+// CreateCode implements [ports.CodeRepository].
+func (s *Store) CreateCode(ctx context.Context, c domain.OneTimeCode) error {
+	return s.do(ctx, func(st *state) error {
+		if err := c.Validate(); err != nil {
+			return err
+		}
+		if _, ok := st.codes[c.ID]; ok {
+			return conflict("duplicate_code")
+		}
+		for _, q := range st.codes {
+			if q.Hash == c.Hash {
+				return conflict("duplicate_code")
+			}
+		}
+		st.codes[c.ID] = c
+		return nil
+	})
+}
+
+// ConsumeCode implements [ports.CodeRepository].
+func (s *Store) ConsumeCode(ctx context.Context, purpose domain.CodePurpose, hash domain.CodeHash) (c domain.OneTimeCode, err error) {
+	err = s.do(ctx, func(st *state) error {
+		now := s.clock.Now()
+		for id, q := range st.codes {
+			if q.Hash == hash && q.Purpose == purpose && q.Usable(now) {
+				q.ConsumedAt = now
+				st.codes[id] = q
+				c = q
+				return nil
+			}
+		}
+		return notFound()
+	})
+	return c, err
+}
+
+// RevokeCodes implements [ports.CodeRepository].
+func (s *Store) RevokeCodes(ctx context.Context, purpose domain.CodePurpose, owner domain.UserID) (n int, err error) {
+	err = s.do(ctx, func(st *state) error {
+		now := s.clock.Now()
+		for id, q := range st.codes {
+			if q.Purpose == purpose && q.OwnerID == owner && q.Usable(now) {
+				q.ConsumedAt = now
+				st.codes[id] = q
+				n++
+			}
+		}
+		return nil
+	})
+	return n, err
 }

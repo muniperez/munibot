@@ -31,6 +31,10 @@ const (
 type Wakeup struct {
 	Kind        WakeupKind
 	WorkspaceID domain.WorkspaceID
+	// OwnerID is the owner of the target, copied by trusted code from the
+	// stored record. It is required for WakeChatTurn, whose target is only
+	// readable within (WorkspaceID, OwnerID).
+	OwnerID domain.UserID
 	// TargetID is the referenced record (job, delivery, chat message).
 	TargetID string
 	// RunAt is the earliest delivery time; zero means now.
@@ -69,11 +73,12 @@ type JobNotification struct {
 	Links    []Link
 }
 
-// ChatReply is an assistant reply for the owner's private destination.
+// ChatReply is an assistant reply. Adapters deliver it only to Route, the
+// private destination verified and persisted when the user turn was
+// admitted; never to the turn's (possibly shared) source location.
 type ChatReply struct {
 	Message domain.ChatMessage
-	// Source is the user message's source, used to route the reply.
-	Source domain.SourceRef
+	Route   domain.ReplyRoute
 }
 
 // Notifier delivers notifications to a channel. Delivery failures are

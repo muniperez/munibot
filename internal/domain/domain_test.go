@@ -62,15 +62,26 @@ func TestErrors(t *testing.T) {
 	}
 }
 
-func newJob(t *testing.T, p domain.ApprovalPolicy, timeout time.Duration) domain.Job {
-	t.Helper()
+func testRequest() (domain.Request, domain.Actor) {
 	ws, owner := id[domain.WorkspaceID](1), id[domain.UserID](2)
 	req := domain.Request{
 		ID: id[domain.RequestID](3), Ownership: domain.Ownership{WorkspaceID: ws, OwnerID: owner},
 		ProjectID: id[domain.ProjectID](4), Source: domain.SourceRef{Source: domain.SourceDiscord, Key: "m1"},
 	}
-	j, err := domain.NewJob(id[domain.JobID](5), req, domain.Actor{UserID: owner, WorkspaceID: ws},
-		domain.PolicySnapshot{Approval: p, GateTimeout: timeout}, "main", t0)
+	return req, domain.Actor{UserID: owner, WorkspaceID: ws}
+}
+
+func testProject(req domain.Request, p domain.ApprovalPolicy, timeout time.Duration) domain.Project {
+	return domain.Project{
+		ID: req.ProjectID, Ownership: req.Ownership, Repository: domain.Repository{ID: 9, Owner: "o", Name: "r"},
+		BaseRef: "main", Policy: domain.PolicySnapshot{Approval: p, GateTimeout: timeout},
+	}
+}
+
+func newJob(t *testing.T, p domain.ApprovalPolicy, timeout time.Duration) domain.Job {
+	t.Helper()
+	req, actor := testRequest()
+	j, err := domain.NewJob(id[domain.JobID](5), req, actor, testProject(req, p, timeout), t0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +95,25 @@ func step(t *testing.T, j *domain.Job, to domain.JobState) {
 	}
 }
 
+func wantCode(t *testing.T, err error, code string) {
+	t.Helper()
+	if domain.CodeOf(err) != code {
+		t.Fatalf("err = %v (code %q), want code %q", err, domain.CodeOf(err), code)
+	}
+}
+
+// planned returns a job in planning with plan revision 1.
+func planned(t *testing.T, p domain.ApprovalPolicy, timeout time.Duration) domain.Job {
+	t.Helper()
+	j := newJob(t, p, timeout)
+	step(t, &j, domain.JobQueued)
+	step(t, &j, domain.JobPlanning)
+	j.PlanRevision = 1
+	return j
+}
+
 func TestJobPolicyGates(t *testing.T) {
+	approver := id[domain.UserID](2)
 	cases := []struct {
 		policy            domain.ApprovalPolicy
 		planGate, pubGate bool
@@ -95,54 +124,117 @@ func TestJobPolicyGates(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(string(c.policy), func(t *testing.T) {
-			j := newJob(t, c.policy, 0)
-			step(t, &j, domain.JobQueued)
-			step(t, &j, domain.JobPlanning)
+			j := planned(t, c.policy, 0)
 			if c.planGate {
 				if j.NextAfterPlanning() != domain.JobAwaitingApproval {
 					t.Fatal("plan gate expected")
 				}
-				if _, err := j.OpenGate(domain.Gate{Kind: domain.GatePlan, Token: "p1", PlanRevision: 1}, t0); err != nil {
+				_, err := j.Transition(domain.JobRunning, t0, "", domain.UserID{})
+				wantCode(t, err, "plan_not_approved")
+				if _, err := j.OpenGate(domain.GatePlan, "p1", t0); err != nil {
 					t.Fatal(err)
 				}
-				if err := j.CheckGate(domain.GatePlan, "p1", domain.GateApprove, t0); err != nil {
+				_, err = j.Transition(domain.JobRunning, t0, "", domain.UserID{})
+				wantCode(t, err, "gate_decision_required")
+				ev, err := j.DecideGate(domain.GatePlan, "p1", domain.GateApprove, t0, approver)
+				if err != nil {
 					t.Fatal(err)
+				}
+				if ev.Decision != domain.GateApprove || ev.GateKind != domain.GatePlan || ev.ActorUserID != approver || j.Gate != nil {
+					t.Fatalf("decision event/gate: %+v %+v", ev, j.Gate)
 				}
 			} else {
 				if j.NextAfterPlanning() != domain.JobRunning {
 					t.Fatal("no plan gate expected")
 				}
-				if _, err := j.OpenGate(domain.Gate{Kind: domain.GatePlan, Token: "p1"}, t0); !errors.Is(err, domain.ErrFailedPrecondition) {
-					t.Fatalf("gate not required by policy must fail, got %v", err)
-				}
-			}
-			step(t, &j, domain.JobRunning)
-			if j.Gate != nil {
-				t.Fatal("leaving awaiting_approval must clear the gate")
+				_, err := j.OpenGate(domain.GatePlan, "p1", t0)
+				wantCode(t, err, "gate_not_required")
+				step(t, &j, domain.JobRunning)
 			}
 			step(t, &j, domain.JobValidating)
+			j.HeadSHA = "abc"
 			if got := j.NextAfterValidation(); (got == domain.JobAwaitingApproval) != c.pubGate {
 				t.Fatalf("NextAfterValidation = %s", got)
 			}
 			if c.pubGate {
-				g := domain.Gate{Kind: domain.GatePublish, Token: "x", ValidatedHeadSHA: "abc", RepositoryID: 9, BaseRef: "main"}
-				if _, err := j.OpenGate(g, t0); err != nil {
+				_, err := j.Transition(domain.JobPublishing, t0, "", domain.UserID{})
+				wantCode(t, err, "publish_not_approved")
+				if _, err := j.OpenGate(domain.GatePublish, "x", t0); err != nil {
 					t.Fatal(err)
 				}
-				if err := j.CheckGate(domain.GatePublish, "x", domain.GateRevise, t0); domain.CodeOf(err) != "revise_not_allowed" {
-					t.Fatalf("revise on publish gate: %v", err)
+				if j.Gate.ValidatedHeadSHA != "abc" || j.Gate.RepositoryID != 9 || j.Gate.BaseRef != "main" || j.Gate.PlanRevision != 1 {
+					t.Fatalf("publish gate binding = %+v", j.Gate.GateBinding)
 				}
+				_, err = j.DecideGate(domain.GatePublish, "x", domain.GateRevise, t0, approver)
+				wantCode(t, err, "revise_not_allowed")
+				if _, err := j.DecideGate(domain.GatePublish, "x", domain.GateApprove, t0, approver); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				step(t, &j, domain.JobPublishing)
 			}
-			step(t, &j, domain.JobPublishing)
 			step(t, &j, domain.JobCompleted)
-			if !j.State.Terminal() {
-				t.Fatal("completed must be terminal")
-			}
 			if _, err := j.Transition(domain.JobCancelled, t0, "", domain.UserID{}); err == nil {
 				t.Fatal("terminal job must not transition")
 			}
 		})
 	}
+}
+
+func TestPublishApprovalBoundToCandidate(t *testing.T) {
+	j := planned(t, domain.PolicyPlanAndPublish, 0)
+	if _, err := j.OpenGate(domain.GatePlan, "p", t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := j.DecideGate(domain.GatePlan, "p", domain.GateApprove, t0, domain.UserID{}); err != nil {
+		t.Fatal(err)
+	}
+	step(t, &j, domain.JobValidating)
+	j.HeadSHA = "abc"
+	if _, err := j.OpenGate(domain.GatePublish, "x", t0); err != nil {
+		t.Fatal(err)
+	}
+	// A bound input changing while the gate is open invalidates it.
+	j.HeadSHA = "def"
+	_, err := j.DecideGate(domain.GatePublish, "x", domain.GateApprove, t0, domain.UserID{})
+	wantCode(t, err, "gate_binding_stale")
+	if j.State != domain.JobAwaitingApproval || j.ApprovedPublish != nil {
+		t.Fatal("failed decision must not change the job")
+	}
+	j.HeadSHA = "abc"
+	if _, err := j.DecideGate(domain.GatePublish, "x", domain.GateApprove, t0, domain.UserID{}); err != nil {
+		t.Fatal(err)
+	}
+	// After a transient publish failure the approval still applies to the
+	// same candidate, but not to a new head.
+	if _, err := j.Requeue(domain.JobPublishing, time.Time{}, t0, "transient", domain.UserID{}); err != nil {
+		t.Fatal(err)
+	}
+	j.HeadSHA = "moved"
+	_, err = j.Transition(domain.JobPublishing, t0, "", domain.UserID{})
+	wantCode(t, err, "publish_not_approved")
+	j.HeadSHA = "abc"
+	step(t, &j, domain.JobPublishing)
+}
+
+func TestPlanApprovalBoundToRevision(t *testing.T) {
+	j := planned(t, domain.PolicyPlan, 0)
+	if _, err := j.OpenGate(domain.GatePlan, "p", t0); err != nil {
+		t.Fatal(err)
+	}
+	j.PlanRevision = 2
+	_, err := j.DecideGate(domain.GatePlan, "p", domain.GateApprove, t0, domain.UserID{})
+	wantCode(t, err, "gate_binding_stale")
+	j.PlanRevision = 1
+	if _, err := j.DecideGate(domain.GatePlan, "p", domain.GateRevise, t0, domain.UserID{}); err != nil {
+		t.Fatal(err)
+	}
+	if j.State != domain.JobPlanning {
+		t.Fatalf("revise -> %s", j.State)
+	}
+	j.PlanRevision = 2
+	_, err = j.Transition(domain.JobRunning, t0, "", domain.UserID{})
+	wantCode(t, err, "plan_not_approved")
 }
 
 func TestJobVersionAndEvents(t *testing.T) {
@@ -156,10 +248,8 @@ func TestJobVersionAndEvents(t *testing.T) {
 	}
 }
 
-func TestJobQueuedResumesRecordedPhase(t *testing.T) {
-	j := newJob(t, domain.PolicyNone, 0)
-	step(t, &j, domain.JobQueued)
-	step(t, &j, domain.JobPlanning)
+func TestJobQueuedResumesRecordedPhaseWhenEligible(t *testing.T) {
+	j := planned(t, domain.PolicyNone, 0)
 	step(t, &j, domain.JobRunning)
 	eligible := t0.Add(time.Hour)
 	if _, err := j.Requeue(domain.JobRunning, eligible, t0, "quota_wait", domain.UserID{}); err != nil {
@@ -168,34 +258,39 @@ func TestJobQueuedResumesRecordedPhase(t *testing.T) {
 	if j.EligibleAt != eligible || j.HoldReason != "quota_wait" {
 		t.Fatalf("requeue did not record eligibility: %+v", j)
 	}
-	if _, err := j.Transition(domain.JobPlanning, t0, "", domain.UserID{}); domain.CodeOf(err) != "wrong_resume_phase" {
-		t.Fatalf("queued must resume recorded phase, got %v", err)
+	_, err := j.Transition(domain.JobPlanning, eligible, "", domain.UserID{})
+	wantCode(t, err, "wrong_resume_phase")
+	_, err = j.Transition(domain.JobRunning, eligible.Add(-time.Second), "", domain.UserID{})
+	wantCode(t, err, "not_yet_eligible")
+	if _, err := j.Transition(domain.JobRunning, eligible, "", domain.UserID{}); err != nil {
+		t.Fatal(err)
 	}
-	step(t, &j, domain.JobRunning)
 	if !j.EligibleAt.IsZero() || j.HoldReason != "" {
 		t.Fatal("leaving queued must clear hold data")
 	}
 }
 
 func TestJobCancellationPending(t *testing.T) {
-	j := newJob(t, domain.PolicyNone, 0)
-	step(t, &j, domain.JobQueued)
-	step(t, &j, domain.JobPlanning)
+	j := planned(t, domain.PolicyNone, 0)
 	step(t, &j, domain.JobRunning)
-	v := j.Version
-	if !j.RequestCancel(domain.CancellationIntent{ActorUserID: id[domain.UserID](2), RequestedAt: t0}) || j.Version != v+1 {
-		t.Fatal("first cancel must be accepted and bump version")
+	v, seq := j.Version, j.EventSeq
+	actor := id[domain.UserID](2)
+	ev, ok := j.RequestCancel(domain.CancellationIntent{ActorUserID: actor, Reason: "user", RequestedAt: t0})
+	if !ok || j.Version != v+1 || j.EventSeq != seq+1 {
+		t.Fatal("first cancel must be accepted and sequenced")
 	}
-	if j.RequestCancel(domain.CancellationIntent{RequestedAt: t0}) {
+	if ev.Seq != j.EventSeq || ev.From != domain.JobRunning || ev.To != domain.JobRunning ||
+		ev.Cancellation == nil || ev.Cancellation.ActorUserID != actor || ev.JobID != j.ID {
+		t.Fatalf("cancel event = %+v", ev)
+	}
+	if _, ok := j.RequestCancel(domain.CancellationIntent{RequestedAt: t0}); ok {
 		t.Fatal("second cancel must be a no-op")
 	}
-	if _, err := j.Transition(domain.JobValidating, t0, "", domain.UserID{}); domain.CodeOf(err) != "cancellation_pending" {
-		t.Fatalf("progress after cancel: %v", err)
-	}
+	_, err := j.Transition(domain.JobValidating, t0, "", domain.UserID{})
+	wantCode(t, err, "cancellation_pending")
 	step(t, &j, domain.JobBlocked) // cleanup could not confirm stop
-	if _, err := j.Transition(domain.JobQueued, t0, "", domain.UserID{}); domain.CodeOf(err) != "cancellation_pending" {
-		t.Fatalf("retry while cancel pending: %v", err)
-	}
+	_, err = j.Transition(domain.JobQueued, t0, "", domain.UserID{})
+	wantCode(t, err, "cancellation_pending")
 	step(t, &j, domain.JobCancelled)
 	if j.CancellationPending() {
 		t.Fatal("terminal job has no pending cancellation")
@@ -203,11 +298,8 @@ func TestJobCancellationPending(t *testing.T) {
 }
 
 func TestGateTokensAndExpiry(t *testing.T) {
-	j := newJob(t, domain.PolicyPlan, time.Hour)
-	step(t, &j, domain.JobQueued)
-	step(t, &j, domain.JobPlanning)
-	j.PlanRevision = 1
-	if _, err := j.OpenGate(domain.Gate{Kind: domain.GatePlan, Token: "tok"}, t0); err != nil {
+	j := planned(t, domain.PolicyPlan, time.Hour)
+	if _, err := j.OpenGate(domain.GatePlan, "tok", t0); err != nil {
 		t.Fatal(err)
 	}
 	if j.Gate.PlanRevision != 1 || !j.Gate.ExpiresAt.Equal(t0.Add(time.Hour)) {
@@ -228,35 +320,69 @@ func TestGateTokensAndExpiry(t *testing.T) {
 			t.Errorf("%s: code %q, want %q (%v)", name, domain.CodeOf(err), c.code, err)
 		}
 	}
-	// A pre-dispatch revision supersedes the gate.
-	step(t, &j, domain.JobPlanning)
-	if err := j.CheckGate(domain.GatePlan, "tok", domain.GateApprove, t0); domain.CodeOf(err) != "no_open_gate" {
-		t.Fatalf("superseded gate still open: %v", err)
+	if _, ok := j.ExpireGate(t0.Add(time.Minute)); ok {
+		t.Fatal("stale timeout wake-up must be a no-op")
 	}
-	if _, err := j.Transition(domain.JobAwaitingApproval, t0, "", domain.UserID{}); domain.CodeOf(err) != "no_gate" {
-		t.Fatalf("awaiting_approval without gate: %v", err)
+	ev, ok := j.ExpireGate(t0.Add(time.Hour))
+	if !ok || j.Gate != nil || j.Cancellation == nil || ev.Reason != "approval_timeout" || ev.Cancellation == nil {
+		t.Fatalf("expiry: ok=%v gate=%v cancel=%+v ev=%+v", ok, j.Gate, j.Cancellation, ev)
 	}
+	_, err := j.DecideGate(domain.GatePlan, "tok", domain.GateApprove, t0, domain.UserID{})
+	wantCode(t, err, "no_open_gate")
+	step(t, &j, domain.JobCancelled)
+}
+
+func TestGateRequiresDecisionToLeave(t *testing.T) {
+	j := planned(t, domain.PolicyPlan, 0)
+	if _, err := j.OpenGate(domain.GatePlan, "tok", t0); err != nil {
+		t.Fatal(err)
+	}
+	for _, to := range []domain.JobState{domain.JobRunning, domain.JobRejected, domain.JobPlanning} {
+		_, err := j.Transition(to, t0, "", domain.UserID{})
+		wantCode(t, err, "gate_decision_required")
+	}
+	step(t, &j, domain.JobBlocked)
+	if j.Gate != nil {
+		t.Fatal("leaving awaiting_approval must clear the gate")
+	}
+	_, err := j.Transition(domain.JobAwaitingApproval, t0, "", domain.UserID{})
+	wantCode(t, err, "illegal_transition")
 }
 
 func TestNewJobRejectsBadInput(t *testing.T) {
-	ws, owner := id[domain.WorkspaceID](1), id[domain.UserID](2)
-	req := domain.Request{
-		ID: id[domain.RequestID](3), Ownership: domain.Ownership{WorkspaceID: ws, OwnerID: owner},
-		ProjectID: id[domain.ProjectID](4), Source: domain.SourceRef{Source: domain.SourceDiscord, Key: "m1"},
-	}
-	actor := domain.Actor{UserID: owner, WorkspaceID: ws}
-	if _, err := domain.NewJob(id[domain.JobID](5), req, actor, domain.PolicySnapshot{Approval: "yolo"}, "main", t0); !errors.Is(err, domain.ErrInvalid) {
+	req, actor := testRequest()
+	jid := id[domain.JobID](5)
+	_, err := domain.NewJob(jid, req, actor, testProject(req, "yolo", 0), t0)
+	if !errors.Is(err, domain.ErrInvalid) {
 		t.Fatalf("unknown policy: %v", err)
 	}
 	other := actor
 	other.WorkspaceID = id[domain.WorkspaceID](9)
-	if _, err := domain.NewJob(id[domain.JobID](5), req, other, domain.PolicySnapshot{Approval: domain.PolicyNone}, "main", t0); domain.CodeOf(err) != "workspace_mismatch" {
-		t.Fatalf("cross-workspace initiator: %v", err)
-	}
+	_, err = domain.NewJob(jid, req, other, testProject(req, domain.PolicyNone, 0), t0)
+	wantCode(t, err, "workspace_mismatch")
+	foreign := testProject(req, domain.PolicyNone, 0)
+	foreign.WorkspaceID = id[domain.WorkspaceID](9)
+	_, err = domain.NewJob(jid, req, actor, foreign, t0)
+	wantCode(t, err, "project_mismatch")
 	noOwner := req
 	noOwner.OwnerID = domain.UserID{}
-	if _, err := domain.NewJob(id[domain.JobID](5), noOwner, actor, domain.PolicySnapshot{Approval: domain.PolicyNone}, "main", t0); domain.CodeOf(err) != "ownership_incomplete" {
-		t.Fatalf("missing owner: %v", err)
+	_, err = domain.NewJob(jid, noOwner, actor, testProject(req, domain.PolicyNone, 0), t0)
+	wantCode(t, err, "ownership_incomplete")
+}
+
+func TestReplyRouteValidateFor(t *testing.T) {
+	me := domain.ExternalIdentity{Provider: domain.ProviderDiscord, Subject: "u1"}
+	r := domain.ReplyRoute{Source: domain.SourceDiscord, Destination: "dm1", Recipient: me, Private: true}
+	if err := r.ValidateFor(me); err != nil {
+		t.Fatal(err)
+	}
+	shared := r
+	shared.Private = false
+	if err := shared.ValidateFor(me); !errors.Is(err, domain.ErrPermissionDenied) {
+		t.Fatalf("shared route: %v", err)
+	}
+	if err := r.ValidateFor(domain.ExternalIdentity{Provider: domain.ProviderDiscord, Subject: "u2"}); !errors.Is(err, domain.ErrPermissionDenied) {
+		t.Fatalf("someone else's route: %v", err)
 	}
 }
 

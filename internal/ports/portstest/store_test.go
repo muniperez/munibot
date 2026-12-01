@@ -64,8 +64,12 @@ func (f *fixture) admit(t *testing.T, key string, fail error) (domain.Job, error
 			job, err = f.store.JobByRequest(ctx, f.ws, req.ID)
 			return err
 		}
+		project := domain.Project{
+			ID: req.ProjectID, Ownership: req.Ownership, Repository: domain.Repository{ID: 10, Owner: "o", Name: "r"},
+			BaseRef: "main", Policy: domain.PolicySnapshot{Approval: domain.PolicyNone},
+		}
 		job, err = domain.NewJob(ports.NewID[domain.JobID](f.ids), req,
-			domain.Actor{UserID: f.owner, WorkspaceID: f.ws}, domain.PolicySnapshot{Approval: domain.PolicyNone}, "main", t0)
+			domain.Actor{UserID: f.owner, WorkspaceID: f.ws}, project, t0)
 		if err != nil {
 			return err
 		}
@@ -127,10 +131,10 @@ func TestWorkspaceScopingAndCAS(t *testing.T) {
 	a, b := stored, stored
 	evA, err := a.Transition(domain.JobPlanning, t0, "", domain.UserID{})
 	must(t, err)
-	must(t, f.store.UpdateJob(f.ctx, a, expected, evA))
+	must(t, f.store.UpdateJob(f.ctx, a, expected, domain.Fence{}, evA))
 	evB, err := b.Transition(domain.JobCancelled, t0, "", domain.UserID{})
 	must(t, err)
-	if err := f.store.UpdateJob(f.ctx, b, expected, evB); !errors.Is(err, domain.ErrConflict) {
+	if err := f.store.UpdateJob(f.ctx, b, expected, domain.Fence{}, evB); !errors.Is(err, domain.ErrConflict) {
 		t.Fatalf("stale update = %v, want ErrConflict", err)
 	}
 	events, err := f.store.ListJobEvents(f.ctx, f.ws, job.ID, 0)
@@ -178,13 +182,13 @@ func TestPrincipalUniqueAndResolver(t *testing.T) {
 func TestLeaseFencing(t *testing.T) {
 	f := newFixture(t)
 	key := domain.LeaseKey{WorkspaceID: f.ws, Kind: "job", ID: "j1"}
-	l1, err := f.store.AcquireLease(f.ctx, key, "a", time.Minute)
+	l1, err := f.store.AcquireLease(f.ctx, key, f.owner, "a", time.Minute)
 	must(t, err)
-	if _, err := f.store.AcquireLease(f.ctx, key, "b", time.Minute); !errors.Is(err, domain.ErrConflict) {
+	if _, err := f.store.AcquireLease(f.ctx, key, f.owner, "b", time.Minute); !errors.Is(err, domain.ErrConflict) {
 		t.Fatalf("held lease acquired: %v", err)
 	}
 	f.clock.Advance(time.Minute)
-	l2, err := f.store.AcquireLease(f.ctx, key, "b", time.Minute)
+	l2, err := f.store.AcquireLease(f.ctx, key, f.owner, "b", time.Minute)
 	must(t, err)
 	if l2.Token <= l1.Token {
 		t.Fatal("fencing token must increase")
@@ -200,6 +204,13 @@ func TestChatIsolationAndIdempotency(t *testing.T) {
 	msg := domain.ChatMessage{
 		ID: ports.NewID[domain.ChatMessageID](f.ids), Ownership: domain.Ownership{WorkspaceID: f.ws, OwnerID: f.owner},
 		Role: domain.ChatUser, Status: domain.ChatPending, Source: domain.SourceRef{Source: domain.SourceDiscord, Key: "m1"},
+	}
+	if _, _, err := f.store.AppendChatMessage(f.ctx, msg); !errors.Is(err, domain.ErrInvalid) && !errors.Is(err, domain.ErrPermissionDenied) {
+		t.Fatalf("user turn without a private route = %v", err)
+	}
+	msg.Route = domain.ReplyRoute{
+		Source: domain.SourceDiscord, Destination: "dm1", Private: true,
+		Recipient: domain.ExternalIdentity{Provider: domain.ProviderDiscord, Subject: "u1"},
 	}
 	first, created, err := f.store.AppendChatMessage(f.ctx, msg)
 	must(t, err)
@@ -238,5 +249,180 @@ func TestReserveSlotCaps(t *testing.T) {
 	must(t, err)
 	if !chat {
 		t.Fatal("chat pool must not be consumed by work")
+	}
+}
+
+func TestFencedWritesRejectStaleHolders(t *testing.T) {
+	f := newFixture(t)
+	key := domain.LeaseKey{WorkspaceID: f.ws, Kind: "run", ID: "r1"}
+	run := domain.Run{
+		ID: ports.NewID[domain.RunID](f.ids), Ownership: domain.Ownership{WorkspaceID: f.ws, OwnerID: f.owner},
+		Kind: domain.RunChat, Status: domain.RunStarting, Version: 1,
+	}
+	must(t, f.store.CreateRun(f.ctx, run))
+	l1, err := f.store.AcquireLease(f.ctx, key, f.owner, "a", time.Minute)
+	must(t, err)
+	if l1.OwnerID != f.owner || l1.Holder != "a" {
+		t.Fatalf("lease = %+v", l1)
+	}
+	next := run
+	next.Status, next.Version = domain.RunRunning, 2
+	if err := f.store.UpdateRun(f.ctx, next, 1, domain.Fence{}); domain.CodeOf(err) != "fence_required" {
+		t.Fatalf("unfenced run update = %v", err)
+	}
+	must(t, f.store.UpdateRun(f.ctx, next, 1, l1.Fence()))
+	f.clock.Advance(time.Minute)
+	expired := next
+	expired.Version = 3
+	if err := f.store.UpdateRun(f.ctx, expired, 2, l1.Fence()); domain.CodeOf(err) != "lease_lost" {
+		t.Fatalf("expired holder wrote: %v", err)
+	}
+	l2, err := f.store.AcquireLease(f.ctx, key, f.owner, "b", time.Minute)
+	must(t, err)
+	if err := f.store.UpdateRun(f.ctx, expired, 2, l1.Fence()); domain.CodeOf(err) != "lease_lost" {
+		t.Fatalf("superseded holder wrote: %v", err)
+	}
+	must(t, f.store.UpdateRun(f.ctx, expired, 2, l2.Fence()))
+
+	runs, err := f.store.Recovery().ScanActiveRuns(f.ctx, domain.RunID{}, 10)
+	must(t, err)
+	if len(runs) != 1 || runs[0].ID != run.ID {
+		t.Fatalf("recovery scan = %+v", runs)
+	}
+}
+
+func TestReceiptsCommitWithTx(t *testing.T) {
+	f := newFixture(t)
+	src := domain.SourceRef{Source: domain.SourceGitHub, Key: "delivery-1"}
+	rec := domain.Receipt{
+		ID: ports.NewID[domain.ReceiptID](f.ids), WorkspaceID: f.ws, Source: src,
+		Action: "github.unlabel", Outcome: domain.ReceiptDenied, Code: "not_a_member", CreatedAt: t0,
+	}
+	boom := errors.New("boom")
+	err := f.store.InTx(f.ctx, func(ctx context.Context) error {
+		if _, _, err := f.store.RecordReceipt(ctx, rec); err != nil {
+			return err
+		}
+		return boom
+	})
+	if !errors.Is(err, boom) {
+		t.Fatal(err)
+	}
+	if _, err := f.store.ReceiptBySource(f.ctx, f.ws, src.Source, src.Key); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("receipt survived rollback: %v", err)
+	}
+	_, created, err := f.store.RecordReceipt(f.ctx, rec)
+	if err != nil || !created {
+		t.Fatalf("record = %v, %v", created, err)
+	}
+	replay := rec
+	replay.ID, replay.Outcome = ports.NewID[domain.ReceiptID](f.ids), domain.ReceiptApplied
+	got, created, err := f.store.RecordReceipt(f.ctx, replay)
+	if err != nil || created || got.ID != rec.ID || got.Outcome != domain.ReceiptDenied {
+		t.Fatalf("replay = %+v, %v, %v", got, created, err)
+	}
+	other := ports.NewID[domain.WorkspaceID](f.ids)
+	if _, err := f.store.ReceiptBySource(f.ctx, other, src.Source, src.Key); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("cross-workspace receipt = %v", err)
+	}
+}
+
+func TestOneTimeCodes(t *testing.T) {
+	f := newFixture(t)
+	code := domain.OneTimeCode{
+		ID: ports.NewID[domain.OneTimeCodeID](f.ids), Purpose: domain.CodeDiscordLink, Hash: domain.HashCode("s3cret"),
+		WorkspaceID: f.ws, OwnerID: f.owner, CreatedAt: t0, ExpiresAt: t0.Add(10 * time.Minute),
+	}
+	noOwner := code
+	noOwner.OwnerID = domain.UserID{}
+	if err := f.store.CreateCode(f.ctx, noOwner); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("link code without owner = %v", err)
+	}
+	must(t, f.store.CreateCode(f.ctx, code))
+	if _, err := f.store.ConsumeCode(f.ctx, domain.CodeOwnerEnrollment, code.Hash); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("wrong purpose consumed: %v", err)
+	}
+	boom := errors.New("boom")
+	err := f.store.InTx(f.ctx, func(ctx context.Context) error {
+		if _, err := f.store.ConsumeCode(ctx, code.Purpose, code.Hash); err != nil {
+			return err
+		}
+		return boom
+	})
+	if !errors.Is(err, boom) {
+		t.Fatal(err)
+	}
+	got, err := f.store.ConsumeCode(f.ctx, code.Purpose, domain.HashCode("s3cret"))
+	if err != nil || got.OwnerID != f.owner || got.ConsumedAt.IsZero() {
+		t.Fatalf("consume after rollback = %+v, %v", got, err)
+	}
+	if _, err := f.store.ConsumeCode(f.ctx, code.Purpose, code.Hash); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("code reused: %v", err)
+	}
+
+	late := code
+	late.ID, late.Hash = ports.NewID[domain.OneTimeCodeID](f.ids), domain.HashCode("late")
+	must(t, f.store.CreateCode(f.ctx, late))
+	f.clock.Advance(10 * time.Minute)
+	if _, err := f.store.ConsumeCode(f.ctx, late.Purpose, late.Hash); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expired code consumed: %v", err)
+	}
+}
+
+func TestStoreDoesNotAlias(t *testing.T) {
+	f := newFixture(t)
+	job, err := f.admit(t, "k1", nil)
+	must(t, err)
+	plan := domain.Plan{
+		JobID: job.ID, Ownership: job.Ownership, Revision: 1,
+		Document: domain.PlanDocument{
+			Acceptance: []string{"a"},
+			Subtasks:   []domain.PlanTask{{ID: "t1", OwnedPaths: []string{"x/"}}},
+		},
+	}
+	must(t, f.store.CreatePlan(f.ctx, plan))
+	plan.Document.Acceptance[0] = "mutated"
+	plan.Document.Subtasks[0].OwnedPaths[0] = "mutated"
+	got, err := f.store.GetPlan(f.ctx, f.ws, job.ID, 1)
+	must(t, err)
+	got.Document.Subtasks[0].ID = "mutated"
+	again, err := f.store.GetPlan(f.ctx, f.ws, job.ID, 1)
+	must(t, err)
+	if again.Document.Acceptance[0] != "a" || again.Document.Subtasks[0].OwnedPaths[0] != "x/" || again.Document.Subtasks[0].ID != "t1" {
+		t.Fatalf("stored plan aliased caller memory: %+v", again.Document)
+	}
+}
+
+func TestChatWakeupRequiresOwner(t *testing.T) {
+	f := newFixture(t)
+	w := ports.Wakeup{Kind: ports.WakeChatTurn, WorkspaceID: f.ws, TargetID: "m1"}
+	if err := f.store.Enqueue(f.ctx, w); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("chat wake-up without owner = %v", err)
+	}
+	w.OwnerID = f.owner
+	must(t, f.store.Enqueue(f.ctx, w))
+}
+
+func TestGitHubFakeScopedByRepository(t *testing.T) {
+	ctx := context.Background()
+	g := &portstest.GitHub{}
+	a := domain.Repository{ID: 1, Owner: "o", Name: "a"}
+	b := domain.Repository{ID: 2, Owner: "o", Name: "b"}
+	for _, r := range []domain.Repository{a, b} {
+		_, err := g.CreateDraftPullRequest(ctx, ports.DraftPRRequest{Repository: r, Head: "h", Base: "main", Body: "<!-- m -->"})
+		must(t, err)
+	}
+	prs, err := g.FindPullRequests(ctx, a, "h", "main", "<!-- m -->")
+	must(t, err)
+	if len(prs) != 1 || prs[0].Number != 1 || len(g.PullRequests(b.ID)) != 1 {
+		t.Fatalf("PRs leaked across repositories: %+v", prs)
+	}
+	c, err := g.CreateIssueComment(ctx, a, 4, "<!-- m -->")
+	must(t, err)
+	if got, _ := g.FindIssueComments(ctx, b, 4, "<!-- m -->"); len(got) != 0 {
+		t.Fatalf("comment leaked across repositories: %+v", got)
+	}
+	if err := g.UpdateIssueComment(ctx, b, c.ID, "x"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("cross-repository comment update = %v", err)
 	}
 }

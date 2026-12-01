@@ -74,14 +74,31 @@ type Run struct {
 	FinishedAt      time.Time
 }
 
-// Lease is a database-backed claim with a fencing token. Stale holders are
-// fenced by comparing Token.
+// Lease is a database-backed claim with a fencing token. OwnerID is the
+// user who owns the leased resource (ownership semantics); Holder is the
+// process instance holding the claim. Stale holders are fenced by Token:
+// fenced writes commit only while the lease is unexpired and still carries
+// that token.
 type Lease struct {
 	Key       LeaseKey
-	Owner     string
+	OwnerID   UserID
+	Holder    string
 	Token     int64
 	ExpiresAt time.Time
 }
+
+// Fence proves a writer holds a lease. It is checked atomically with the
+// write it guards.
+type Fence struct {
+	Key   LeaseKey
+	Token int64
+}
+
+// IsZero reports whether f carries no lease.
+func (f Fence) IsZero() bool { return f.Token == 0 }
+
+// Fence returns the fence for l.
+func (l Lease) Fence() Fence { return Fence{Key: l.Key, Token: l.Token} }
 
 // LeaseKey names a leased resource within a workspace, for example
 // {ws, "job", jobID} or {ws, "run", runID}.

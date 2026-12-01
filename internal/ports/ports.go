@@ -6,15 +6,18 @@
 //
 // Conventions for all ports:
 //   - Workspace-owned reads and mutations take the caller's WorkspaceID and
-//     return domain.ErrNotFound for records outside it. Methods named Scan*
-//     are system-level recovery scans across workspaces and must not be
-//     exposed to user requests.
+//     return domain.ErrNotFound for records outside it. The only
+//     cross-workspace reads are in [RecoveryScanner], which is not part of
+//     [Store] and is wired into the recovery loop alone.
 //   - Errors are domain typed errors (see domain.Error); adapters wrap
 //     underlying errors with %w and mark transient failures retryable.
 //   - Methods called with a context from [TxRunner.InTx] participate in that
 //     transaction. Queue enqueues in a transaction commit atomically with it.
 //   - Versioned records use compare-and-swap: Update methods take the
 //     expected prior version and return domain.ErrConflict on mismatch.
+//     Writes by lease holders also take a domain.Fence, checked atomically
+//     with the write, so a holder whose lease expired or was taken over
+//     cannot commit.
 //   - Secrets never appear in port arguments or results; use references.
 //
 // In-memory fakes live in internal/ports/portstest.

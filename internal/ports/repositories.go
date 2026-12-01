@@ -90,16 +90,18 @@ type JobRepository interface {
 	JobByRequest(ctx context.Context, ws domain.WorkspaceID, req domain.RequestID) (domain.Job, error)
 	ListJobs(ctx context.Context, ws domain.WorkspaceID, f JobFilter) ([]domain.Job, error)
 	// UpdateJob stores j if the stored version equals expectedVersion and
-	// appends events atomically; otherwise domain.ErrConflict.
-	UpdateJob(ctx context.Context, j domain.Job, expectedVersion int64, events ...domain.JobEvent) error
+	// appends events atomically; otherwise domain.ErrConflict. Phase work
+	// (planning, running, validating, publishing, recovery) must pass the
+	// job lease fence; the write fails with domain.ErrConflict (code
+	// "lease_lost") unless that lease is unexpired and holds the token.
+	// Control-plane actions that hold no lease (gate decisions, cancel and
+	// retry requests) pass a zero fence and rely on the version check.
+	UpdateJob(ctx context.Context, j domain.Job, expectedVersion int64, fence domain.Fence, events ...domain.JobEvent) error
 	// ListJobEvents returns events with Seq > afterSeq in order.
 	ListJobEvents(ctx context.Context, ws domain.WorkspaceID, id domain.JobID, afterSeq int64) ([]domain.JobEvent, error)
 	// NonterminalJobForIssue returns the nonterminal GitHub-sourced job for
 	// an issue, or domain.ErrNotFound.
 	NonterminalJobForIssue(ctx context.Context, ws domain.WorkspaceID, repositoryID int64, issueNumber int) (domain.Job, error)
-	// ScanNonterminalJobs is a system recovery scan across workspaces,
-	// ordered by job ID, returning up to limit jobs after the cursor.
-	ScanNonterminalJobs(ctx context.Context, after domain.JobID, limit int) ([]domain.Job, error)
 }
 
 // PlanRepository stores immutable plan revisions.
@@ -117,7 +119,9 @@ type SubtaskRepository interface {
 	CreateSubtasks(ctx context.Context, tasks ...domain.Subtask) error
 	GetSubtask(ctx context.Context, ws domain.WorkspaceID, id domain.SubtaskID) (domain.Subtask, error)
 	ListSubtasks(ctx context.Context, ws domain.WorkspaceID, job domain.JobID) ([]domain.Subtask, error)
-	UpdateSubtask(ctx context.Context, s domain.Subtask, expectedVersion int64) error
+	// UpdateSubtask is a fenced CAS write; fence must be non-zero (see
+	// [JobRepository.UpdateJob]).
+	UpdateSubtask(ctx context.Context, s domain.Subtask, expectedVersion int64, fence domain.Fence) error
 }
 
 // RunRepository stores worker session attempts.
@@ -125,9 +129,9 @@ type RunRepository interface {
 	CreateRun(ctx context.Context, r domain.Run) error
 	GetRun(ctx context.Context, ws domain.WorkspaceID, id domain.RunID) (domain.Run, error)
 	ListRuns(ctx context.Context, ws domain.WorkspaceID, job domain.JobID) ([]domain.Run, error)
-	UpdateRun(ctx context.Context, r domain.Run, expectedVersion int64) error
-	// ScanActiveRuns is a system recovery scan of non-terminal runs.
-	ScanActiveRuns(ctx context.Context, after domain.RunID, limit int) ([]domain.Run, error)
+	// UpdateRun is a fenced CAS write; fence must be non-zero (see
+	// [JobRepository.UpdateJob]).
+	UpdateRun(ctx context.Context, r domain.Run, expectedVersion int64, fence domain.Fence) error
 }
 
 // WorkerEventRepository stores bounded worker events, unique per (run, seq).
@@ -150,10 +154,11 @@ type DeliveryRepository interface {
 	CreateDelivery(ctx context.Context, d domain.Delivery) (stored domain.Delivery, created bool, err error)
 	GetDelivery(ctx context.Context, ws domain.WorkspaceID, job domain.JobID, effect domain.EffectKind) (domain.Delivery, error)
 	ListDeliveries(ctx context.Context, ws domain.WorkspaceID, job domain.JobID) ([]domain.Delivery, error)
-	UpdateDelivery(ctx context.Context, d domain.Delivery, expectedVersion int64) error
-	// ScanUnconfirmedDeliveries is a system recovery scan of pending and
-	// uncertain intents.
-	ScanUnconfirmedDeliveries(ctx context.Context, after domain.DeliveryID, limit int) ([]domain.Delivery, error)
+	// UpdateDelivery is a fenced CAS write; fence must be non-zero. It is
+	// also the effect claim: before an external write, the caller commits
+	// the attempt (e.g. pending → uncertain) with its fence, so a stale
+	// holder can never initiate the effect.
+	UpdateDelivery(ctx context.Context, d domain.Delivery, expectedVersion int64, fence domain.Fence) error
 }
 
 // QuotaRepository stores usage observations and limit holds.
@@ -185,15 +190,57 @@ type ChatRepository interface {
 // LeaseRepository manages database-backed leases with fencing tokens,
 // compared against database time.
 type LeaseRepository interface {
-	// AcquireLease claims key for owner if free or expired, returning a lease
-	// with a strictly greater fencing token; otherwise domain.ErrConflict.
-	AcquireLease(ctx context.Context, key domain.LeaseKey, owner string, ttl time.Duration) (domain.Lease, error)
+	// AcquireLease claims key for holder if free or expired, returning a
+	// lease with a strictly greater fencing token; otherwise
+	// domain.ErrConflict. owner is the user who owns the leased resource.
+	AcquireLease(ctx context.Context, key domain.LeaseKey, owner domain.UserID, holder string, ttl time.Duration) (domain.Lease, error)
 	// RenewLease extends a lease held with token; otherwise domain.ErrConflict.
 	RenewLease(ctx context.Context, key domain.LeaseKey, token int64, ttl time.Duration) (domain.Lease, error)
 	// ReleaseLease releases a lease held with token. Releasing a lease no
 	// longer held is a no-op.
 	ReleaseLease(ctx context.Context, key domain.LeaseKey, token int64) error
-	// ScanExpiredLeases is a system recovery scan.
+}
+
+// ReceiptRepository stores inbound event receipts, unique per (workspace,
+// source, key). Record the receipt in the same transaction as the action's
+// effects (or as the only write for a definitive denial).
+type ReceiptRepository interface {
+	// RecordReceipt inserts r, or returns the existing receipt for the same
+	// source key and created=false.
+	RecordReceipt(ctx context.Context, r domain.Receipt) (stored domain.Receipt, created bool, err error)
+	// ReceiptBySource returns the receipt for an event or domain.ErrNotFound.
+	ReceiptBySource(ctx context.Context, ws domain.WorkspaceID, source domain.Source, key string) (domain.Receipt, error)
+}
+
+// CodeRepository stores expiring, single-use codes by hash.
+type CodeRepository interface {
+	// CreateCode inserts c; a duplicate hash returns domain.ErrConflict.
+	CreateCode(ctx context.Context, c domain.OneTimeCode) error
+	// ConsumeCode atomically marks the usable code with hash and purpose
+	// consumed at database time and returns it. Unknown, expired, consumed,
+	// or wrong-purpose codes all return domain.ErrNotFound so callers
+	// cannot distinguish them. Within InTx, consumption rolls back with the
+	// transaction.
+	ConsumeCode(ctx context.Context, purpose domain.CodePurpose, hash domain.CodeHash) (domain.OneTimeCode, error)
+	// RevokeCodes consumes every usable code of purpose for owner, e.g. when
+	// a new link code supersedes an old one. It returns the number revoked.
+	RevokeCodes(ctx context.Context, purpose domain.CodePurpose, owner domain.UserID) (int, error)
+}
+
+// RecoveryScanner holds the privileged cross-workspace scans used only by
+// the recovery loop. It is deliberately not part of [Store]: composition
+// wires it into recovery alone, and every record it returns must be
+// reloaded and updated through the workspace-scoped repositories.
+type RecoveryScanner interface {
+	// ScanNonterminalJobs returns up to limit nonterminal jobs with ID
+	// after the cursor, ordered by ID.
+	ScanNonterminalJobs(ctx context.Context, after domain.JobID, limit int) ([]domain.Job, error)
+	// ScanActiveRuns returns non-terminal runs, ordered by ID.
+	ScanActiveRuns(ctx context.Context, after domain.RunID, limit int) ([]domain.Run, error)
+	// ScanUnconfirmedDeliveries returns pending and uncertain intents,
+	// ordered by ID.
+	ScanUnconfirmedDeliveries(ctx context.Context, after domain.DeliveryID, limit int) ([]domain.Delivery, error)
+	// ScanExpiredLeases returns expired leases at database time.
 	ScanExpiredLeases(ctx context.Context, limit int) ([]domain.Lease, error)
 }
 
@@ -233,8 +280,9 @@ type CapacityRepository interface {
 	ReleaseSlot(ctx context.Context, holder domain.RunID) error
 }
 
-// Store aggregates every repository plus the transaction runner, for
-// composition and fakes.
+// Store aggregates every workspace-scoped repository plus the transaction
+// runner, for composition and fakes. Cross-workspace recovery scans are in
+// [RecoveryScanner].
 type Store interface {
 	TxRunner
 	Users() UserRepository
@@ -255,4 +303,6 @@ type Store interface {
 	Chat() ChatRepository
 	Leases() LeaseRepository
 	Capacity() CapacityRepository
+	Receipts() ReceiptRepository
+	Codes() CodeRepository
 }

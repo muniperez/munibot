@@ -119,15 +119,23 @@ type Job struct {
 	// FailureCode is a safe reason code for terminal failures.
 	FailureCode string
 
-	BaseRef string
-	BaseSHA string
+	// RepositoryID and BaseRef are the delivery target snapshotted from the
+	// project at intake.
+	RepositoryID int64
+	BaseRef      string
+	BaseSHA      string
 	// HeadSHA is the current head of munibot/job/<job-id>.
 	HeadSHA string
 
 	Policy       PolicySnapshot
 	PlanRevision int
 	Gate         *Gate
-	Cancellation *CancellationIntent
+	// ApprovedPlanRevision is the plan revision approved through a plan
+	// gate. ApprovedPublish is the candidate approved through a publish
+	// gate. Approvals apply only while they match [Job.Candidate].
+	ApprovedPlanRevision int
+	ApprovedPublish      *GateBinding
+	Cancellation         *CancellationIntent
 
 	TransientRetries int
 	CorrectiveRounds int
@@ -148,14 +156,20 @@ type JobEvent struct {
 	Reason string
 	// ActorUserID is the human behind the transition, if any.
 	ActorUserID UserID
-	At          time.Time
+	// GateKind and Decision are set for gate decisions.
+	GateKind GateKind
+	Decision GateDecision
+	// Cancellation is set on the event that records a cancellation intent.
+	Cancellation *CancellationIntent
+	At           time.Time
 }
 
 // MaxCorrectiveRounds bounds validation fix rounds per job.
 const MaxCorrectiveRounds = 2
 
-// NewJob creates a job in the received state for an accepted request.
-func NewJob(id JobID, req Request, initiator Actor, policy PolicySnapshot, baseRef string, at time.Time) (Job, error) {
+// NewJob creates a job in the received state for an accepted request,
+// snapshotting the project's repository, base ref, and policy.
+func NewJob(id JobID, req Request, initiator Actor, project Project, at time.Time) (Job, error) {
 	if err := req.Validate(); err != nil {
 		return Job{}, err
 	}
@@ -168,22 +182,30 @@ func NewJob(id JobID, req Request, initiator Actor, policy PolicySnapshot, baseR
 	if initiator.WorkspaceID != req.WorkspaceID {
 		return Job{}, Permanent(KindInvalid, "workspace_mismatch", "initiator and request workspace differ", nil)
 	}
+	if project.ID != req.ProjectID || project.WorkspaceID != req.WorkspaceID {
+		return Job{}, Permanent(KindInvalid, "project_mismatch", "project does not match the request", nil)
+	}
+	if project.Repository.ID == 0 || project.BaseRef == "" {
+		return Job{}, Permanent(KindInvalid, "project_incomplete", "project requires a repository and base ref", nil)
+	}
+	policy := project.Policy
 	if _, err := ParseApprovalPolicy(string(policy.Approval)); err != nil || policy.Approval == "" {
 		return Job{}, Permanent(KindInvalid, "unknown_policy", "job requires a known approval policy", err)
 	}
 	return Job{
-		ID:          id,
-		Ownership:   req.Ownership,
-		RequestID:   req.ID,
-		ProjectID:   req.ProjectID,
-		Initiator:   initiator,
-		State:       JobReceived,
-		Version:     1,
-		ResumePhase: JobPlanning,
-		BaseRef:     baseRef,
-		Policy:      policy,
-		CreatedAt:   at,
-		UpdatedAt:   at,
+		ID:           id,
+		Ownership:    req.Ownership,
+		RequestID:    req.ID,
+		ProjectID:    req.ProjectID,
+		Initiator:    initiator,
+		State:        JobReceived,
+		Version:      1,
+		ResumePhase:  JobPlanning,
+		RepositoryID: project.Repository.ID,
+		BaseRef:      project.BaseRef,
+		Policy:       policy,
+		CreatedAt:    at,
+		UpdatedAt:    at,
 	}, nil
 }
 
@@ -191,33 +213,78 @@ func NewJob(id JobID, req Request, initiator Actor, policy PolicySnapshot, baseR
 // nonterminal job.
 func (j *Job) CancellationPending() bool { return j.Cancellation != nil && !j.State.Terminal() }
 
+// Candidate returns the job's current gate binding inputs.
+func (j *Job) Candidate() GateBinding {
+	return GateBinding{
+		PlanRevision:     j.PlanRevision,
+		ValidatedHeadSHA: j.HeadSHA,
+		RepositoryID:     j.RepositoryID,
+		BaseRef:          j.BaseRef,
+	}
+}
+
+// planApproved reports whether the current plan revision may run.
+func (j *Job) planApproved() bool {
+	return !j.Policy.Approval.RequiresGate(GatePlan) ||
+		(j.PlanRevision > 0 && j.ApprovedPlanRevision == j.PlanRevision)
+}
+
+// publishApproved reports whether the current candidate may publish.
+func (j *Job) publishApproved() bool {
+	return !j.Policy.Approval.RequiresGate(GatePublish) ||
+		(j.ApprovedPublish != nil && j.ApprovedPublish.Matches(GatePublish, j.Candidate()))
+}
+
+func precondition(code, msg string) error { return Permanent(KindFailedPrecondition, code, msg, nil) }
+
 // Transition moves the job to state to and returns the event to persist.
 // It enforces the transition table and these invariants:
 //   - with cancellation pending, only cancelled, blocked, or failed are allowed;
-//   - leaving queued must start the recorded ResumePhase (or block/fail/cancel);
-//   - awaiting_approval is entered only through [Job.OpenGate];
+//   - leaving queued must start the recorded ResumePhase (or block/fail/cancel),
+//     and an active phase cannot start before EligibleAt;
+//   - awaiting_approval is entered only through [Job.OpenGate] and left
+//     for an active or terminal outcome only through [Job.DecideGate];
+//   - running requires an approved current plan revision when the policy
+//     has a plan gate, and publishing requires an approved current candidate
+//     when the policy has a publish gate;
 //   - entering queued requires ResumePhase to be an active phase.
 //
 // reason is a safe reason code; for blocked it becomes HoldReason, for
 // failed it becomes FailureCode.
 func (j *Job) Transition(to JobState, at time.Time, reason string, actor UserID) (JobEvent, error) {
+	if j.State == JobAwaitingApproval && to != JobBlocked && to != JobCancelled {
+		return JobEvent{}, precondition("gate_decision_required", "leaving awaiting_approval requires a gate decision")
+	}
+	return j.transition(to, at, reason, actor)
+}
+
+func (j *Job) transition(to JobState, at time.Time, reason string, actor UserID) (JobEvent, error) {
 	from := j.State
 	if !CanTransition(from, to) {
-		return JobEvent{}, Permanent(KindFailedPrecondition, "illegal_transition",
-			"illegal job transition "+string(from)+" -> "+string(to), nil)
+		return JobEvent{}, precondition("illegal_transition", "illegal job transition "+string(from)+" -> "+string(to))
 	}
 	if j.CancellationPending() && to != JobCancelled && to != JobBlocked && to != JobFailed {
-		return JobEvent{}, Permanent(KindFailedPrecondition, "cancellation_pending", "job has a pending cancellation", nil)
+		return JobEvent{}, precondition("cancellation_pending", "job has a pending cancellation")
 	}
-	if from == JobQueued && to.ActivePhase() && to != j.ResumePhase {
-		return JobEvent{}, Permanent(KindFailedPrecondition, "wrong_resume_phase",
-			"queued job must resume "+string(j.ResumePhase), nil)
+	if from == JobQueued && to.ActivePhase() {
+		if to != j.ResumePhase {
+			return JobEvent{}, precondition("wrong_resume_phase", "queued job must resume "+string(j.ResumePhase))
+		}
+		if at.Before(j.EligibleAt) {
+			return JobEvent{}, precondition("not_yet_eligible", "queued job is not eligible until "+j.EligibleAt.Format(time.RFC3339))
+		}
 	}
 	if to == JobAwaitingApproval && j.Gate == nil {
-		return JobEvent{}, Permanent(KindFailedPrecondition, "no_gate", "awaiting_approval requires an open gate", nil)
+		return JobEvent{}, precondition("no_gate", "awaiting_approval requires an open gate")
+	}
+	if to == JobRunning && !j.planApproved() {
+		return JobEvent{}, precondition("plan_not_approved", "the current plan revision is not approved")
+	}
+	if to == JobPublishing && !j.publishApproved() {
+		return JobEvent{}, precondition("publish_not_approved", "the current candidate is not approved for publication")
 	}
 	if to == JobQueued && !j.ResumePhase.ActivePhase() {
-		return JobEvent{}, Permanent(KindFailedPrecondition, "no_resume_phase", "queued requires a resume phase", nil)
+		return JobEvent{}, precondition("no_resume_phase", "queued requires a resume phase")
 	}
 
 	if from == JobAwaitingApproval {
@@ -237,13 +304,16 @@ func (j *Job) Transition(to JobState, at time.Time, reason string, actor UserID)
 		j.FailureCode = reason
 	}
 	j.State = to
+	return j.record(JobEvent{From: from, To: to, Reason: reason, ActorUserID: actor, At: at}), nil
+}
+
+// record bumps Version and EventSeq and completes ev.
+func (j *Job) record(ev JobEvent) JobEvent {
 	j.Version++
 	j.EventSeq++
-	j.UpdatedAt = at
-	return JobEvent{
-		JobID: j.ID, Ownership: j.Ownership, Seq: j.EventSeq,
-		From: from, To: to, Reason: reason, ActorUserID: actor, At: at,
-	}, nil
+	j.UpdatedAt = ev.At
+	ev.JobID, ev.Ownership, ev.Seq = j.ID, j.Ownership, j.EventSeq
+	return ev
 }
 
 // Requeue records the phase to resume and when, then transitions to queued.
@@ -253,8 +323,7 @@ func (j *Job) Requeue(phase JobState, eligibleAt, at time.Time, reason string, a
 		return JobEvent{}, Permanent(KindInvalid, "invalid_resume_phase", "resume phase must be an active phase", nil)
 	}
 	if !CanTransition(j.State, JobQueued) {
-		return JobEvent{}, Permanent(KindFailedPrecondition, "illegal_transition",
-			"illegal job transition "+string(j.State)+" -> queued", nil)
+		return JobEvent{}, precondition("illegal_transition", "illegal job transition "+string(j.State)+" -> queued")
 	}
 	prevPhase, prevEligible, prevHold := j.ResumePhase, j.EligibleAt, j.HoldReason
 	j.ResumePhase = phase
@@ -270,7 +339,7 @@ func (j *Job) Requeue(phase JobState, eligibleAt, at time.Time, reason string, a
 
 // NextAfterPlanning returns the state after a valid plan is accepted.
 func (j *Job) NextAfterPlanning() JobState {
-	if j.Policy.Approval.RequiresGate(GatePlan) {
+	if !j.planApproved() {
 		return JobAwaitingApproval
 	}
 	return JobRunning
@@ -278,52 +347,55 @@ func (j *Job) NextAfterPlanning() JobState {
 
 // NextAfterValidation returns the state after checks and review pass.
 func (j *Job) NextAfterValidation() JobState {
-	if j.Policy.Approval.RequiresGate(GatePublish) {
+	if !j.publishApproved() {
 		return JobAwaitingApproval
 	}
 	return JobPublishing
 }
 
-// OpenGate opens gate g and moves the job to awaiting_approval. A plan gate
-// opens from planning; a publish gate opens from validating. The policy
-// snapshot must require the gate. A positive policy GateTimeout sets
-// g.ExpiresAt.
-func (j *Job) OpenGate(g Gate, at time.Time) (JobEvent, error) {
-	if !j.Policy.Approval.RequiresGate(g.Kind) {
-		return JobEvent{}, Permanent(KindFailedPrecondition, "gate_not_required", "policy does not require this gate", nil)
+// OpenGate opens a gate of kind with a fresh one-use token, bound to the
+// job's current [Job.Candidate], and moves the job to awaiting_approval. A
+// plan gate opens from planning and requires PlanRevision; a publish gate
+// opens from validating and requires the full binding. The policy snapshot
+// must require the gate. A positive policy GateTimeout sets ExpiresAt.
+func (j *Job) OpenGate(kind GateKind, token string, at time.Time) (JobEvent, error) {
+	if !j.Policy.Approval.RequiresGate(kind) {
+		return JobEvent{}, precondition("gate_not_required", "policy does not require this gate")
 	}
-	if g.Token == "" {
+	if token == "" {
 		return JobEvent{}, Permanent(KindInvalid, "gate_token_required", "gate requires a token", nil)
 	}
 	want := JobPlanning
-	if g.Kind == GatePublish {
+	if kind == GatePublish {
 		want = JobValidating
-		if g.ValidatedHeadSHA == "" || g.RepositoryID == 0 || g.BaseRef == "" {
-			return JobEvent{}, Permanent(KindInvalid, "gate_binding_incomplete", "publish gate requires head SHA, repository, and base ref", nil)
-		}
 	}
 	if j.State != want {
-		return JobEvent{}, Permanent(KindFailedPrecondition, "illegal_transition",
-			string(g.Kind)+" gate cannot open from "+string(j.State), nil)
+		return JobEvent{}, precondition("illegal_transition", string(kind)+" gate cannot open from "+string(j.State))
 	}
-	if g.PlanRevision == 0 {
-		g.PlanRevision = j.PlanRevision
+	g := Gate{Kind: kind, Token: token, GateBinding: j.Candidate(), OpenedAt: at}
+	if kind == GatePlan {
+		g.GateBinding = GateBinding{PlanRevision: j.PlanRevision}
 	}
-	g.OpenedAt = at
+	if !g.GateBinding.Matches(kind, g.GateBinding) {
+		return JobEvent{}, Permanent(KindInvalid, "gate_binding_incomplete", "gate requires a complete binding", nil)
+	}
 	if j.Policy.GateTimeout > 0 {
 		g.ExpiresAt = at.Add(j.Policy.GateTimeout)
 	}
 	j.Gate = &g
-	ev, err := j.Transition(JobAwaitingApproval, at, "gate_opened", UserID{})
+	ev, err := j.transition(JobAwaitingApproval, at, "gate_opened", UserID{})
 	if err != nil {
 		j.Gate = nil
+		return JobEvent{}, err
 	}
-	return ev, err
+	ev.GateKind = kind
+	return ev, nil
 }
 
 // CheckGate validates a decision against the open gate without changing the
 // job. It fails with KindFailedPrecondition and code no_open_gate,
-// stale_gate_token, gate_expired, or revise_not_allowed.
+// stale_gate_token, gate_binding_stale, gate_expired, cancellation_pending,
+// or revise_not_allowed.
 func (j *Job) CheckGate(kind GateKind, token string, decision GateDecision, now time.Time) error {
 	switch decision {
 	case GateApprove, GateReject, GateRevise:
@@ -331,28 +403,91 @@ func (j *Job) CheckGate(kind GateKind, token string, decision GateDecision, now 
 		return Permanent(KindInvalid, "unknown_decision", "unknown gate decision", nil)
 	}
 	if j.State != JobAwaitingApproval || j.Gate == nil || j.Gate.Kind != kind {
-		return Permanent(KindFailedPrecondition, "no_open_gate", "no matching open gate", nil)
+		return precondition("no_open_gate", "no matching open gate")
 	}
 	if subtle.ConstantTimeCompare([]byte(j.Gate.Token), []byte(token)) != 1 {
-		return Permanent(KindFailedPrecondition, "stale_gate_token", "gate token is stale or foreign", nil)
+		return precondition("stale_gate_token", "gate token is stale or foreign")
+	}
+	if !j.Gate.GateBinding.Matches(kind, j.Candidate()) {
+		return precondition("gate_binding_stale", "a bound input changed after the gate opened")
 	}
 	if j.Gate.Expired(now) {
-		return Permanent(KindFailedPrecondition, "gate_expired", "gate has expired", nil)
+		return precondition("gate_expired", "gate has expired")
+	}
+	if j.CancellationPending() {
+		return precondition("cancellation_pending", "job has a pending cancellation")
 	}
 	if decision == GateRevise && kind != GatePlan {
-		return Permanent(KindFailedPrecondition, "revise_not_allowed", "only a plan gate accepts revision", nil)
+		return precondition("revise_not_allowed", "only a plan gate accepts revision")
 	}
 	return nil
 }
 
-// RequestCancel records the first cancellation intent. It returns false
-// without change when the job is terminal or already has an intent.
-func (j *Job) RequestCancel(intent CancellationIntent) bool {
+// DecideGate applies a validated decision to the open gate and returns the
+// event to persist. Approve records the approval for the gate's binding and
+// moves a plan gate to running or a publish gate to publishing; reject
+// moves to rejected; revise returns a plan gate to planning. now is the
+// database time used for expiry.
+func (j *Job) DecideGate(kind GateKind, token string, decision GateDecision, now time.Time, actor UserID) (JobEvent, error) {
+	if err := j.CheckGate(kind, token, decision, now); err != nil {
+		return JobEvent{}, err
+	}
+	saved := *j
+	var to JobState
+	switch {
+	case decision == GateReject:
+		to = JobRejected
+	case decision == GateRevise:
+		to = JobPlanning
+	case kind == GatePlan:
+		j.ApprovedPlanRevision = j.Gate.PlanRevision
+		to = JobRunning
+	default:
+		b := j.Gate.GateBinding
+		j.ApprovedPublish = &b
+		to = JobPublishing
+	}
+	ev, err := j.transition(to, now, "gate_"+string(decision), actor)
+	if err != nil {
+		*j = saved
+		return JobEvent{}, err
+	}
+	ev.GateKind, ev.Decision = kind, decision
+	return ev, nil
+}
+
+// ExpireGate handles a gate timeout wake-up at database time now. If the
+// open gate has expired it is invalidated and a policy-driven cancellation
+// with reason approval_timeout is recorded; normal cleanup then reaches
+// cancelled. It returns false without change when no expired gate is open,
+// so a stale wake-up is harmless.
+func (j *Job) ExpireGate(now time.Time) (JobEvent, bool) {
+	if j.State != JobAwaitingApproval || j.Gate == nil || !j.Gate.Expired(now) || j.Cancellation != nil {
+		return JobEvent{}, false
+	}
+	j.Gate = nil
+	return j.RequestCancel(CancellationIntent{
+		Source:      SourceRef{Source: SourceSystem, Key: "approval_timeout:" + j.ID.String()},
+		Reason:      "approval_timeout",
+		RequestedAt: now,
+	})
+}
+
+// RequestCancel records the first cancellation intent and returns the
+// sequenced event that carries it. It returns false without change when the
+// job is terminal or already has an intent.
+func (j *Job) RequestCancel(intent CancellationIntent) (JobEvent, bool) {
 	if j.State.Terminal() || j.Cancellation != nil {
-		return false
+		return JobEvent{}, false
 	}
 	j.Cancellation = &intent
-	j.Version++
-	j.UpdatedAt = intent.RequestedAt
-	return true
+	reason := intent.Reason
+	if reason == "" {
+		reason = "cancel_requested"
+	}
+	c := intent
+	return j.record(JobEvent{
+		From: j.State, To: j.State, Reason: reason, ActorUserID: intent.ActorUserID,
+		Cancellation: &c, At: intent.RequestedAt,
+	}), true
 }

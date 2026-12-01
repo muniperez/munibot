@@ -1,6 +1,7 @@
 package portstest
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -45,12 +46,15 @@ func (n *Notifier) NotifyJob(_ context.Context, x ports.JobNotification) error {
 	return nil
 }
 
-// NotifyChat records r.
+// NotifyChat records r. It rejects a reply without a private route.
 func (n *Notifier) NotifyChat(_ context.Context, r ports.ChatReply) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.Err != nil {
 		return n.Err
+	}
+	if !r.Route.Private || r.Route.Destination == "" {
+		return domain.Permanent(domain.KindInvalid, "reply_route_not_private", "chat replies require a private route", nil)
 	}
 	n.Chats = append(n.Chats, r)
 	return nil
@@ -336,26 +340,36 @@ func (s *Sandboxes) ListSandboxes(context.Context) ([]ports.Sandbox, error) {
 	return out, nil
 }
 
-// GitHub is an in-memory [ports.GitHubDelivery]. It refuses force pushes
-// (ExpectedRemoteSHA mismatch) and records every write. Set FailNext to make
-// the next write return that error after applying it, simulating a lost
-// response.
+// GitHub is an in-memory [ports.GitHubDelivery]. Branches, pull requests,
+// and comments are scoped by repository ID, as on GitHub. It refuses force
+// pushes (ExpectedRemoteSHA mismatch) and records every write. Set FailNext
+// to make the next write return that error after applying it, simulating a
+// lost response.
 type GitHub struct {
 	mu       sync.Mutex
 	branches map[string]string
-	PRs      []ports.PullRequest
-	prBodies map[int]string
-	comments map[int64]string
-	issueOf  map[int64]int
+	prs      []fakePR
+	comments map[int64]fakeComment
 	nextID   int64
 	FailNext error
 	Writes   int
 }
 
+type fakePR struct {
+	repo int64
+	pr   ports.PullRequest
+	body string
+}
+
+type fakeComment struct {
+	repo  int64
+	issue int
+	body  string
+}
+
 func (g *GitHub) init() {
 	if g.branches == nil {
-		g.branches, g.prBodies = map[string]string{}, map[int]string{}
-		g.comments, g.issueOf = map[int64]string{}, map[int64]int{}
+		g.branches, g.comments = map[string]string{}, map[int64]fakeComment{}
 	}
 }
 
@@ -388,17 +402,30 @@ func (g *GitHub) PushBranch(_ context.Context, req ports.PushRequest) error {
 }
 
 // FindPullRequests implements [ports.GitHubDelivery].
-func (g *GitHub) FindPullRequests(_ context.Context, _ domain.Repository, head, base, marker string) ([]ports.PullRequest, error) {
+func (g *GitHub) FindPullRequests(_ context.Context, repo domain.Repository, head, base, marker string) ([]ports.PullRequest, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.init()
 	var out []ports.PullRequest
-	for _, pr := range g.PRs {
-		if pr.Head == head && pr.Base == base && strings.Contains(g.prBodies[pr.Number], marker) {
-			out = append(out, pr)
+	for _, p := range g.prs {
+		if p.repo == repo.ID && p.pr.Head == head && p.pr.Base == base && strings.Contains(p.body, marker) {
+			out = append(out, p.pr)
 		}
 	}
 	return out, nil
+}
+
+// PullRequests returns the pull requests created in repositoryID, for
+// assertions.
+func (g *GitHub) PullRequests(repositoryID int64) []ports.PullRequest {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var out []ports.PullRequest
+	for _, p := range g.prs {
+		if p.repo == repositoryID {
+			out = append(out, p.pr)
+		}
+	}
+	return out
 }
 
 // CreateDraftPullRequest implements [ports.GitHubDelivery].
@@ -406,52 +433,64 @@ func (g *GitHub) CreateDraftPullRequest(_ context.Context, req ports.DraftPRRequ
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.init()
+	if req.Repository.ID == 0 {
+		return ports.PullRequest{}, domain.Permanent(domain.KindInvalid, "repository_required", "repository ID required", nil)
+	}
+	number := 1
+	for _, p := range g.prs {
+		if p.repo == req.Repository.ID {
+			number++
+		}
+	}
 	g.nextID++
 	pr := ports.PullRequest{
-		ID: g.nextID, Number: len(g.PRs) + 1, Head: req.Head, Base: req.Base,
+		ID: g.nextID, Number: number, Head: req.Head, Base: req.Base,
 		HeadSHA: g.branches[refKey(req.Repository, req.Head)], Draft: true, Open: true,
-		URL: fmt.Sprintf("https://github.example/%s/pull/%d", req.Repository.FullName(), len(g.PRs)+1),
+		URL: fmt.Sprintf("https://github.example/%s/pull/%d", req.Repository.FullName(), number),
 	}
-	g.PRs = append(g.PRs, pr)
-	g.prBodies[pr.Number] = req.Body
+	g.prs = append(g.prs, fakePR{repo: req.Repository.ID, pr: pr, body: req.Body})
 	return pr, g.wrote()
 }
 
 // FindIssueComments implements [ports.GitHubDelivery].
-func (g *GitHub) FindIssueComments(_ context.Context, _ domain.Repository, issueNumber int, marker string) ([]ports.IssueComment, error) {
+func (g *GitHub) FindIssueComments(_ context.Context, repo domain.Repository, issueNumber int, marker string) ([]ports.IssueComment, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.init()
 	var out []ports.IssueComment
-	for id, body := range g.comments {
-		if g.issueOf[id] == issueNumber && strings.Contains(body, marker) {
+	for id, c := range g.comments {
+		if c.repo == repo.ID && c.issue == issueNumber && strings.Contains(c.body, marker) {
 			out = append(out, ports.IssueComment{ID: id})
 		}
 	}
-	slices.SortFunc(out, func(a, b ports.IssueComment) int { return int(a.ID - b.ID) })
+	slices.SortFunc(out, func(a, b ports.IssueComment) int { return cmp.Compare(a.ID, b.ID) })
 	return out, nil
 }
 
 // CreateIssueComment implements [ports.GitHubDelivery].
-func (g *GitHub) CreateIssueComment(_ context.Context, _ domain.Repository, issueNumber int, body string) (ports.IssueComment, error) {
+func (g *GitHub) CreateIssueComment(_ context.Context, repo domain.Repository, issueNumber int, body string) (ports.IssueComment, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.init()
+	if repo.ID == 0 {
+		return ports.IssueComment{}, domain.Permanent(domain.KindInvalid, "repository_required", "repository ID required", nil)
+	}
 	g.nextID++
-	g.comments[g.nextID] = body
-	g.issueOf[g.nextID] = issueNumber
+	g.comments[g.nextID] = fakeComment{repo: repo.ID, issue: issueNumber, body: body}
 	return ports.IssueComment{ID: g.nextID}, g.wrote()
 }
 
-// UpdateIssueComment implements [ports.GitHubDelivery].
-func (g *GitHub) UpdateIssueComment(_ context.Context, _ domain.Repository, commentID int64, body string) error {
+// UpdateIssueComment implements [ports.GitHubDelivery]. A comment in another
+// repository is not found.
+func (g *GitHub) UpdateIssueComment(_ context.Context, repo domain.Repository, commentID int64, body string) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.init()
-	if _, ok := g.comments[commentID]; !ok {
+	c, ok := g.comments[commentID]
+	if !ok || c.repo != repo.ID {
 		return notFound()
 	}
-	g.comments[commentID] = body
+	c.body = body
+	g.comments[commentID] = c
 	return g.wrote()
 }
 
@@ -459,7 +498,7 @@ func (g *GitHub) UpdateIssueComment(_ context.Context, _ domain.Repository, comm
 func (g *GitHub) CommentBody(id int64) string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.comments[id]
+	return g.comments[id].body
 }
 
 // ControlPlane records calls and delegates to optional funcs; unset funcs

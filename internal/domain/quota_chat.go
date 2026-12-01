@@ -84,6 +84,9 @@ type ChatMessage struct {
 	// Content is bounded, redacted text.
 	Content string
 	Source  SourceRef
+	// Route is the verified private destination for replies, persisted at
+	// admission. Replies are delivered only to Route, never to Source.
+	Route ReplyRoute
 	// ReplyTo links an assistant message to its user message.
 	ReplyTo ChatMessageID
 	RunID   RunID
@@ -98,3 +101,30 @@ const (
 	ChatHistoryMaxExchanges = 20
 	ChatHistoryMaxBytes     = 32 << 10
 )
+
+// ReplyRoute is a verified private reply destination for one user, such as
+// the user's Discord DM channel or their console session. The adapter that
+// verified it supplies it at admission; the control plane rejects a route
+// whose Recipient is not the authenticated identity or that is not private.
+type ReplyRoute struct {
+	Source Source
+	// Destination is the adapter-specific private destination, e.g. a
+	// Discord DM channel ID or "console".
+	Destination string
+	// Recipient is the external identity the destination is private to.
+	Recipient ExternalIdentity
+	// Private is true only when the adapter verified the destination is
+	// visible to Recipient alone.
+	Private bool
+}
+
+// ValidateFor checks that r is a private route for id.
+func (r ReplyRoute) ValidateFor(id ExternalIdentity) error {
+	if r.Source == "" || r.Destination == "" {
+		return Permanent(KindInvalid, "reply_route_incomplete", "chat requires a reply destination", nil)
+	}
+	if !r.Private || r.Recipient.Provider != id.Provider || r.Recipient.Subject != id.Subject || id.Subject == "" {
+		return Permanent(KindPermissionDenied, "reply_route_not_private", "chat replies require a private destination for the caller", nil)
+	}
+	return nil
+}
