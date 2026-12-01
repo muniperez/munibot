@@ -81,9 +81,10 @@ func (p *terminalProcess) terminate() { p.signalOnce.Do(func() { terminateTree(p
 func (p *terminalProcess) stop() {
 	p.once.Do(func() {
 		p.terminate()
+		// Closing the master first: on macOS unread output blocks the reap.
+		_ = p.tty.Close()
 		_ = p.cmd.Wait()
 		close(p.done)
-		_ = p.tty.Close()
 		<-p.exited
 	})
 }

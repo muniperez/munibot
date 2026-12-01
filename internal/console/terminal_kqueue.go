@@ -15,7 +15,9 @@ func waitExit(pid int, _ <-chan struct{}) {
 		return
 	}
 	defer syscall.Close(kq)
-	ev := syscall.Kevent_t{Ident: uint64(pid), Filter: syscall.EVFILT_PROC, Flags: syscall.EV_ADD | syscall.EV_ONESHOT, Fflags: syscall.NOTE_EXIT}
+	var ev syscall.Kevent_t
+	syscall.SetKevent(&ev, pid, syscall.EVFILT_PROC, syscall.EV_ADD|syscall.EV_ONESHOT)
+	ev.Fflags = syscall.NOTE_EXIT
 	out := make([]syscall.Kevent_t, 1)
 	for {
 		n, err := syscall.Kevent(kq, []syscall.Kevent_t{ev}, out, nil)

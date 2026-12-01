@@ -467,7 +467,7 @@ func TestTerminalSessionTimeout(t *testing.T) {
 }
 
 func TestTerminalKillsSameGroupChildAfterLeaderExit(t *testing.T) {
-	f := newTermFixture(t, LoginCommand{Executable: "/bin/sh", Args: []string{"-c", "sleep 60 & echo child=$!"}}, time.Minute)
+	f := newTermFixture(t, LoginCommand{Executable: "/bin/sh", Args: []string{"-c", "trap '' HUP; sleep 60 & echo child=$!"}}, time.Minute)
 	f.owner()
 	out, status := readAll(t, f.dialOK(t))
 	m := regexp.MustCompile(`child=(\d+)`).FindStringSubmatch(out)

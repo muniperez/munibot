@@ -432,10 +432,6 @@ type terminalExiter interface {
 	terminate()
 }
 
-// terminalDrainTimeout bounds how long pump waits for buffered output after
-// the leader exited and its group was killed.
-const terminalDrainTimeout = 2 * time.Second
-
 // pump streams between conn and proc until the command exits, the client
 // disconnects, input backs up, or the session deadline fires, then stops the
 // process tree.
@@ -521,11 +517,15 @@ func (t *Terminal) pump(parent context.Context, conn *websocket.Conn, proc termi
 		// Same-group descendants may still hold the pty open: kill them,
 		// then let the reader drain what is already buffered.
 		x.terminate()
+		reason = "exited"
 		select {
 		case <-outDone:
-		case <-time.After(terminalDrainTimeout):
+		case reason = <-inDone:
+		case <-deadline:
+			reason = "timeout"
+		case <-parent.Done():
+			reason = "disconnected"
 		}
-		reason = "exited"
 	case reason = <-inDone:
 	case <-deadline:
 		reason = "timeout"
