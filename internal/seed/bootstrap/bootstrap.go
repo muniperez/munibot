@@ -128,8 +128,9 @@ const DefaultHealthPath = "/healthz"
 // Host paths shared with the release packaging (deploy/install.sh and
 // deploy/systemd/munibot.service) and the daemon.
 const (
-	configPath        = "/etc/munibot/config.yaml"
-	secretsDir        = "/etc/munibot/secrets"
+	configDir         = "/etc/munibot"
+	configPath        = configDir + "/config.yaml"
+	secretsDir        = configDir + "/secrets"
 	databaseURLPath   = secretsDir + "/database-url"
 	daemonAuthKeyPath = secretsDir + "/tailscale-auth-key"
 	tsnetStateDir     = "/var/lib/munibot/tsnet"

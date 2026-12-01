@@ -273,11 +273,11 @@ func daemonTailnetStage(cfg *Config) *stage {
 			if _, err := h.exec(ctx, Command{
 				Name: "daemon_tailnet.apply",
 				Script: script(
-					`install -d -o root -g munibot -m 0750 `+secretsDir,
+					`install -d -o munibot -g munibot -m 0700 `+secretsDir,
 					`umask 077`,
 					`cat > `+daemonAuthKeyPath+`.seed`,
-					`chown root:munibot `+daemonAuthKeyPath+`.seed`,
-					`chmod 0640 `+daemonAuthKeyPath+`.seed`,
+					`chown munibot:munibot `+daemonAuthKeyPath+`.seed`,
+					`chmod 0600 `+daemonAuthKeyPath+`.seed`,
 					`mv -f `+daemonAuthKeyPath+`.seed `+daemonAuthKeyPath,
 					`systemctl restart munibot`,
 				),
