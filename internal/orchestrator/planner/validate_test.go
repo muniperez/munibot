@@ -174,6 +174,11 @@ func TestValidateOwnedPaths(t *testing.T) {
 	base := Constraints{Checkout: root, ProtectedPaths: []string{"deploy/prod/", "ops/*.yml"}}
 	optIn := base
 	optIn.ProtectedOptIns = []string{".github/workflows/"}
+	wild := Constraints{Checkout: root, ProtectedPaths: []string{"*/pipeline.yml"}}
+	wildOptIn := wild
+	wildOptIn.ProtectedOptIns = []string{"*/pipeline.yml"}
+	partialOptIn := base
+	partialOptIn.ProtectedOptIns = []string{".github/workflows/ci.yml"}
 	scoped := base
 	scoped.AllowedPaths = []string{"src/", "README.md"}
 
@@ -201,6 +206,9 @@ func TestValidateOwnedPaths(t *testing.T) {
 		{"project protected", "deploy/prod/app.yml", base, "path_denied", false},
 		{"project protected parent", "deploy/", base, "path_denied", false},
 		{"project glob parent", "ops/", base, "path_denied", false},
+		{"leading wildcard glob parent", "svc/", wild, "path_denied", false},
+		{"leading wildcard glob opted in", "svc/", wildOptIn, "", true},
+		{"partial opt-in does not cover parent", ".github/", partialOptIn, "path_denied", false},
 		{"workflow opted in", ".github/workflows/ci.yml", optIn, "", true},
 		{"workflow parent opted in", ".github/", optIn, "", true},
 		{"symlink alias", "link/x.go", base, "path_alias", false},
@@ -242,5 +250,36 @@ func TestValidateCaseAlias(t *testing.T) {
 	err := Validate(doc(task("a", []string{"src/x.go"})), Constraints{Checkout: root})
 	if !hasCode(err, "path_alias") {
 		t.Fatalf("Validate = %v, want path_alias", err)
+	}
+}
+
+func TestValidateScanFailsClosed(t *testing.T) {
+	root := t.TempDir()
+	for _, f := range []string{"big/a.go", "big/b.go", "big/c.go"} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(root, f)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, f), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := maxScanEntries
+	maxScanEntries = 2
+	t.Cleanup(func() { maxScanEntries = old })
+	if err := Validate(doc(task("a", []string{"big/"})), Constraints{Checkout: root}); !hasCode(err, "path_denied") {
+		t.Fatalf("over-cap scan: %v, want path_denied", err)
+	}
+	maxScanEntries = old
+
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	locked := filepath.Join(root, "big", "locked")
+	if err := os.Mkdir(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	if err := Validate(doc(task("a", []string{"big/"})), Constraints{Checkout: root}); !hasCode(err, "path_denied") {
+		t.Fatalf("unreadable subtree: %v, want path_denied", err)
 	}
 }

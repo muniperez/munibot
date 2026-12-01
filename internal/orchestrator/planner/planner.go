@@ -70,6 +70,11 @@ type AttemptOutcome struct {
 	Attempt  int
 	Accepted bool
 	Issues   []Issue
+	// SessionFailed marks an attempt whose session did not produce an answer.
+	SessionFailed bool
+	// CleanupUncertain is reported by the adapter when it could not confirm
+	// that the session's local resources were released.
+	CleanupUncertain bool
 }
 
 // Result holds the validated plan candidate and per-attempt outcomes.
@@ -77,6 +82,9 @@ type Result struct {
 	// Plan is the immutable candidate, with Revision = Job.PlanRevision+1.
 	Plan     domain.Plan
 	Outcomes []AttemptOutcome
+	// CleanupUncertain is true if any attempt's session reported uncertain
+	// cleanup, on success or failure; the caller must reconcile resources.
+	CleanupUncertain bool
 }
 
 // Planner runs planning sessions on one worker.
@@ -111,7 +119,8 @@ func (p *Planner) logger() *slog.Logger {
 // second rejection returns a domain error with code "plan_invalid" that wraps
 // a *ValidationError, and Result.Outcomes still reports both attempts.
 // Session failures are returned wrapped (a *workers.Error stays reachable via
-// errors.As) and do not consume the correction attempt.
+// errors.As) and do not consume the correction attempt. Context cancellation
+// is checked before accepting a plan or starting a correction.
 func (p *Planner) Plan(ctx context.Context, in Input) (Result, error) {
 	if err := checkInput(in); err != nil {
 		return Result{}, err
@@ -131,9 +140,17 @@ func (p *Planner) Plan(ctx context.Context, in Input) (Result, error) {
 	var correction *Correction
 	for i := 1; i <= MaxAttempts; i++ {
 		attempt := in.PriorAttempts + i
-		output, err := p.runSession(ctx, in, attempt, BuildPrompt(in, correction))
+		if err := ctx.Err(); err != nil {
+			return res, fmt.Errorf("planner attempt %d: %w", attempt, err)
+		}
+		output, cleanupUncertain, err := p.runSession(ctx, in, attempt, BuildPrompt(in, correction))
+		res.CleanupUncertain = res.CleanupUncertain || cleanupUncertain
 		if err != nil {
-			log.Warn("planner session failed", slog.Int("attempt", attempt), slog.Any("error", err))
+			res.Outcomes = append(res.Outcomes, AttemptOutcome{Attempt: attempt, SessionFailed: true, CleanupUncertain: cleanupUncertain})
+			log.Warn("planner session failed", slog.Int("attempt", attempt), slog.Bool("cleanup_uncertain", cleanupUncertain), slog.Any("error", err))
+			return res, fmt.Errorf("planner attempt %d: %w", attempt, err)
+		}
+		if err := ctx.Err(); err != nil {
 			return res, fmt.Errorf("planner attempt %d: %w", attempt, err)
 		}
 		doc, err := Parse([]byte(output))
@@ -145,7 +162,7 @@ func (p *Planner) Plan(ctx context.Context, in Input) (Result, error) {
 			return res, fmt.Errorf("planner attempt %d: validate: %w", attempt, err)
 		}
 		if verr == nil {
-			res.Outcomes = append(res.Outcomes, AttemptOutcome{Attempt: attempt, Accepted: true})
+			res.Outcomes = append(res.Outcomes, AttemptOutcome{Attempt: attempt, Accepted: true, CleanupUncertain: cleanupUncertain})
 			res.Plan = domain.Plan{
 				JobID:          in.Job.ID,
 				Ownership:      in.Job.Ownership,
@@ -159,7 +176,7 @@ func (p *Planner) Plan(ctx context.Context, in Input) (Result, error) {
 				slog.Int("subtasks", len(doc.Subtasks)))
 			return res, nil
 		}
-		res.Outcomes = append(res.Outcomes, AttemptOutcome{Attempt: attempt, Issues: verr.Issues})
+		res.Outcomes = append(res.Outcomes, AttemptOutcome{Attempt: attempt, Issues: verr.Issues, CleanupUncertain: cleanupUncertain})
 		log.Warn("plan rejected", slog.Int("attempt", attempt), slog.Int("issues", len(verr.Issues)))
 		correction = &Correction{Issues: verr.Issues}
 		if len(output) <= MaxPlanBytes {
@@ -193,9 +210,17 @@ func checkInput(in Input) error {
 }
 
 // runSession starts one read-only manager session and returns its final
-// assistant message. Permission requests are decided by the worker policy
+// answer. Permission requests are decided by the worker policy
 // with the manager role, so writes are refused.
-func (p *Planner) runSession(ctx context.Context, in Input, attempt int, prompt string) (string, error) {
+//
+// The answer is the concatenated text of the final turn: all assistant
+// messages after the last tool activity or permission request. Adapters may
+// split one answer across events (each event is bounded by
+// workers.MaxEventBytes, and headless adapters truncate text further), so
+// concatenation lets a plan reach MaxPlanBytes. Accumulation stops just past
+// MaxPlanBytes so Parse rejects oversized answers without unbounded memory.
+// cleanupUncertain reflects the terminal result on success and failure.
+func (p *Planner) runSession(ctx context.Context, in Input, attempt int, prompt string) (output string, cleanupUncertain bool, err error) {
 	approval := workers.ApprovalMode(approvalOf(in))
 	attemptID := workers.AttemptID(fmt.Sprintf("%s:plan:%d", in.Job.ID, attempt))
 	req := workers.StartRequest{
@@ -218,21 +243,29 @@ func (p *Planner) runSession(ctx context.Context, in Input, attempt int, prompt 
 	}
 	sess, err := p.Worker.Start(ctx, req)
 	if err != nil {
-		return "", fmt.Errorf("start planning session: %w", err)
+		return "", false, fmt.Errorf("start planning session: %w", err)
 	}
 	defer sess.Close()
 
 	eval := policy.Evaluator{Logger: p.logger()}
-	var final string
+	var answer strings.Builder
+	newTurn := false
 	var result *workers.SessionResult
 	var denied error
 	for ev := range sess.Events() {
 		switch ev.Kind {
 		case workers.EventAssistantMessage:
-			// The final answer is the last complete assistant message;
-			// earlier messages and tool activity are ignored.
-			final = ev.Text
+			if newTurn {
+				answer.Reset()
+				newTurn = false
+			}
+			if room := MaxPlanBytes + 1 - answer.Len(); room > 0 {
+				answer.WriteString(ev.Text[:min(len(ev.Text), room)])
+			}
+		case workers.EventToolActivity:
+			newTurn = true
 		case workers.EventPermissionRequested:
+			newTurn = true
 			if ev.Permission == nil {
 				continue
 			}
@@ -256,21 +289,24 @@ func (p *Planner) runSession(ctx context.Context, in Input, attempt int, prompt 
 			result = ev.Result
 		}
 	}
+	if result != nil {
+		cleanupUncertain = result.CleanupUncertain
+	}
 	if denied != nil {
-		return "", denied
+		return "", cleanupUncertain, denied
 	}
 	if result == nil {
-		return "", &workers.Error{Kind: workers.ErrOutputProtocolInvalid, Provider: in.Route.Provider,
+		return "", false, &workers.Error{Kind: workers.ErrOutputProtocolInvalid, Provider: in.Route.Provider,
 			Transport: in.Route.Transport, Diagnostic: "planning session ended without a result"}
 	}
 	if result.Outcome != workers.OutcomeSuccess {
 		if result.Error != nil {
-			return "", fmt.Errorf("planning session %s: %w", result.Outcome, result.Error)
+			return "", cleanupUncertain, fmt.Errorf("planning session %s: %w", result.Outcome, result.Error)
 		}
-		return "", &workers.Error{Kind: workers.ErrSessionFailed, Provider: in.Route.Provider,
+		return "", cleanupUncertain, &workers.Error{Kind: workers.ErrSessionFailed, Provider: in.Route.Provider,
 			Transport: in.Route.Transport, Diagnostic: "planning session did not succeed"}
 	}
-	return final, nil
+	return answer.String(), cleanupUncertain, nil
 }
 
 func approvalOf(in Input) domain.ApprovalPolicy {

@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
-	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -292,16 +291,8 @@ func covers(root, entry string) bool {
 	return !strings.HasSuffix(entry, "/") && entry == root
 }
 
-// builtinProtectedDirs mirrors the CI directories that policy protects, so a
-// plan cannot own a parent directory covering them. Protected file names
-// anywhere in a covered subtree are found by scanning the checkout.
-var builtinProtectedDirs = []string{".github/workflows", ".circleci", ".buildkite"}
-
-var protectedNames = map[string]bool{
-	".gitlab-ci.yml": true, ".travis.yml": true, "azure-pipelines.yml": true, "jenkinsfile": true,
-}
-
-const maxScanEntries = 50000
+// maxScanEntries bounds the protected-name scan of one owned directory.
+var maxScanEntries = 50000
 
 var discardLogger = slog.New(slog.NewTextHandler(io.Discard, nil))
 
@@ -326,89 +317,89 @@ func (v *validator) checkPolicy(rel, entry string, isDir bool) string {
 	if !isDir {
 		return ""
 	}
-	lower := strings.ToLower(rel) + "/"
-	for _, p := range append(slices.Clone(builtinProtectedDirs), literalProtected(v.c.ProtectedPaths)...) {
-		if strings.HasPrefix(strings.ToLower(p)+"/", lower) {
-			if ok, _ := v.writeAllowed(p, entry); !ok {
-				return "directory covers a protected path that is not opted in"
-			}
-		}
+	protected := slices.Clone(v.c.ProtectedPaths)
+	for _, d := range policy.BuiltinProtectedDirs() {
+		protected = append(protected, d+"/")
 	}
-	for _, pattern := range v.c.ProtectedPaths {
-		prefix, isGlob := globPrefix(pattern)
-		if !isGlob || prefix == "." {
-			continue
-		}
-		// Refuse if the glob's region lies under the directory, or the
-		// directory lies inside the glob's region.
-		lp := strings.ToLower(prefix) + "/"
-		if !strings.HasPrefix(lp, lower) && !strings.HasPrefix(lower, lp) {
-			continue
-		}
-		if !slices.ContainsFunc(v.c.ProtectedOptIns, func(o string) bool { return strings.EqualFold(strings.TrimSpace(o), strings.TrimSpace(pattern)) }) {
+	for _, p := range protected {
+		if policy.SubtreeMayMatch(rel, p) && !v.optedIn(p) {
 			return "directory covers a protected path that is not opted in"
 		}
 	}
 	return v.scanProtectedNames(rel, entry)
 }
 
-// literalProtected returns project protected patterns without glob
-// characters, normalized to paths without a trailing "/" or "/**".
-func literalProtected(patterns []string) []string {
-	var out []string
-	for _, p := range patterns {
-		p = strings.TrimPrefix(strings.TrimSpace(p), "./")
-		if strings.ContainsAny(p, "*?[") && !strings.HasSuffix(p, "/**") {
+// optedIn reports whether the opt-ins cover everything protected pattern p
+// can match: an identical opt-in, a subtree opt-in containing p's literal
+// region, or (for a literal file) a matching opt-in.
+func (v *validator) optedIn(p string) bool {
+	norm := func(s string) string {
+		s = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(s), "./"))
+		if d, ok := strings.CutSuffix(s, "/**"); ok {
+			s = d + "/"
+		}
+		return s
+	}
+	np := norm(p)
+	literal := !strings.ContainsAny(np, "*?[")
+	region := strings.TrimSuffix(np, "/")
+	for _, o := range v.c.ProtectedOptIns {
+		no := norm(o)
+		if no == "" {
 			continue
 		}
-		p = strings.TrimSuffix(strings.TrimSuffix(p, "/**"), "/")
-		if p != "" && !strings.ContainsAny(p, "*?[") {
-			out = append(out, p)
+		if no == np {
+			return true
+		}
+		if !literal {
+			continue
+		}
+		if od, ok := strings.CutSuffix(no, "/"); ok && !strings.ContainsAny(od, "*?[") &&
+			(region == od || strings.HasPrefix(region, od+"/")) {
+			return true
+		}
+		if !strings.HasSuffix(np, "/") && policy.MatchesPattern(region, []string{o}) {
+			return true
 		}
 	}
-	return out
-}
-
-// globPrefix returns the literal directory prefix of a glob pattern.
-func globPrefix(pattern string) (string, bool) {
-	pattern = strings.TrimPrefix(strings.TrimSpace(pattern), "./")
-	if strings.HasSuffix(pattern, "/**") && !strings.ContainsAny(strings.TrimSuffix(pattern, "/**"), "*?[") {
-		return "", false
-	}
-	i := strings.IndexAny(pattern, "*?[")
-	if i < 0 {
-		return "", false
-	}
-	return path.Dir(pattern[:i] + "x"), true
+	return false
 }
 
 // scanProtectedNames walks the owned directory in the pinned checkout for
-// protected CI file names. The walk is bounded; write-time policy still
-// protects anything beyond the bound.
+// protected CI file names. It fails closed: an unreadable entry or a subtree
+// larger than maxScanEntries rejects the ownership.
 func (v *validator) scanProtectedNames(rel, entry string) string {
 	root := filepath.Join(v.c.Checkout, filepath.FromSlash(rel))
-	if fi, err := os.Lstat(root); err != nil || !fi.IsDir() {
+	fi, err := os.Lstat(root)
+	if errors.Is(err, fs.ErrNotExist) {
 		return ""
 	}
+	if err != nil || !fi.IsDir() {
+		return "directory cannot be scanned for protected paths"
+	}
+	names := policy.BuiltinProtectedFileNames()
 	var denied string
 	seen := 0
 	errStop := errors.New("stop")
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return nil
+			denied = "directory cannot be fully scanned for protected paths"
+			return errStop
 		}
 		if seen++; seen > maxScanEntries {
+			denied = "directory is too large to verify protected paths"
 			return errStop
 		}
 		if d.IsDir() && strings.EqualFold(d.Name(), ".git") {
 			return filepath.SkipDir
 		}
-		if d.IsDir() || !protectedNames[strings.ToLower(d.Name())] {
+		if d.IsDir() || !slices.Contains(names, strings.ToLower(d.Name())) {
 			return nil
 		}
 		r, err := filepath.Rel(v.c.Checkout, p)
 		if err != nil {
-			return nil
+			denied = "directory cannot be fully scanned for protected paths"
+			return errStop
 		}
 		if ok, _ := v.writeAllowed(filepath.ToSlash(r), entry); !ok {
 			denied = "directory covers a protected path that is not opted in"
@@ -416,6 +407,9 @@ func (v *validator) scanProtectedNames(rel, entry string) string {
 		}
 		return nil
 	})
+	if denied == "" && err != nil {
+		denied = "directory cannot be fully scanned for protected paths"
+	}
 	return denied
 }
 

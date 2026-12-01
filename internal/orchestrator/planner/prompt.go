@@ -105,7 +105,7 @@ func BuildPrompt(in Input, correction *Correction) string {
 	}
 
 	w("\n## Output format (trusted)\n")
-	w("Reply with exactly one JSON object as your final message: no prose, no code fences, no trailing text, no duplicate keys, no properties outside the schema. Maximum %d bytes. It must conform to this JSON Schema (Draft 2020-12):\n", MaxPlanBytes)
+	w("After any tool use, reply with exactly one JSON object as your final response (it may be streamed across several messages, but nothing else may be in it): no prose, no code fences, no trailing text, no duplicate keys, no properties outside the schema. Maximum %d bytes. It must conform to this JSON Schema (Draft 2020-12):\n", MaxPlanBytes)
 	b.Write(planSchemaJSON)
 	return b.String()
 }

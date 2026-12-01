@@ -3,6 +3,7 @@ package planner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -185,7 +186,7 @@ func TestPlanSessionFailureDoesNotConsumeCorrection(t *testing.T) {
 		Outcome: workers.OutcomeFailed, Error: &workers.Error{Kind: workers.ErrQuotaExhausted, Retryable: true},
 	}}})
 	res, err := quietPlanner(w).Plan(context.Background(), in)
-	if !errors.Is(err, workers.ErrQuotaExhausted) || len(res.Outcomes) != 0 || len(w.reqs) != 1 {
+	if !errors.Is(err, workers.ErrQuotaExhausted) || len(w.reqs) != 1 || len(res.Outcomes) != 1 || !res.Outcomes[0].SessionFailed {
 		t.Fatalf("Plan = %+v, %v", res, err)
 	}
 }
@@ -222,5 +223,86 @@ func TestPlanRevisionRequest(t *testing.T) {
 	}
 	if p := w.reqs[0].Prompt; !strings.Contains(p, "<untrusted_previous_plan>") || !strings.Contains(p, "Also add tests") {
 		t.Fatal("revision prompt lacks previous plan or feedback")
+	}
+}
+
+func TestPlanConcatenatesFinalTurn(t *testing.T) {
+	in := testInput(t)
+	var tasks []domain.PlanTask
+	for i := 0; i < 16; i++ {
+		tk := task(fmt.Sprintf("t%d", i), []string{fmt.Sprintf("pkg%d/", i)})
+		tk.Instructions = strings.Repeat("x", 7000)
+		tasks = append(tasks, tk)
+	}
+	plan := mustJSON(t, doc(tasks...))
+	if len(plan) <= workers.MaxEventBytes {
+		t.Fatalf("fixture too small: %d", len(plan))
+	}
+	script := []workers.Event{
+		{Kind: workers.EventAssistantMessage, Text: "Looking around."},
+		{Kind: workers.EventToolActivity, Tool: &workers.ToolActivity{Name: "read"}},
+	}
+	for chunk := 0; chunk < len(plan); chunk += 16 << 10 {
+		script = append(script, workers.Event{Kind: workers.EventAssistantMessage, Text: plan[chunk:min(len(plan), chunk+16<<10)]})
+	}
+	res, err := quietPlanner(newSequence(script)).Plan(context.Background(), in)
+	if err != nil || len(res.Plan.Document.Subtasks) != 16 {
+		t.Fatalf("Plan = %d subtasks, %v", len(res.Plan.Document.Subtasks), err)
+	}
+}
+
+func TestPlanReportsCleanupUncertain(t *testing.T) {
+	in := testInput(t)
+	plan := mustJSON(t, doc(task("a", []string{"a.go"})))
+	ok := append(answer(plan), workers.Event{Kind: workers.EventSessionFinished,
+		Result: &workers.SessionResult{Outcome: workers.OutcomeSuccess, CleanupUncertain: true}})
+	res, err := quietPlanner(newSequence(ok)).Plan(context.Background(), in)
+	if err != nil || !res.CleanupUncertain || !res.Outcomes[0].CleanupUncertain {
+		t.Fatalf("success: %+v, %v", res, err)
+	}
+	failed := []workers.Event{{Kind: workers.EventSessionFinished, Result: &workers.SessionResult{
+		Outcome: workers.OutcomeFailed, CleanupUncertain: true, Error: &workers.Error{Kind: workers.ErrSessionFailed}}}}
+	res, err = quietPlanner(newSequence(failed)).Plan(context.Background(), in)
+	if err == nil || !res.CleanupUncertain || !res.Outcomes[0].CleanupUncertain {
+		t.Fatalf("failure: %+v, %v", res, err)
+	}
+}
+
+// cancelOnStart cancels the planner context once the session has started,
+// while the session itself runs to completion.
+type cancelOnStart struct {
+	*sequenceWorker
+	cancel context.CancelFunc
+}
+
+func (c cancelOnStart) Start(_ context.Context, req workers.StartRequest) (workers.Session, error) {
+	s, err := c.sequenceWorker.Start(context.Background(), req)
+	c.cancel()
+	return s, err
+}
+
+func TestPlanHonorsCancellation(t *testing.T) {
+	in := testInput(t)
+	plan := mustJSON(t, doc(task("a", []string{"a.go"})))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	w := newSequence(answer(plan))
+	if _, err := quietPlanner(w).Plan(ctx, in); !errors.Is(err, context.Canceled) || len(w.reqs) != 0 {
+		t.Fatalf("pre-cancelled: %v, starts=%d", err, len(w.reqs))
+	}
+
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	res, err := quietPlanner(cancelOnStart{newSequence(answer(plan)), cancel}).Plan(ctx, in)
+	if !errors.Is(err, context.Canceled) || res.Plan.Revision != 0 {
+		t.Fatalf("cancelled during session: %+v, %v", res.Plan, err)
+	}
+
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	seq := newSequence(answer("not json"), answer(plan))
+	if _, err := quietPlanner(cancelOnStart{seq, cancel}).Plan(ctx, in); !errors.Is(err, context.Canceled) || len(seq.reqs) != 1 {
+		t.Fatalf("correction after cancel: %v, starts=%d", err, len(seq.reqs))
 	}
 }
