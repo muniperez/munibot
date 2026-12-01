@@ -3,6 +3,7 @@ package lifecycle_test
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -54,6 +55,7 @@ func newFixture(t *testing.T, policy domain.PolicySnapshot) *fixture {
 		Store: f.store, Queue: f.store, Authorizer: f.authz, Clock: f.clock, IDs: f.ids,
 		Bindings:   bindings{lifecycle.ResolvedBinding{WorkspaceID: f.ws, DefaultProject: f.project.ID}},
 		Principals: &portstest.PrincipalResolver{Store: f.store},
+		Logger:     slog.New(slog.DiscardHandler),
 	})
 	return f
 }
@@ -253,22 +255,78 @@ func TestGateStaleTokenRejectAndRevise(t *testing.T) {
 	if f.job(t, id).State != domain.JobAwaitingApproval {
 		t.Fatal("stale token advanced the job")
 	}
-	st, err := f.decide(id, "rev", domain.GatePlan, g.Token, domain.GateRevise)
-	must(t, err)
-	if st.State != domain.JobPlanning {
-		t.Fatalf("revise -> %s", st.State)
+	_, err = f.decide(id, "rev", domain.GatePlan, g.Token, domain.GateRevise)
+	wantKind(t, err, domain.KindInvalid, "revise_unsupported")
+	if f.job(t, id).State != domain.JobAwaitingApproval {
+		t.Fatal("unsupported revise changed the job")
 	}
-	// The superseded gate's token is dead; a new gate gets a fresh one.
-	f.mutate(t, id, func(j *domain.Job) { j.PlanRevision = 2 })
-	g2, err := f.svc.OpenGate(f.ctx, f.ws, id, domain.GatePlan, domain.Fence{})
-	must(t, err)
-	_, err = f.decide(id, "", domain.GatePlan, g.Token, domain.GateApprove)
-	wantKind(t, err, domain.KindFailedPrecondition, "stale_gate_token")
-	st, err = f.decide(id, "", domain.GatePlan, g2.Token, domain.GateReject)
+	st, err := f.decide(id, "", domain.GatePlan, g.Token, domain.GateReject)
 	must(t, err)
 	if st.State != domain.JobRejected {
 		t.Fatalf("reject -> %s", st.State)
 	}
+}
+
+func TestReplayIsBoundToActorAndGrants(t *testing.T) {
+	f := newFixture(t, domain.PolicySnapshot{Approval: domain.PolicyPlan})
+	id, g := planGateJob(t, f)
+	st, err := f.decide(id, "d1", domain.GatePlan, g.Token, domain.GateApprove)
+	must(t, err)
+	// The replay returns the original snapshot even after the job moved on.
+	f.mutate(t, id, func(j *domain.Job) { j.HoldReason = "later" })
+	again, err := f.decide(id, "d1", domain.GatePlan, g.Token, domain.GateApprove)
+	must(t, err)
+	if again.Version != st.Version || again.Reason != st.Reason || again.Seq != st.Seq {
+		t.Fatalf("replay = %+v want %+v", again, st)
+	}
+
+	f.authz.Revoke(f.user, f.ws)
+	_, err = f.decide(id, "d1", domain.GatePlan, g.Token, domain.GateApprove)
+	wantKind(t, err, domain.KindPermissionDenied, "denied")
+	f.authz.Allow(f.user, f.ws, domain.ActionDecideGate)
+
+	other := ports.NewID[domain.UserID](f.ids)
+	must(t, f.store.CreateUser(f.ctx, domain.User{ID: other, CreatedAt: t0}))
+	must(t, f.store.CreatePrincipal(f.ctx, domain.Principal{
+		ID: ports.NewID[domain.PrincipalID](f.ids), UserID: other, Provider: domain.ProviderDiscord, ExternalSubject: "u2", CreatedAt: t0,
+	}))
+	f.authz.Allow(other, f.ws, domain.ActionDecideGate)
+	in := f.in("d1")
+	in.Identity.Subject = "u2"
+	_, err = f.svc.DecideGate(f.ctx, ports.GateDecisionInput{Inbound: in, JobID: id, Kind: domain.GatePlan, Token: g.Token, Decision: domain.GateApprove})
+	wantKind(t, err, domain.KindPermissionDenied, "denied")
+}
+
+func TestSubmitRejectsForeignIssueRepository(t *testing.T) {
+	f := newFixture(t, domain.PolicySnapshot{Approval: domain.PolicyNone})
+	_, err := f.svc.SubmitWork(f.ctx, ports.SubmitWorkInput{Inbound: f.in(""), Issue: &domain.IssueRef{RepositoryID: 99, Number: 1}})
+	wantKind(t, err, domain.KindFailedPrecondition, "issue_repository_mismatch")
+}
+
+func TestUnlabelCancelsOnlyItsLabelEpoch(t *testing.T) {
+	f := newFixture(t, domain.PolicySnapshot{Approval: domain.PolicyNone})
+	in := f.in("labeled")
+	in.Event.Source = domain.SourceGitHub
+	res, err := f.svc.SubmitWork(f.ctx, ports.SubmitWorkInput{
+		Inbound: in, Issue: &domain.IssueRef{RepositoryID: 42, IssueID: 5, Number: 7},
+		Snapshot: &domain.IssueSnapshot{LabeledEventID: 200},
+	})
+	must(t, err)
+	unlabel := func(key string, epoch int64) ports.JobStatus {
+		u := f.in(key)
+		u.Event.Source = domain.SourceGitHub
+		st, err := f.svc.CancelIssueJob(f.ctx, ports.JobActionInput{Inbound: u, Issue: &domain.IssueRef{RepositoryID: 42, Number: 7}}, epoch)
+		must(t, err)
+		return st
+	}
+	if st := unlabel("old", 100); !st.JobID.IsZero() || f.job(t, res.JobID).State != domain.JobQueued {
+		t.Fatalf("delayed unlabel cancelled the newer job: %+v", st)
+	}
+	if st := unlabel("new", 200); st.State != domain.JobCancelled {
+		t.Fatalf("matching unlabel -> %+v", st)
+	}
+	_, err = f.svc.CancelJob(f.ctx, ports.JobActionInput{Inbound: f.in(""), Issue: &domain.IssueRef{RepositoryID: 42, Number: 7}})
+	wantKind(t, err, domain.KindInvalid, "label_epoch_required")
 }
 
 func TestPublishGateBindsCandidate(t *testing.T) {
@@ -348,7 +406,7 @@ func TestCancelByIssueIgnoredWhenNoJob(t *testing.T) {
 	f := newFixture(t, domain.PolicySnapshot{Approval: domain.PolicyNone})
 	in := f.in("unlabel-1")
 	in.Event.Source = domain.SourceGitHub
-	st, err := f.svc.CancelJob(f.ctx, ports.JobActionInput{Inbound: in, Issue: &domain.IssueRef{RepositoryID: 42, Number: 7}})
+	st, err := f.svc.CancelIssueJob(f.ctx, ports.JobActionInput{Inbound: in, Issue: &domain.IssueRef{RepositoryID: 42, Number: 7}}, 100)
 	must(t, err)
 	if !st.JobID.IsZero() {
 		t.Fatalf("status = %+v", st)

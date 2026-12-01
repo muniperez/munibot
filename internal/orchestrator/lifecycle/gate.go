@@ -3,24 +3,27 @@ package lifecycle
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/muniperez/munibot/internal/domain"
 	"github.com/muniperez/munibot/internal/ports"
 )
 
-// DecideGate applies an approve, reject, or revise decision to the job's open
-// gate. The decision, its audit record, the receipt, and the wake-ups commit
-// atomically. A stale token or bound input, an expired gate, a pending
-// cancellation, or a second conflicting decision fails with a receipted
-// denial; replaying a committed event returns its original result.
+// DecideGate applies an approve or reject decision to the job's open gate.
+// The decision, its audit record, the receipt (with the resulting status),
+// and the wake-ups commit atomically. A stale token or bound input, an
+// expired gate, a pending cancellation, or a second conflicting decision
+// fails with a receipted denial; replaying a committed event returns its
+// original result to the same, still-authorized actor.
 //
-// Revision feedback is required but cannot be persisted: the domain has no
-// field for it yet (see the follow-up recorded on the lifecycle issue).
+// v1 supports approve and reject only. Plan revision needs durable feedback,
+// which the domain cannot store yet, so revise is refused as unsupported
+// rather than silently dropping the feedback.
 func (s *Service) DecideGate(ctx context.Context, in ports.GateDecisionInput) (ports.JobStatus, error) {
+	var c caller
+	replay := func(r domain.Receipt) (ports.JobStatus, error) { return s.replayJob(ctx, c.ws, r) }
 	c, rec, err := s.begin(ctx, in.Inbound, actionGate)
 	if err != nil {
-		return ports.JobStatus{}, err
+		return settle(s, ctx, c, actionGate, "job", in.JobID.String(), err, replay)
 	}
 	if rec != nil {
 		return s.replayJob(ctx, c.ws, *rec)
@@ -28,17 +31,17 @@ func (s *Service) DecideGate(ctx context.Context, in ports.GateDecisionInput) (p
 	if in.JobID.IsZero() {
 		return ports.JobStatus{}, invalid("job_required", "gate decision requires a job")
 	}
-	if in.Decision == domain.GateRevise && strings.TrimSpace(in.Feedback) == "" {
-		return ports.JobStatus{}, invalid("feedback_required", "plan revision requires feedback")
+	if in.Decision == domain.GateRevise {
+		return ports.JobStatus{}, invalid("revise_unsupported", "plan revision is not supported in v1; approve or reject")
 	}
 	if err := s.authorize(ctx, c, domain.ActionDecideGate, "job", in.JobID.String()); err != nil {
-		return ports.JobStatus{}, err
+		return settle(s, ctx, c, actionGate, "job", in.JobID.String(), err, replay)
 	}
 
-	var job domain.Job
+	var st ports.JobStatus
 	err = s.withCAS(ctx, func(ctx context.Context) error {
-		var err error
-		if job, err = s.Store.Jobs().GetJob(ctx, c.ws, in.JobID); err != nil {
+		job, err := s.Store.Jobs().GetJob(ctx, c.ws, in.JobID)
+		if err != nil {
 			return fmt.Errorf("get job: %w", err)
 		}
 		before := job.Version
@@ -52,7 +55,8 @@ func (s *Service) DecideGate(ctx context.Context, in ports.GateDecisionInput) (p
 		if err := s.audit(ctx, c, actionGate, "job", job.ID.String(), "gate_"+string(in.Kind)+"_"+string(in.Decision)); err != nil {
 			return err
 		}
-		return s.receipt(ctx, c, actionGate, domain.ReceiptApplied, "job", job.ID.String(), ev.Seq)
+		st = s.status(job)
+		return s.receipt(ctx, c, actionGate, domain.ReceiptApplied, "job", job.ID.String(), ev.Seq, &st)
 	})
 	if err != nil {
 		if domain.CodeOf(err) == "gate_expired" {
@@ -62,12 +66,9 @@ func (s *Service) DecideGate(ctx context.Context, in ports.GateDecisionInput) (p
 				s.Logger.WarnContext(ctx, "expire gate on late decision failed", "job_id", in.JobID.String(), "error", xerr)
 			}
 		}
-		if definitive(err) {
-			err = s.deny(ctx, c.ws, c.actor.UserID, actionGate, "job", in.JobID.String(), c.event, err)
-		}
-		return ports.JobStatus{}, err
+		return settle(s, ctx, c, actionGate, "job", in.JobID.String(), err, replay)
 	}
-	return s.status(job), nil
+	return st, nil
 }
 
 // OpenGate opens a gate of kind on a planning (plan) or validating (publish)

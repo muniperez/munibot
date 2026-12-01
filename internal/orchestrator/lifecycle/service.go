@@ -4,6 +4,10 @@
 // the job update, its versioned events, any audit record, the inbound
 // receipt, and the wake-ups in one transaction. Stage execution lives
 // elsewhere (docs/specs/orchestration.md Lifecycle and gates).
+//
+// Gate deadlines, eligibility, and expiry all read the one injected
+// [ports.Clock]. v1 assumes a single host, so there is no clock skew between
+// deciders; multi-host deployments must move these reads to database time.
 package lifecycle
 
 import (
@@ -90,74 +94,118 @@ func definitive(err error) bool {
 	return false
 }
 
-// begin resolves the binding and principal, then answers replays. When the
-// returned receipt is non-nil the caller returns its recorded result. An
-// empty action skips replay handling, for reads.
+// unrecorded marks an error that must not be receipted, because a receipt
+// for the event already exists.
+type unrecorded struct{ error }
+
+func (u unrecorded) Unwrap() error { return u.error }
+
+// raceLost reports that a concurrent transaction receipted the same event
+// first; its receipt is the authoritative result.
+type raceLost struct{ rec domain.Receipt }
+
+func (*raceLost) Error() string { return "event receipted concurrently" }
+
+var errLost = errors.New("receipt exists")
+
+var receiptActions = map[string]domain.Action{
+	actionSubmit: domain.ActionSubmitWork,
+	actionGate:   domain.ActionDecideGate,
+	actionCancel: domain.ActionCancelJob,
+	actionRetry:  domain.ActionRetryJob,
+}
+
+// begin resolves the binding and principal, then answers replays. The
+// returned caller is populated as far as resolution got, even on error. When
+// the returned receipt is non-nil the caller returns its recorded result;
+// begin has already bound it to the same actor and re-authorized the action
+// against current grants. An empty action skips replay handling, for reads.
 func (s *Service) begin(ctx context.Context, in ports.Inbound, action string) (caller, *domain.Receipt, error) {
+	c := caller{event: in.Event}
 	if action != "" {
 		if err := in.Event.Validate(); err != nil {
-			return caller{}, nil, err
+			return c, nil, err
 		}
 	}
 	rb, err := s.Bindings.ResolveBinding(ctx, in.Binding)
 	if err != nil {
-		return caller{}, nil, fmt.Errorf("resolve binding: %w", err)
+		return c, nil, fmt.Errorf("resolve binding: %w", err)
 	}
-	if action != "" {
-		rec, err := s.Store.Receipts().ReceiptBySource(ctx, rb.WorkspaceID, in.Event.Source, in.Event.Key)
-		switch {
-		case err == nil:
-			if rec.Action != action {
-				return caller{}, nil, domain.Permanent(domain.KindConflict, "event_key_reused", "event key was used for another action", nil)
-			}
-			return caller{ws: rb.WorkspaceID, event: in.Event}, &rec, nil
-		case !errors.Is(err, domain.ErrNotFound):
-			return caller{}, nil, fmt.Errorf("lookup receipt: %w", err)
-		}
-	}
+	c.ws, c.binding = rb.WorkspaceID, rb
 	rp, err := s.Principals.ResolvePrincipal(ctx, in.Identity)
 	if err != nil {
-		if definitive(err) {
-			err = s.deny(ctx, rb.WorkspaceID, domain.UserID{}, action, "", "", in.Event, err)
-		}
-		return caller{}, nil, err
+		return c, nil, err
 	}
-	return caller{
-		ws:      rb.WorkspaceID,
-		actor:   domain.Actor{UserID: rp.User.ID, PrincipalID: rp.Principal.ID, WorkspaceID: rb.WorkspaceID},
-		event:   in.Event,
-		binding: rb,
-	}, nil, nil
+	c.actor = domain.Actor{UserID: rp.User.ID, PrincipalID: rp.Principal.ID, WorkspaceID: rb.WorkspaceID}
+	if action == "" {
+		return c, nil, nil
+	}
+	rec, err := s.Store.Receipts().ReceiptBySource(ctx, c.ws, in.Event.Source, in.Event.Key)
+	switch {
+	case errors.Is(err, domain.ErrNotFound):
+		return c, nil, nil
+	case err != nil:
+		return c, nil, fmt.Errorf("lookup receipt: %w", err)
+	}
+	if rec.Action != action {
+		return c, nil, unrecorded{domain.Permanent(domain.KindConflict, "event_key_reused", "event key was used for another action", nil)}
+	}
+	if rec.ActorUserID != c.actor.UserID {
+		return c, nil, unrecorded{domain.Permanent(domain.KindPermissionDenied, "denied", "access denied", nil)}
+	}
+	if rec.Outcome != domain.ReceiptDenied {
+		if err := s.authorize(ctx, c, receiptActions[action], rec.TargetType, rec.TargetID); err != nil {
+			return c, nil, unrecorded{err}
+		}
+	}
+	return c, &rec, nil
 }
 
-// authorize checks the current grant for the action.
+// authorize checks the current grant for the action. A definitive denial is
+// returned as is; callers pass it to [settle].
 func (s *Service) authorize(ctx context.Context, c caller, action domain.Action, targetType, targetID string) error {
 	err := s.Authorizer.Authorize(ctx, ports.AuthzRequest{
 		UserID: c.actor.UserID, WorkspaceID: c.ws, Action: action,
 		TargetType: targetType, TargetID: targetID, Source: c.event,
 	})
-	if err != nil {
-		if definitive(err) {
-			return s.deny(ctx, c.ws, c.actor.UserID, string(action), targetType, targetID, c.event, err)
-		}
+	if err != nil && !definitive(err) {
 		return fmt.Errorf("authorize %s: %w", action, err)
 	}
-	return nil
+	return err
 }
 
-// deny durably records a definitive denial (receipt and audit, as its only
-// write) and returns cause for the caller. If recording fails, that failure
-// is returned instead so the event can be retried.
-func (s *Service) deny(ctx context.Context, ws domain.WorkspaceID, user domain.UserID, action, targetType, targetID string, ev domain.SourceRef, cause error) error {
+// settle finishes a failed action. A definitive denial is durably recorded
+// (receipt and audit, as its only write) and returned. If a concurrent
+// transaction receipted the same event first, that receipt wins: its result
+// is replayed for the same actor and no second denial or audit is written.
+func settle[T any](s *Service, ctx context.Context, c caller, action, targetType, targetID string, err error, replay func(domain.Receipt) (T, error)) (T, error) {
+	var zero T
+	var skip unrecorded
+	if err == nil || !definitive(err) || errors.As(err, &skip) {
+		return zero, err
+	}
+	derr := s.deny(ctx, c, action, targetType, targetID, err)
+	var lost *raceLost
+	if !errors.As(derr, &lost) {
+		return zero, derr
+	}
+	if lost.rec.ActorUserID != c.actor.UserID {
+		return zero, domain.Permanent(domain.KindPermissionDenied, "denied", "access denied", nil)
+	}
+	return replay(lost.rec)
+}
+
+func (s *Service) deny(ctx context.Context, c caller, action, targetType, targetID string, cause error) error {
 	code := domain.CodeOf(cause)
 	if code == "" {
 		code = string(domain.KindOf(cause))
 	}
 	now := s.Clock.Now()
+	var winner domain.Receipt
 	err := s.Store.InTx(ctx, func(ctx context.Context) error {
-		_, _, err := s.Store.Receipts().RecordReceipt(ctx, domain.Receipt{
-			ID: newID[domain.ReceiptID](s), WorkspaceID: ws, Source: ev, Action: action,
-			ActorUserID: user, Outcome: domain.ReceiptDenied, Code: code,
+		r, created, err := s.Store.Receipts().RecordReceipt(ctx, domain.Receipt{
+			ID: newID[domain.ReceiptID](s), WorkspaceID: c.ws, Source: c.event, Action: action,
+			ActorUserID: c.actor.UserID, Outcome: domain.ReceiptDenied, Code: code,
 			// The error kind is kept so replay returns the same class of error.
 			TargetType: "error_kind", TargetID: string(domain.KindOf(cause)),
 			CreatedAt: now,
@@ -165,13 +213,20 @@ func (s *Service) deny(ctx context.Context, ws domain.WorkspaceID, user domain.U
 		if err != nil {
 			return err
 		}
+		if !created {
+			winner = r
+			return errLost
+		}
 		return s.Store.Audit().AppendAudit(ctx, domain.AuditEvent{
-			ID: newID[domain.AuditEventID](s), WorkspaceID: ws, ActorUserID: user,
+			ID: newID[domain.AuditEventID](s), WorkspaceID: c.ws, ActorUserID: c.actor.UserID,
 			Action: action, TargetType: targetType, TargetID: targetID,
-			Decision: domain.DecisionDeny, ReasonCode: code, Source: ev, OccurredAt: now,
+			Decision: domain.DecisionDeny, ReasonCode: code, Source: c.event, OccurredAt: now,
 		})
 	})
-	if err != nil {
+	switch {
+	case errors.Is(err, errLost):
+		return &raceLost{winner}
+	case err != nil:
 		return fmt.Errorf("record denial: %w", err)
 	}
 	return cause
@@ -242,15 +297,24 @@ func (s *Service) enqueueFor(ctx context.Context, j domain.Job, events ...domain
 }
 
 // receipt records an applied or ignored outcome inside the action's
-// transaction.
-func (s *Service) receipt(ctx context.Context, c caller, action string, out domain.ReceiptOutcome, targetType, targetID string, seq int64) error {
-	_, _, err := s.Store.Receipts().RecordReceipt(ctx, domain.Receipt{
+// transaction. If the event was already receipted the transaction is rolled
+// back with a conflict, so the caller re-reads and replays the winner.
+// snap, when set, is stored so replay returns the original status.
+func (s *Service) receipt(ctx context.Context, c caller, action string, out domain.ReceiptOutcome, targetType, targetID string, seq int64, snap *ports.JobStatus) error {
+	r := domain.Receipt{
 		ID: newID[domain.ReceiptID](s), WorkspaceID: c.ws, Source: c.event, Action: action,
 		ActorUserID: c.actor.UserID, Outcome: out, TargetType: targetType, TargetID: targetID,
 		JobEventSeq: seq, CreatedAt: s.Clock.Now(),
-	})
+	}
+	if snap != nil {
+		r.Code = encodeSnapshot(*snap)
+	}
+	_, created, err := s.Store.Receipts().RecordReceipt(ctx, r)
 	if err != nil {
 		return fmt.Errorf("record receipt: %w", err)
+	}
+	if !created {
+		return domain.Permanent(domain.KindConflict, "receipt_exists", "event already receipted", nil)
 	}
 	return nil
 }

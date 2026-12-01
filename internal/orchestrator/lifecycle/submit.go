@@ -24,9 +24,11 @@ const (
 // intake receipt, and the planning wake-up in one transaction.
 // Replaying the same source key returns the original IDs with Created false.
 func (s *Service) SubmitWork(ctx context.Context, in ports.SubmitWorkInput) (ports.SubmitWorkResult, error) {
+	var c caller
+	replay := func(r domain.Receipt) (ports.SubmitWorkResult, error) { return s.replaySubmit(ctx, c.ws, r) }
 	c, rec, err := s.begin(ctx, in.Inbound, actionSubmit)
 	if err != nil {
-		return ports.SubmitWorkResult{}, err
+		return settle(s, ctx, c, actionSubmit, "", "", err, replay)
 	}
 	if rec != nil {
 		return s.replaySubmit(ctx, c.ws, *rec)
@@ -46,11 +48,15 @@ func (s *Service) SubmitWork(ctx context.Context, in ports.SubmitWorkInput) (por
 		return ports.SubmitWorkResult{}, invalid("project_required", "request requires a project")
 	}
 	if err := s.authorize(ctx, c, domain.ActionSubmitWork, "project", projectID.String()); err != nil {
-		return ports.SubmitWorkResult{}, err
+		return settle(s, ctx, c, actionSubmit, "project", projectID.String(), err, replay)
 	}
 	project, err := s.Store.Projects().GetProject(ctx, c.ws, projectID)
 	if err != nil {
 		return ports.SubmitWorkResult{}, fmt.Errorf("get project: %w", err)
+	}
+	if in.Issue != nil && in.Issue.RepositoryID != project.Repository.ID {
+		err := precondition("issue_repository_mismatch", "issue does not belong to the project's repository")
+		return settle(s, ctx, c, actionSubmit, "project", projectID.String(), err, replay)
 	}
 
 	var res ports.SubmitWorkResult
@@ -96,7 +102,7 @@ func (s *Service) SubmitWork(ctx context.Context, in ports.SubmitWorkInput) (por
 		if err := s.enqueueFor(ctx, job, ev); err != nil {
 			return err
 		}
-		if err := s.receipt(ctx, c, actionSubmit, domain.ReceiptApplied, "job", job.ID.String(), ev.Seq); err != nil {
+		if err := s.receipt(ctx, c, actionSubmit, domain.ReceiptApplied, "job", job.ID.String(), ev.Seq, nil); err != nil {
 			return err
 		}
 		res = ports.SubmitWorkResult{RequestID: req.ID, JobID: job.ID, Created: true}

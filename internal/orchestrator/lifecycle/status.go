@@ -2,7 +2,9 @@ package lifecycle
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/muniperez/munibot/internal/domain"
 	"github.com/muniperez/munibot/internal/ports"
@@ -49,8 +51,29 @@ func (s *Service) status(job domain.Job) ports.JobStatus {
 	return st
 }
 
-// replayJob answers a replayed gate, cancel, or retry event with the job
-// status as of the event it committed.
+const snapshotPrefix = "snapshot:v1:"
+
+// snapshot is the original status stored on a receipt's Code (the domain
+// receipt has no dedicated field), so replay never mixes in live job fields.
+type snapshot struct {
+	Version             int64           `json:"v"`
+	Seq                 int64           `json:"seq"`
+	State               domain.JobState `json:"state"`
+	Reason              string          `json:"reason,omitempty"`
+	NextStep            string          `json:"next,omitempty"`
+	CancellationPending bool            `json:"cancelling,omitempty"`
+}
+
+func encodeSnapshot(st ports.JobStatus) string {
+	b, err := json.Marshal(snapshot{st.Version, st.Seq, st.State, st.Reason, st.NextStep, st.CancellationPending})
+	if err != nil {
+		return ""
+	}
+	return snapshotPrefix + string(b)
+}
+
+// replayJob answers a replayed gate, cancel, or retry event with the status
+// recorded when it committed. The gate and its token are never replayed.
 func (s *Service) replayJob(ctx context.Context, ws domain.WorkspaceID, rec domain.Receipt) (ports.JobStatus, error) {
 	if rec.Outcome == domain.ReceiptDenied {
 		return ports.JobStatus{}, replayDenied(rec)
@@ -62,22 +85,15 @@ func (s *Service) replayJob(ctx context.Context, ws domain.WorkspaceID, rec doma
 	if err != nil {
 		return ports.JobStatus{}, fmt.Errorf("receipt target: %w", err)
 	}
-	job, err := s.Store.Jobs().GetJob(ctx, ws, id)
-	if err != nil {
-		return ports.JobStatus{}, fmt.Errorf("get job: %w", err)
+	var snap snapshot
+	raw, ok := strings.CutPrefix(rec.Code, snapshotPrefix)
+	if !ok || json.Unmarshal([]byte(raw), &snap) != nil {
+		return ports.JobStatus{}, domain.Permanent(domain.KindInternal, "receipt_snapshot_missing", "receipt has no status snapshot", nil)
 	}
-	st := s.status(job)
-	if rec.JobEventSeq > 0 && rec.JobEventSeq < job.EventSeq {
-		evs, err := s.Store.Jobs().ListJobEvents(ctx, ws, id, rec.JobEventSeq-1)
-		if err != nil {
-			return ports.JobStatus{}, fmt.Errorf("list job events: %w", err)
-		}
-		if len(evs) > 0 {
-			st.Seq, st.State, st.Reason, st.Gate = evs[0].Seq, evs[0].To, evs[0].Reason, nil
-			st.NextStep = nextStep(domain.Job{State: evs[0].To})
-		}
-	}
-	return st, nil
+	return ports.JobStatus{
+		JobID: id, WorkspaceID: ws, Version: snap.Version, Seq: snap.Seq, State: snap.State,
+		Reason: snap.Reason, NextStep: snap.NextStep, CancellationPending: snap.CancellationPending,
+	}, nil
 }
 
 func nextStep(j domain.Job) string {
