@@ -13,8 +13,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -33,7 +35,6 @@ const (
 	maxBackoff      = 10 * time.Minute
 	maxTitleBytes   = 1 << 10
 	maxBodyBytes    = 64 << 10
-	maxRateWait     = 15 * time.Minute
 )
 
 // ControlPlane is the subset of [ports.ControlPlane] intake uses. The control
@@ -46,6 +47,7 @@ type ControlPlane interface {
 
 // ActiveJob is a nonterminal GitHub-triggered job.
 type ActiveJob struct {
+	JobID          domain.JobID
 	IssueNumber    int
 	LabeledEventID int64
 }
@@ -59,8 +61,11 @@ type Jobs interface {
 // Binding connects one repository to a project. The control plane resolves
 // the repository ID (the binding key) to a workspace.
 type Binding struct {
-	Repository domain.Repository
-	ProjectID  domain.ProjectID
+	// WorkspaceID owns the binding's receipts; it is resolved from trusted
+	// configuration, never from GitHub data.
+	WorkspaceID domain.WorkspaceID
+	Repository  domain.Repository
+	ProjectID   domain.ProjectID
 }
 
 // Options configures a [Poller].
@@ -71,10 +76,16 @@ type Options struct {
 	RateLimit    func() client.RateLimit
 	ControlPlane ControlPlane
 	Jobs         Jobs
-	Bindings     []Binding
-	Label        string
-	Interval     time.Duration
-	Logger       *slog.Logger
+	// Receipts durably records denials and rejections the poller decides
+	// itself (non-human actors, post-label edits), under the same event key a
+	// submission would use.
+	Receipts ports.ReceiptRepository
+	IDs      ports.IDGenerator
+	Clock    ports.Clock
+	Bindings []Binding
+	Label    string
+	Interval time.Duration
+	Logger   *slog.Logger
 }
 
 // Poller scans bindings. Scans of one binding never overlap.
@@ -86,6 +97,10 @@ type Poller struct {
 
 type bindingState struct {
 	scan sync.Mutex
+	mu   sync.Mutex
+	// throttledUntil is the latest server rate-limit hint; no API reads for
+	// the binding happen before it.
+	throttledUntil time.Time
 	// pages caches labeled-issue list pages by request URL for ETag revalidation.
 	pages map[string]cachedPage
 	// settled holds labeled event IDs whose epoch is definitively decided
@@ -96,20 +111,20 @@ type bindingState struct {
 type cachedPage struct {
 	etag   string
 	issues []*github.Issue
-	next   int
+	next   string
 }
 
 // New validates options and returns a Poller.
 func New(o Options) (*Poller, error) {
-	if o.GitHub == nil || o.ControlPlane == nil || o.Jobs == nil {
-		return nil, errors.New("intake: GitHub client, control plane and jobs are required")
+	if o.GitHub == nil || o.ControlPlane == nil || o.Jobs == nil || o.Receipts == nil {
+		return nil, errors.New("intake: GitHub client, control plane, jobs and receipts are required")
 	}
 	if len(o.Bindings) == 0 {
 		return nil, errors.New("intake: at least one binding is required")
 	}
 	for _, b := range o.Bindings {
-		if b.Repository.ID == 0 || b.Repository.Owner == "" || b.Repository.Name == "" || b.ProjectID.IsZero() {
-			return nil, errors.New("intake: binding requires repository ID, owner, name and project")
+		if b.Repository.ID == 0 || b.Repository.Owner == "" || b.Repository.Name == "" || b.ProjectID.IsZero() || b.WorkspaceID.IsZero() {
+			return nil, errors.New("intake: binding requires workspace, repository ID, owner, name and project")
 		}
 	}
 	if o.Label == "" {
@@ -117,6 +132,12 @@ func New(o Options) (*Poller, error) {
 	}
 	if o.Interval <= 0 {
 		o.Interval = DefaultInterval
+	}
+	if o.IDs == nil {
+		o.IDs = ports.RandomIDs{}
+	}
+	if o.Clock == nil {
+		o.Clock = ports.SystemClock{}
 	}
 	log := o.Logger
 	if log == nil {
@@ -151,14 +172,11 @@ func (p *Poller) runBinding(ctx context.Context, b Binding) {
 		if err := p.Scan(ctx, b); err != nil && ctx.Err() == nil {
 			failures++
 			wait = max(wait, min(p.o.Interval<<min(failures, 8), maxBackoff))
-			if d, ok := client.IsRateLimited(err); ok {
-				wait = max(wait, min(d, maxRateWait))
-			}
 			p.log.Warn("github intake scan failed", "repo", b.Repository.FullName(), "retry_in", wait, "error", err)
 		} else {
 			failures = 0
 		}
-		wait = max(wait, p.rateWait())
+		wait = max(wait, p.throttleWait(p.bindings[b.Repository.ID]))
 		t := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
@@ -169,16 +187,36 @@ func (p *Poller) runBinding(ctx context.Context, b Binding) {
 	}
 }
 
-// rateWait is how long to pause when the primary rate limit is exhausted.
-func (p *Poller) rateWait() time.Duration {
-	if p.o.RateLimit == nil {
-		return 0
+// throttleWait is how long the binding must stay idle: the longest of the
+// server hints seen and an exhausted primary rate limit. Hints are never capped.
+func (p *Poller) throttleWait(st *bindingState) time.Duration {
+	st.mu.Lock()
+	until := st.throttledUntil
+	st.mu.Unlock()
+	if p.o.RateLimit != nil {
+		if rl := p.o.RateLimit(); rl.Observed && rl.Remaining <= 0 && rl.Reset.After(until) {
+			until = rl.Reset
+		}
 	}
-	rl := p.o.RateLimit()
-	if !rl.Observed || rl.Remaining > 0 {
-		return 0
+	return max(time.Until(until), 0)
+}
+
+// note records a rate-limit hint carried by err and returns err unchanged.
+func (p *Poller) note(st *bindingState, err error) error {
+	if d, ok := client.IsRateLimited(err); ok {
+		d = max(d, time.Second)
+		st.mu.Lock()
+		st.throttledUntil = latest(st.throttledUntil, time.Now().Add(d))
+		st.mu.Unlock()
 	}
-	return min(max(time.Until(rl.Reset), 0), maxRateWait)
+	return err
+}
+
+func latest(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
 }
 
 // Scan performs one scan of a binding. A failure on one issue does not stop
@@ -191,8 +229,8 @@ func (p *Poller) Scan(ctx context.Context, b Binding) error {
 	st.scan.Lock()
 	defer st.scan.Unlock()
 
-	if d := p.rateWait(); d > 0 {
-		return fmt.Errorf("intake: rate limit exhausted, resets in %s", d.Round(time.Second))
+	if d := p.throttleWait(st); d > 0 {
+		return fmt.Errorf("intake: rate limited, idle for %s", d.Round(time.Second))
 	}
 	active, err := p.o.Jobs.ActiveJobs(ctx, b.Repository)
 	if err != nil {
@@ -205,13 +243,16 @@ func (p *Poller) Scan(ctx context.Context, b Binding) error {
 
 	labeled, err := p.listLabeled(ctx, b, st)
 	if err != nil {
-		return fmt.Errorf("list labeled issues: %w", err)
+		return fmt.Errorf("list labeled issues: %w", p.note(st, err))
 	}
 	var firstErr error
 	seen := map[int]bool{}
 	process := func(is *github.Issue) {
 		seen[is.GetNumber()] = true
-		if err := p.scanIssue(ctx, b, st, is, activeByIssue); err != nil {
+		if p.throttleWait(st) > 0 {
+			return
+		}
+		if err := p.note(st, p.scanIssue(ctx, b, st, is, activeByIssue)); err != nil {
 			p.log.Warn("github intake issue skipped", "repo", b.Repository.FullName(), "issue", is.GetNumber(), "error", err)
 			if firstErr == nil {
 				firstErr = err
@@ -227,8 +268,12 @@ func (p *Poller) Scan(ctx context.Context, b Binding) error {
 		if seen[n] {
 			continue
 		}
+		if p.throttleWait(st) > 0 {
+			break
+		}
 		is, _, err := p.o.GitHub.Issues.Get(ctx, b.Repository.Owner, b.Repository.Name, n)
 		if err != nil {
+			p.note(st, err)
 			if firstErr == nil {
 				firstErr = fmt.Errorf("get issue #%d: %w", n, err)
 			}
@@ -241,40 +286,84 @@ func (p *Poller) Scan(ctx context.Context, b Binding) error {
 	return firstErr
 }
 
-// listLabeled enumerates all pages of open issues carrying the label, using
-// ETags so unchanged pages cost no rate limit.
+// listLabeled enumerates all pages of open issues carrying the label by
+// following the full current Link rel="next" URL (keeping cursors), using
+// per-URL ETags so unchanged pages cost no rate limit.
 func (p *Poller) listLabeled(ctx context.Context, b Binding, st *bindingState) ([]*github.Issue, error) {
 	var all []*github.Issue
-	page := 1
-	for page > 0 {
-		u := fmt.Sprintf("repos/%s/%s/issues?state=open&per_page=100&page=%d&labels=%s",
-			b.Repository.Owner, b.Repository.Name, page, url.QueryEscape(p.o.Label))
+	u := fmt.Sprintf("repos/%s/%s/issues?state=open&per_page=100&labels=%s",
+		b.Repository.Owner, b.Repository.Name, url.QueryEscape(p.o.Label))
+	for pages := 0; u != ""; pages++ {
+		if pages >= maxPages {
+			return nil, errors.New("too many pages")
+		}
 		req, err := p.o.GitHub.NewRequest(ctx, "GET", u, nil)
 		if err != nil {
 			return nil, err
 		}
-		cached, hasCache := st.pages[u]
+		if err := p.sameOrigin(req.URL); err != nil {
+			return nil, err
+		}
+		key := req.URL.String()
+		cached, hasCache := st.pages[key]
 		if hasCache {
 			req.Header.Set("If-None-Match", cached.etag)
 		}
 		var issues []*github.Issue
 		resp, err := p.o.GitHub.Do(req, &issues)
 		switch {
-		case resp != nil && resp.StatusCode == 304 && hasCache:
-			issues, page = cached.issues, cached.next
+		case resp != nil && resp.StatusCode == http.StatusNotModified && hasCache:
+			issues = cached.issues
+			next := cached.next
+			if l := nextLink(resp.Header); l != "" {
+				next = l
+			}
+			cached.next = next
+			st.pages[key] = cached
+			u = next
 		case err != nil:
 			return nil, err
 		default:
+			next := nextLink(resp.Header)
 			if etag := resp.Header.Get("ETag"); etag != "" {
-				st.pages[u] = cachedPage{etag: etag, issues: issues, next: resp.NextPage}
+				st.pages[key] = cachedPage{etag: etag, issues: issues, next: next}
 			} else {
-				delete(st.pages, u)
+				delete(st.pages, key)
 			}
-			page = resp.NextPage
+			u = next
 		}
 		all = append(all, issues...)
 	}
 	return all, nil
+}
+
+const maxPages = 1000
+
+// sameOrigin refuses to follow Link URLs off the API origin.
+func (p *Poller) sameOrigin(u *url.URL) error {
+	base, err := url.Parse(p.o.GitHub.BaseURL())
+	if err != nil || base.Scheme != u.Scheme || base.Host != u.Host {
+		return fmt.Errorf("refusing pagination URL outside API origin: %s", u.Host)
+	}
+	return nil
+}
+
+// nextLink returns the rel="next" URL of a Link header, or "".
+func nextLink(h http.Header) string {
+	for _, v := range h.Values("Link") {
+		for _, part := range strings.Split(v, ",") {
+			segs := strings.Split(strings.TrimSpace(part), ";")
+			if len(segs) < 2 || !strings.HasPrefix(segs[0], "<") || !strings.HasSuffix(segs[0], ">") {
+				continue
+			}
+			for _, a := range segs[1:] {
+				if strings.ReplaceAll(strings.TrimSpace(a), " ", "") == `rel="next"` {
+					return strings.Trim(segs[0], "<>")
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func idString(id int64) string { return strconv.FormatInt(id, 10) }

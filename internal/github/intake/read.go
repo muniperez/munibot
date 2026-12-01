@@ -2,6 +2,7 @@ package intake
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -15,6 +16,8 @@ import (
 // issueState is the content, edit metadata and label snapshot read from
 // GraphQL. REST has no body last-edit time.
 type issueState struct {
+	RepositoryID int64
+	IssueID      int64
 	Title        string
 	Body         string
 	State        string
@@ -24,7 +27,7 @@ type issueState struct {
 }
 
 func (s issueState) equal(o issueState) bool {
-	if s.Title != o.Title || s.Body != o.Body || s.State != o.State || !s.UpdatedAt.Equal(o.UpdatedAt) {
+	if s.RepositoryID != o.RepositoryID || s.IssueID != o.IssueID || s.Title != o.Title || s.Body != o.Body || s.State != o.State || !s.UpdatedAt.Equal(o.UpdatedAt) {
 		return false
 	}
 	if (s.LastEditedAt == nil) != (o.LastEditedAt == nil) || (s.LastEditedAt != nil && !s.LastEditedAt.Equal(*o.LastEditedAt)) {
@@ -33,7 +36,7 @@ func (s issueState) equal(o issueState) bool {
 	return slices.Equal(s.Labels, o.Labels)
 }
 
-const issueQuery = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){title body state updatedAt lastEditedAt labels(first:100){nodes{name}}}}}`
+const issueQuery = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){databaseId issue(number:$number){databaseId title body state updatedAt lastEditedAt labels(first:100){nodes{name}}}}}`
 
 // graphqlURL derives the GraphQL endpoint from the REST base URL.
 func graphqlURL(base string) (string, error) {
@@ -66,12 +69,16 @@ func (p *Poller) readIssueState(ctx context.Context, owner, name string, number 
 	var out struct {
 		Data struct {
 			Repository *struct {
-				Issue *struct {
-					Title        string     `json:"title"`
-					Body         string     `json:"body"`
-					State        string     `json:"state"`
-					UpdatedAt    time.Time  `json:"updatedAt"`
-					LastEditedAt *time.Time `json:"lastEditedAt"`
+				DatabaseID int64 `json:"databaseId"`
+				Issue      *struct {
+					DatabaseID int64     `json:"databaseId"`
+					Title      string    `json:"title"`
+					Body       string    `json:"body"`
+					State      string    `json:"state"`
+					UpdatedAt  time.Time `json:"updatedAt"`
+					// Raw so an absent field (no evidence) differs from an
+					// explicit null (authoritative: never edited).
+					LastEditedAt json.RawMessage `json:"lastEditedAt"`
 					Labels       struct {
 						Nodes []struct {
 							Name string `json:"name"`
@@ -94,7 +101,18 @@ func (p *Poller) readIssueState(ctx context.Context, owner, name string, number 
 		return issueState{}, errors.New("graphql issue read: issue missing from response")
 	}
 	i := out.Data.Repository.Issue
-	s := issueState{Title: i.Title, Body: i.Body, State: i.State, UpdatedAt: i.UpdatedAt, LastEditedAt: i.LastEditedAt}
+	if len(i.LastEditedAt) == 0 {
+		return issueState{}, errors.New("graphql issue read: lastEditedAt evidence missing")
+	}
+	s := issueState{RepositoryID: out.Data.Repository.DatabaseID, IssueID: i.DatabaseID,
+		Title: i.Title, Body: i.Body, State: i.State, UpdatedAt: i.UpdatedAt}
+	if string(i.LastEditedAt) != "null" {
+		var at time.Time
+		if err := json.Unmarshal(i.LastEditedAt, &at); err != nil || at.IsZero() {
+			return issueState{}, fmt.Errorf("graphql issue read: invalid lastEditedAt: %v", err)
+		}
+		s.LastEditedAt = &at
+	}
 	for _, l := range i.Labels.Nodes {
 		s.Labels = append(s.Labels, l.Name)
 	}

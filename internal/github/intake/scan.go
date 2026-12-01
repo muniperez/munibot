@@ -32,7 +32,10 @@ type epoch struct {
 
 // parseTimeline returns label epochs in timeline order, deduplicated by event
 // ID, plus the position of the latest rename event.
-func parseTimeline(evs []*github.Timeline, label string) (epochs []*epoch, lastRename int, lastRenameAt time.Time) {
+// consistent is false when the label events contradict each other (an add
+// while already added, or a removal with nothing added).
+func parseTimeline(evs []*github.Timeline, label string) (epochs []*epoch, lastRename int, lastRenameAt time.Time, consistent bool) {
+	consistent = true
 	lastRename = -1
 	seen := map[int64]bool{}
 	var open *epoch
@@ -54,10 +57,12 @@ func parseTimeline(evs []*github.Timeline, label string) (epochs []*epoch, lastR
 			case ev.GetEvent() == "unlabeled" && open != nil:
 				open.Unlabeled = &le
 				open = nil
+			default:
+				consistent = false
 			}
 		}
 	}
-	return epochs, lastRename, lastRenameAt
+	return epochs, lastRename, lastRenameAt, consistent
 }
 
 func timelineIDs(evs []*github.Timeline) []int64 {
@@ -74,7 +79,10 @@ func (p *Poller) scanIssue(ctx context.Context, b Binding, st *bindingState, is 
 	if err != nil {
 		return err
 	}
-	epochs, _, _ := parseTimeline(tl, p.o.Label)
+	epochs, _, _, consistent := parseTimeline(tl, p.o.Label)
+	if !consistent {
+		return errInconsistent
+	}
 	job, hasJob := active[n]
 
 	// Cancellations first, even when a newer label was added between polls.
@@ -82,7 +90,7 @@ func (p *Poller) scanIssue(ctx context.Context, b Binding, st *bindingState, is 
 		if ep.Unlabeled == nil || !hasJob || job.LabeledEventID != ep.Labeled.ID || st.settled[ep.Unlabeled.ID] {
 			continue
 		}
-		if err := p.cancel(ctx, b, is, *ep.Unlabeled); err != nil {
+		if err := p.cancel(ctx, b, is, job, *ep.Unlabeled); err != nil {
 			return err
 		}
 		st.settled[ep.Unlabeled.ID] = true
@@ -99,17 +107,50 @@ func (p *Poller) scanIssue(ctx context.Context, b Binding, st *bindingState, is 
 	return p.admit(ctx, b, st, is, tl, ep)
 }
 
-func (p *Poller) cancel(ctx context.Context, b Binding, is *github.Issue, ev labelEvent) error {
-	if ev.Actor == nil || ev.Actor.GetID() == 0 {
-		p.log.Warn("github intake unlabel without actor", "repo", b.Repository.FullName(), "issue", is.GetNumber(), "event", ev.ID)
-		return nil
+func (p *Poller) cancel(ctx context.Context, b Binding, is *github.Issue, job ActiveJob, ev labelEvent) error {
+	key := unlabelKey(b.Repository.ID, is.GetNumber(), ev.ID)
+	if code := nonHuman(ev.Actor); code != "" {
+		return p.deny(ctx, b, is, ev, key, "github.unlabel", code)
 	}
 	_, err := p.o.ControlPlane.CancelJob(ctx, ports.JobActionInput{
-		Inbound: p.inbound(b, ev, unlabelKey(b.Repository.ID, is.GetNumber(), ev.ID), is),
+		Inbound: p.inbound(b, ev, key, is),
+		JobID:   job.JobID,
 		Issue:   issueRef(b, is),
 		Reason:  "munibot label removed",
 	})
 	return p.outcome(b, is, ev, "cancel", err)
+}
+
+// nonHuman returns a denial code unless the actor is a human GitHub user.
+func nonHuman(u *github.User) string {
+	switch {
+	case u == nil || u.GetID() == 0:
+		return "actor_missing"
+	case u.GetType() != "User":
+		return "actor_not_human"
+	}
+	return ""
+}
+
+// deny durably records a definitive denial decided by the poller, under the
+// event key a submission or cancellation would use so replays see it.
+func (p *Poller) deny(ctx context.Context, b Binding, is *github.Issue, ev labelEvent, key, action, code string) error {
+	_, _, err := p.o.Receipts.RecordReceipt(ctx, domain.Receipt{
+		ID:          ports.NewID[domain.ReceiptID](p.o.IDs),
+		WorkspaceID: b.WorkspaceID,
+		Source:      domain.SourceRef{Source: domain.SourceGitHub, Key: key, EventID: idString(ev.ID), URL: is.GetHTMLURL()},
+		Action:      action,
+		Outcome:     domain.ReceiptDenied,
+		Code:        code,
+		TargetType:  "github_issue",
+		TargetID:    idString(is.GetID()),
+		CreatedAt:   p.o.Clock.Now(),
+	})
+	if err != nil {
+		return fmt.Errorf("record %s denial for event %d: %w", code, ev.ID, err)
+	}
+	p.log.Warn("github intake denied", "repo", b.Repository.FullName(), "issue", is.GetNumber(), "event", ev.ID, "action", action, "code", code)
+	return nil
 }
 
 // outcome classifies a control-plane result: nil and definitive denials are
@@ -128,8 +169,11 @@ func (p *Poller) outcome(b Binding, is *github.Issue, ev labelEvent, what string
 
 func (p *Poller) admit(ctx context.Context, b Binding, st *bindingState, is *github.Issue, tl []*github.Timeline, ep *epoch) error {
 	ev := ep.Labeled
-	if ev.Actor == nil || ev.Actor.GetID() == 0 {
-		p.log.Warn("github intake label without actor; not admitted", "repo", b.Repository.FullName(), "issue", is.GetNumber(), "event", ev.ID)
+	key := domain.GitHubIntakeKey(b.Repository.ID, is.GetNumber(), ev.ID)
+	if code := nonHuman(ev.Actor); code != "" {
+		if err := p.deny(ctx, b, is, ev, key, "github.label", code); err != nil {
+			return err
+		}
 		st.settled[ev.ID] = true
 		return nil
 	}
@@ -150,23 +194,27 @@ func (p *Poller) admit(ctx context.Context, b Binding, st *bindingState, is *git
 	if !s1.equal(s2) || !slices.Equal(timelineIDs(tl), timelineIDs(tl2)) {
 		return errInconsistent
 	}
+	if s1.RepositoryID != b.Repository.ID || s1.IssueID != is.GetID() {
+		return fmt.Errorf("issue #%d identity mismatch: repository %d/issue %d does not match binding", is.GetNumber(), s1.RepositoryID, s1.IssueID)
+	}
 	if s1.State != "OPEN" || !slices.Contains(s1.Labels, p.o.Label) {
 		return errInconsistent
 	}
 
-	_, renameIdx, renameAt := parseTimeline(tl, p.o.Label)
-	edited := ""
+	_, renameIdx, renameAt, _ := parseTimeline(tl, p.o.Label)
+	code := ""
 	switch {
 	case renameIdx > ev.Index:
-		edited = "title"
+		code = "title_edited_after_label"
 	case s1.LastEditedAt != nil && !s1.LastEditedAt.Before(ev.At):
 		// A tie is ambiguous, so it is treated as an edit.
-		edited = "body"
+		code = "body_edited_after_label"
 	}
-	if edited != "" {
+	if code != "" {
+		if err := p.deny(ctx, b, is, ev, key, "github.label", code); err != nil {
+			return err
+		}
 		st.settled[ev.ID] = true
-		p.log.Warn("github intake rejected: content edited after labeling; relabel to accept",
-			"repo", b.Repository.FullName(), "issue", is.GetNumber(), "event", ev.ID, "field", edited, "audit", true)
 		return nil
 	}
 
@@ -188,7 +236,7 @@ func (p *Poller) admit(ctx context.Context, b Binding, st *bindingState, is *git
 		text += "\n\n" + snap.Body
 	}
 	_, err = p.o.ControlPlane.SubmitWork(ctx, ports.SubmitWorkInput{
-		Inbound:   p.inbound(b, ev, domain.GitHubIntakeKey(b.Repository.ID, is.GetNumber(), ev.ID), is),
+		Inbound:   p.inbound(b, ev, key, is),
 		ProjectID: b.ProjectID,
 		Text:      text,
 		Issue:     issueRef(b, is),

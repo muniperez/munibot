@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -16,6 +17,8 @@ import (
 	"github.com/muniperez/munibot/internal/domain"
 	"github.com/muniperez/munibot/internal/ports"
 )
+
+var wantJob = domain.IDFromUUID[domain.JobID](uuid.New())
 
 var t0 = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 
@@ -29,7 +32,36 @@ type fakeGitHub struct {
 	listCalls int
 	list304   int
 	getCalls  int
-	listed    bool
+	omitEdit  bool
+	repoID    int64
+	// pageLink, when set, makes the first list page link to a second page
+	// that carries a cursor.
+	pageLink bool
+	pages    []string
+	limitFor int
+	reads    int
+}
+
+type fakeReceipts struct {
+	mu   sync.Mutex
+	recs map[string]domain.Receipt
+}
+
+func (r *fakeReceipts) RecordReceipt(_ context.Context, rc domain.Receipt) (domain.Receipt, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.recs == nil {
+		r.recs = map[string]domain.Receipt{}
+	}
+	if old, ok := r.recs[rc.Source.Key]; ok {
+		return old, false, nil
+	}
+	r.recs[rc.Source.Key] = rc
+	return rc, true, nil
+}
+
+func (r *fakeReceipts) ReceiptBySource(context.Context, domain.WorkspaceID, domain.Source, string) (domain.Receipt, error) {
+	return domain.Receipt{}, domain.ErrNotFound
 }
 
 func (f *fakeGitHub) event(id int64, kind string, at time.Time, actor int64, actorType string) map[string]any {
@@ -55,6 +87,14 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
+	f.reads++
+	if f.limitFor > 0 {
+		f.limitFor--
+		w.Header().Set("Retry-After", "120")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"message":"You have exceeded a secondary rate limit.","documentation_url":"https://docs.github.com/rest/overview/rate-limits-for-the-rest-api#about-secondary-rate-limits"}`))
+		return
+	}
 	switch {
 	case r.URL.Path == "/graphql":
 		nodes := []map[string]string{}
@@ -65,12 +105,24 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if f.lastEdit != nil {
 			le = f.lastEdit.Format(time.RFC3339)
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"repository": map[string]any{"issue": map[string]any{
-			"title": f.title, "body": "body text", "state": "OPEN", "updatedAt": t0.Format(time.RFC3339),
+		issue := map[string]any{
+			"databaseId": 900, "title": f.title, "body": "body text", "state": "OPEN", "updatedAt": t0.Format(time.RFC3339),
 			"lastEditedAt": le, "labels": map[string]any{"nodes": nodes},
-		}}}})
+		}
+		if f.omitEdit {
+			delete(issue, "lastEditedAt")
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"repository": map[string]any{"databaseId": f.repoID, "issue": issue}}})
 	case r.URL.Path == "/repos/o/r/issues":
 		f.listCalls++
+		if f.pageLink {
+			f.pages = append(f.pages, r.URL.RawQuery)
+			if r.URL.Query().Get("after") == "" {
+				w.Header().Set("Link", fmt.Sprintf(`<http://%s/repos/o/r/issues?state=open&per_page=100&labels=munibot&after=CUR>; rel="next"`, r.Host))
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{f.issue()})
+			return
+		}
 		etag := fmt.Sprintf(`"v1-%v"`, f.pull)
 		if r.Header.Get("If-None-Match") == etag {
 			f.list304++
@@ -124,8 +176,13 @@ func (j *fakeJobs) ActiveJobs(context.Context, domain.Repository) ([]ActiveJob, 
 }
 
 func setup(t *testing.T) (*fakeGitHub, *fakeCP, *fakeJobs, *Poller, Binding) {
+	f, cp, jobs, p, b, _ := setupR(t)
+	return f, cp, jobs, p, b
+}
+
+func setupR(t *testing.T) (*fakeGitHub, *fakeCP, *fakeJobs, *Poller, Binding, *fakeReceipts) {
 	t.Helper()
-	f := &fakeGitHub{title: "Fix it", labels: []string{"munibot"}}
+	f := &fakeGitHub{title: "Fix it", labels: []string{"munibot"}, repoID: 42}
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
 	gh, err := github.NewClient(github.WithURLs(ptr(srv.URL+"/"), nil))
@@ -133,15 +190,16 @@ func setup(t *testing.T) (*fakeGitHub, *fakeCP, *fakeJobs, *Poller, Binding) {
 		t.Fatal(err)
 	}
 	b := Binding{
-		Repository: domain.Repository{ID: 42, Owner: "o", Name: "r"},
-		ProjectID:  domain.IDFromUUID[domain.ProjectID](uuid.New()),
+		WorkspaceID: domain.IDFromUUID[domain.WorkspaceID](uuid.New()),
+		Repository:  domain.Repository{ID: 42, Owner: "o", Name: "r"},
+		ProjectID:   domain.IDFromUUID[domain.ProjectID](uuid.New()),
 	}
-	cp, jobs := &fakeCP{}, &fakeJobs{}
-	p, err := New(Options{GitHub: gh, ControlPlane: cp, Jobs: jobs, Bindings: []Binding{b}})
+	cp, jobs, rc := &fakeCP{}, &fakeJobs{}, &fakeReceipts{}
+	p, err := New(Options{GitHub: gh, ControlPlane: cp, Jobs: jobs, Receipts: rc, Bindings: []Binding{b}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return f, cp, jobs, p, b
+	return f, cp, jobs, p, b, rc
 }
 
 func ptr[T any](v T) *T { return &v }
@@ -239,7 +297,7 @@ func TestOnlyLatestOpenEpochAndPRsIgnored(t *testing.T) {
 
 func TestDenialSettledTransientRetried(t *testing.T) {
 	f, cp, _, p, b := setup(t)
-	f.timeline = []map[string]any{f.event(11, "labeled", t0, 5, "Bot")}
+	f.timeline = []map[string]any{f.event(11, "labeled", t0, 5, "User")}
 	cp.err = domain.ErrUnavailable
 	if err := p.Scan(t.Context(), b); err == nil {
 		t.Fatal("transient error must surface for retry")
@@ -259,7 +317,7 @@ func TestDenialSettledTransientRetried(t *testing.T) {
 
 func TestUnlabelCancelsActiveJobEvenWhenRelabeled(t *testing.T) {
 	f, cp, jobs, p, b := setup(t)
-	jobs.jobs = []ActiveJob{{IssueNumber: 7, LabeledEventID: 11}}
+	jobs.jobs = []ActiveJob{{JobID: wantJob, IssueNumber: 7, LabeledEventID: 11}}
 	f.timeline = []map[string]any{
 		f.event(11, "labeled", t0, 5, "User"),
 		f.event(12, "unlabeled", t0.Add(time.Minute), 5, "User"),
@@ -270,7 +328,7 @@ func TestUnlabelCancelsActiveJobEvenWhenRelabeled(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if len(cp.cancels) != 1 || cp.cancels[0].Event.Key != "repo/42/issue/7/unlabeled/12" || cp.cancels[0].Issue.Number != 7 {
+	if len(cp.cancels) != 1 || cp.cancels[0].Event.Key != "repo/42/issue/7/unlabeled/12" || cp.cancels[0].Issue.Number != 7 || cp.cancels[0].JobID != wantJob {
 		t.Fatalf("unexpected cancels: %+v", cp.cancels)
 	}
 	if len(cp.submits) != 0 {
@@ -281,7 +339,7 @@ func TestUnlabelCancelsActiveJobEvenWhenRelabeled(t *testing.T) {
 func TestUnlabeledIssueWithActiveJobStillInspected(t *testing.T) {
 	f, cp, jobs, p, b := setup(t)
 	f.labels = nil
-	jobs.jobs = []ActiveJob{{IssueNumber: 7, LabeledEventID: 11}}
+	jobs.jobs = []ActiveJob{{JobID: wantJob, IssueNumber: 7, LabeledEventID: 11}}
 	f.timeline = []map[string]any{
 		f.event(11, "labeled", t0, 5, "User"),
 		f.event(12, "unlabeled", t0.Add(time.Minute), 5, "User"),
@@ -304,5 +362,83 @@ func TestGraphQLURL(t *testing.T) {
 		if err != nil || got != want {
 			t.Errorf("graphqlURL(%q) = %q, %v; want %q", in, got, err, want)
 		}
+	}
+}
+
+func TestBotActorDeniedDurablyNotSubmitted(t *testing.T) {
+	f, cp, _, p, b, rc := setupR(t)
+	f.timeline = []map[string]any{f.event(11, "labeled", t0, 5, "Bot")}
+	for range 2 {
+		if err := p.Scan(t.Context(), b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := rc.recs[domain.GitHubIntakeKey(42, 7, 11)]
+	if len(cp.submits) != 0 || got.Outcome != domain.ReceiptDenied || got.Code != "actor_not_human" {
+		t.Fatalf("submits=%d receipt=%+v", len(cp.submits), got)
+	}
+}
+
+func TestEditRejectionReceiptedUnderSubmissionKey(t *testing.T) {
+	f, cp, _, p, b, rc := setupR(t)
+	f.timeline = []map[string]any{f.event(11, "labeled", t0, 5, "User")}
+	f.lastEdit = ptr(t0.Add(time.Minute))
+	if err := p.Scan(t.Context(), b); err != nil {
+		t.Fatal(err)
+	}
+	if got := rc.recs[domain.GitHubIntakeKey(42, 7, 11)]; got.Code != "body_edited_after_label" || len(cp.submits) != 0 {
+		t.Fatalf("receipt=%+v", got)
+	}
+}
+
+func TestFailClosed(t *testing.T) {
+	t.Run("missing lastEditedAt evidence", func(t *testing.T) {
+		f, cp, _, p, b := setup(t)
+		f.timeline = []map[string]any{f.event(11, "labeled", t0, 5, "User")}
+		f.omitEdit = true
+		if err := p.Scan(t.Context(), b); err == nil || len(cp.submits) != 0 {
+			t.Fatalf("err=%v submits=%d", err, len(cp.submits))
+		}
+	})
+	t.Run("two adds without removal", func(t *testing.T) {
+		f, cp, _, p, b := setup(t)
+		f.timeline = []map[string]any{f.event(11, "labeled", t0, 5, "User"), f.event(12, "labeled", t0.Add(time.Minute), 5, "User")}
+		if err := p.Scan(t.Context(), b); err == nil || len(cp.submits) != 0 {
+			t.Fatalf("err=%v submits=%d", err, len(cp.submits))
+		}
+	})
+	t.Run("repository mismatch", func(t *testing.T) {
+		f, cp, _, p, b := setup(t)
+		f.timeline = []map[string]any{f.event(11, "labeled", t0, 5, "User")}
+		f.repoID = 43
+		if err := p.Scan(t.Context(), b); err == nil || len(cp.submits) != 0 {
+			t.Fatalf("err=%v submits=%d", err, len(cp.submits))
+		}
+	})
+}
+
+func TestFollowsFullNextLink(t *testing.T) {
+	f, _, _, p, b := setup(t)
+	f.pageLink = true
+	f.timeline = []map[string]any{f.event(11, "labeled", t0, 5, "User")}
+	_ = p.Scan(t.Context(), b)
+	if len(f.pages) != 2 || !strings.Contains(f.pages[1], "after=CUR") {
+		t.Fatalf("pages = %v", f.pages)
+	}
+}
+
+func TestThrottleStopsReadsAndKeepsHint(t *testing.T) {
+	f, _, _, p, b := setup(t)
+	f.timeline = []map[string]any{f.event(11, "labeled", t0, 5, "User")}
+	f.limitFor = 1
+	if err := p.Scan(t.Context(), b); err == nil {
+		t.Fatal("expected rate limit error")
+	}
+	reads := f.reads
+	if err := p.Scan(t.Context(), b); err == nil || f.reads != reads {
+		t.Fatalf("throttled scan must not read: err=%v reads %d->%d", err, reads, f.reads)
+	}
+	if w := p.throttleWait(p.bindings[42]); w < 100*time.Second {
+		t.Fatalf("hint not preserved: %s", w)
 	}
 }
