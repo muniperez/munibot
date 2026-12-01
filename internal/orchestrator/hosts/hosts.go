@@ -154,13 +154,14 @@ type Hosts struct {
 	// launches tracks in-process sandbox creations per job, so
 	// ConfirmStopped never confirms while one could still appear.
 	launches map[jobKey]*launchCount
-	// chatLaunches counts in-process chat sandbox creations per chat run.
-	chatLaunches map[domain.RunID]int
 }
 
+// jobKey keys the in-process launch registry. run is set only for jobless
+// chat launches, which are tracked per chat run.
 type jobKey struct {
 	ws  domain.WorkspaceID
 	job domain.JobID
+	run domain.RunID
 }
 
 type launchCount struct {
@@ -172,7 +173,10 @@ type launchCount struct {
 // launching registers a sandbox creation for the job; the returned func
 // unregisters it once CreateSandbox has returned.
 func (h *Hosts) launching(ws domain.WorkspaceID, job domain.JobID) func() {
-	k := jobKey{ws, job}
+	return h.launchingKey(jobKey{ws: ws, job: job})
+}
+
+func (h *Hosts) launchingKey(k jobKey) func() {
 	h.mu.Lock()
 	c := h.launches[k]
 	if c == nil {
@@ -192,9 +196,13 @@ func (h *Hosts) launching(ws domain.WorkspaceID, job domain.JobID) func() {
 // launchState reports the job's in-flight creations and how many were ever
 // started.
 func (h *Hosts) launchState(ws domain.WorkspaceID, job domain.JobID) (inflight, begun int) {
+	return h.launchStateKey(jobKey{ws: ws, job: job})
+}
+
+func (h *Hosts) launchStateKey(k jobKey) (inflight, begun int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if c := h.launches[jobKey{ws, job}]; c != nil {
+	if c := h.launches[k]; c != nil {
 		return c.inflight, c.begun
 	}
 	return 0, 0
@@ -247,7 +255,7 @@ func New(d Dependencies, o Options) (*Hosts, error) {
 	if o.LeaseTTL < 0 || o.StopGrace < 0 || o.CapacityRetry < 0 || o.CleanupTimeout < 0 || o.LaunchTimeout < 0 {
 		return nil, invalid("host durations cannot be negative")
 	}
-	return &Hosts{d: d, o: o, boot: d.Clock.Now(), launches: map[jobKey]*launchCount{}, chatLaunches: map[domain.RunID]int{}}, nil
+	return &Hosts{d: d, o: o, boot: d.Clock.Now(), launches: map[jobKey]*launchCount{}}, nil
 }
 
 func precondition(code, msg string) error {

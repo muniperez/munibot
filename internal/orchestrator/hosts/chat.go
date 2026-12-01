@@ -52,10 +52,14 @@ func (h *Hosts) StartChat(ctx context.Context, run domain.Run, req workers.Start
 	spec.Owner, spec.WorktreePath, spec.ReadOnly = ChatOwner(run), "", true
 	spec.Provider, spec.CredentialRef = string(sel.Provider), string(sel.Capabilities.CredentialRef)
 
-	box, err := func() (ports.Sandbox, error) {
-		defer h.chatLaunching(run.ID)()
-		return h.d.Sandboxes.CreateSandbox(ctx, spec)
-	}()
+	end, err := h.beginLaunch(ctx, spec.Owner)
+	if err != nil {
+		return nil, fmt.Errorf("record chat launch intent: %w", err)
+	}
+	box, err := h.d.Sandboxes.CreateSandbox(ctx, spec)
+	// A returned error is ambiguous (the create may have reached the engine),
+	// so only success settles the intent; ConfirmStopped reconciles the rest.
+	end(err == nil)
 	if err != nil {
 		return nil, fmt.Errorf("create chat sandbox: %w", err)
 	}
@@ -94,7 +98,7 @@ func (h *Hosts) ReleaseChat(ctx context.Context, run domain.Run) error {
 	if run.ID.IsZero() || run.WorkspaceID.IsZero() || !run.JobID.IsZero() {
 		return domain.Permanent(domain.KindInvalid, "chat_run_invalid", "chat release requires a jobless chat run", nil)
 	}
-	if h.chatInflight(run.ID) {
+	if h.chatInflight(ChatOwner(run)) {
 		return errLaunchUnsettled("a chat sandbox creation is in flight")
 	}
 	owner := ChatOwner(run)
@@ -115,23 +119,11 @@ func (h *Hosts) ReleaseChat(ctx context.Context, run domain.Run) error {
 	return errors.Join(errs...)
 }
 
-// chatLaunching registers an in-process chat sandbox creation; the returned
-// func unregisters it.
-func (h *Hosts) chatLaunching(run domain.RunID) func() {
-	h.mu.Lock()
-	h.chatLaunches[run]++
-	h.mu.Unlock()
-	return func() {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		if h.chatLaunches[run]--; h.chatLaunches[run] <= 0 {
-			delete(h.chatLaunches, run)
-		}
-	}
-}
+// chatKey identifies a chat run in the launch registry.
+func chatKey(o ports.ResourceOwner) jobKey { return jobKey{ws: o.WorkspaceID, run: o.RunID} }
 
-func (h *Hosts) chatInflight(run domain.RunID) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.chatLaunches[run] > 0
+// chatInflight reports whether a chat sandbox creation is in flight.
+func (h *Hosts) chatInflight(o ports.ResourceOwner) bool {
+	inflight, _ := h.launchStateKey(chatKey(o))
+	return inflight > 0
 }
