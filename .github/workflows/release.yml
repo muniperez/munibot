@@ -46,9 +46,15 @@ jobs:
 
       - name: Check release archive carries the egress proxy
         run: |
-          for a in dist/munibot_*_linux_*.tar.gz; do
-            tar -tzf "$a" | grep -qx egress-proxy || { echo "$a has no egress-proxy" >&2; exit 1; }
+          for arch in amd64 arm64; do
+            a=$(ls dist/munibot_*_linux_${arch}.tar.gz)
+            d=$(mktemp -d)
+            tar -xzf "$a" -C "$d" egress-proxy
+            file "$d/egress-proxy" | grep -q 'statically linked' || { echo "egress-proxy in $a is not static" >&2; file "$d/egress-proxy" >&2; exit 1; }
           done
+          d=$(mktemp -d)
+          tar -xzf dist/munibot_*_linux_amd64.tar.gz -C "$d" egress-proxy
+          "$d/egress-proxy" --probe 127.0.0.1:1 --probe-timeout 100ms; test $? -eq 1
 
   release:
     needs: validate

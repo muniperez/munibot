@@ -688,7 +688,7 @@ func TestSupplyChainScripts(t *testing.T) {
 		t.Errorf("installer runs before it and the release are verified:\n%s", mb)
 	}
 	ep := scripts["egress_proxy.apply"]
-	if !strings.Contains(ep, `verify_release "$cache" || exit 3`) || strings.Index(ep, "verify_release") > strings.Index(ep, "docker import") || !strings.Contains(ep, EgressProxyImage) || strings.Contains(ep, "docker pull") {
+	if !strings.Contains(ep, `mktemp -d`) || !strings.Contains(ep, `verify_release "$dir" || exit 4`) || strings.Contains(ep, `"$cache/$archive" -C`) || strings.Index(ep, `verify_release "$dir"`) > strings.Index(ep, "tar -xzf") || !strings.Contains(ep, EgressProxyImage) || strings.Contains(ep, "docker pull") {
 		t.Errorf("egress proxy image is not imported from the verified release archive:\n%s", ep)
 	}
 	if !strings.Contains(scripts["munibot.check"], `cmp -s - /usr/local/bin/munibot`) {

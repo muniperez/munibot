@@ -17,7 +17,7 @@ archive against the approved `checksums.txt` and imports the binary with
 `docker import` as `munibot-egress-proxy:local` (no registry credentials). The
 image is labeled `io.munibot.release-archive-sha256`; a rerun is a no-op while
 the label matches the pinned release. A custom `sandbox.egress.proxy_image` is
-not provisioned by seed.
+operator-managed: seed does not build or check it.
 
 You don't run it yourself. MuniBot creates, configures, and replaces the
 `munibot-<instance>-egress-proxy` container from `sandbox.egress`. See
