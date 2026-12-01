@@ -1,0 +1,9 @@
+{{define "title"}}Provider login · {{.Data.Account.ID}}{{end}}
+{{define "content"}}<link rel="stylesheet" href="/static/xterm/xterm.css">
+<link rel="stylesheet" href="/static/xterm/munibot-terminal.css">
+<h1>{{if .Data.Account.Label}}{{.Data.Account.Label}}{{else}}{{.Data.Account.ID}}{{end}} <span class="muted">{{.Data.Account.Provider}}</span></h1>
+<p><span id="terminal-status" class="muted" role="status">Connecting…</span> <button type="button" id="terminal-end">End session</button> <a href="/terminal">Back</a></p>
+<div id="terminal" class="munibot-terminal" data-ws-path="{{.Data.WSPath}}"></div>
+<script src="/static/xterm/xterm.js" defer></script>
+<script src="/static/xterm/addon-fit.js" defer></script>
+<script src="/static/xterm/munibot-terminal.js" defer></script>{{end}}
