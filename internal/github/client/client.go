@@ -7,8 +7,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"reflect"
 	"strconv"
 	"sync"
 	"time"
@@ -100,23 +103,53 @@ func New(opts Options) (*Client, error) {
 	if opts.BaseURL != "" {
 		urlOpt = github.WithURLs(&opts.BaseURL, nil)
 	}
-	c.gh, err = github.NewClient(github.WithHTTPClient(&http.Client{Transport: &rateTransport{base: itr, c: c}}), urlOpt)
+	// Credentials are injected by the transports on every request, so
+	// redirects away from the API origin must never be followed.
+	var apiURL *url.URL
+	checkRedirect := func(req *http.Request, _ []*http.Request) error {
+		if !sameOrigin(req.URL, apiURL) {
+			return ErrCrossOriginRedirect
+		}
+		return nil
+	}
+	c.gh, err = github.NewClient(github.WithHTTPClient(&http.Client{
+		Transport: &rateTransport{base: itr, c: c}, CheckRedirect: checkRedirect}), urlOpt)
 	if err != nil {
 		return nil, fmt.Errorf("github client: %w", err)
 	}
-	c.apps, err = github.NewClient(github.WithHTTPClient(&http.Client{Transport: atr}), urlOpt)
+	apiURL, err = url.Parse(c.gh.BaseURL())
+	if err != nil {
+		return nil, fmt.Errorf("github client: base URL: %w", err)
+	}
+	c.apps, err = github.NewClient(github.WithHTTPClient(&http.Client{
+		Transport: atr, CheckRedirect: checkRedirect}), urlOpt)
 	if err != nil {
 		return nil, fmt.Errorf("github client: %w", err)
 	}
 	return c, nil
 }
 
+// ErrCrossOriginRedirect is returned when the API redirects to another origin.
+var ErrCrossOriginRedirect = errors.New("refusing cross-origin redirect for authenticated request")
+
+// ErrUnscopedToken is returned when a token request lacks explicit repositories
+// or permissions.
+var ErrUnscopedToken = errors.New("installation token requires explicit repositories and permissions")
+
+func sameOrigin(a, b *url.URL) bool {
+	return a != nil && b != nil && a.Scheme == b.Scheme && a.Host == b.Host
+}
+
 // GitHub returns the installation-authenticated API client.
 func (c *Client) GitHub() *github.Client { return c.gh }
 
-// InstallationToken mints a fresh short-lived token, optionally scoped to
-// specific repositories and permissions, suitable for git over HTTPS.
+// InstallationToken mints a fresh short-lived token scoped to the given
+// repositories and permissions, suitable for git over HTTPS. Both must be
+// explicit so a token never silently carries the installation's full access.
 func (c *Client) InstallationToken(ctx context.Context, o TokenOptions) (Token, error) {
+	if len(o.Repositories) == 0 || o.Permissions == nil || reflect.DeepEqual(*o.Permissions, github.InstallationPermissions{}) {
+		return Token{}, ErrUnscopedToken
+	}
 	body := &github.InstallationTokenOptions{Repositories: o.Repositories, Permissions: o.Permissions}
 	t, _, err := c.apps.Apps.CreateInstallationToken(ctx, c.opts.InstallationID, body)
 	if err != nil {
@@ -163,12 +196,59 @@ func (t *rateTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if resp != nil {
 		t.c.observe(resp.Header)
 	}
+	var he *ghinstallation.HTTPError
+	if errors.As(err, &he) && he.Response != nil {
+		// Token refresh failed; the library leaves the response body open.
+		defer he.Response.Body.Close()
+		_, _ = io.Copy(io.Discard, io.LimitReader(he.Response.Body, 1<<16))
+		t.c.observe(he.Response.Header)
+		if wait, ok := retryTiming(he.Response); ok {
+			return nil, &RateLimitedError{RetryAfter: wait, Err: err}
+		}
+	}
 	return resp, err
+}
+
+// RateLimitedError reports a rate-limited token refresh, which go-github
+// cannot see because it fails inside the transport.
+type RateLimitedError struct {
+	RetryAfter time.Duration
+	Err        error
+}
+
+func (e *RateLimitedError) Error() string {
+	return fmt.Sprintf("github rate limited, retry after %s: %v", e.RetryAfter.Round(time.Second), e.Err)
+}
+
+func (e *RateLimitedError) Unwrap() error { return e.Err }
+
+func retryTiming(resp *http.Response) (time.Duration, bool) {
+	if resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusTooManyRequests {
+		return 0, false
+	}
+	if s := resp.Header.Get("Retry-After"); s != "" {
+		if n, err := strconv.Atoi(s); err == nil && n >= 0 {
+			return time.Duration(n) * time.Second, true
+		}
+	}
+	if resp.Header.Get("X-RateLimit-Remaining") == "0" {
+		if n, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
+			return max(time.Until(time.Unix(n, 0)), 0), true
+		}
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return time.Minute, true
+	}
+	return 0, false
 }
 
 // IsRateLimited reports whether err is a primary or secondary rate-limit
 // error and, when known, how long to wait.
 func IsRateLimited(err error) (time.Duration, bool) {
+	var rle *RateLimitedError
+	if errors.As(err, &rle) {
+		return rle.RetryAfter, true
+	}
 	var rl *github.RateLimitError
 	if errors.As(err, &rl) {
 		return time.Until(rl.Rate.Reset.Time), true

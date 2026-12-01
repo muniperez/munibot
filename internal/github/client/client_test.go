@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"github.com/google/go-github/v93/github"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -55,7 +56,8 @@ func TestInstallationTokenScoped(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"token":"ghs_fake","expires_at":"2030-01-01T00:00:00Z"}`))
 	}))
-	tok, err := c.InstallationToken(context.Background(), TokenOptions{Repositories: []string{"munibot"}})
+	perm := &github.InstallationPermissions{Contents: github.Ptr("write")}
+	tok, err := c.InstallationToken(context.Background(), TokenOptions{Repositories: []string{"munibot"}, Permissions: perm})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +108,7 @@ func TestDeviceFlow(t *testing.T) {
 		_ = r.ParseForm()
 		switch r.URL.Path {
 		case "/login/device/code":
-			if r.Form.Get("client_id") != "cid" || r.Form.Get("scope") != "read:user" {
+			if r.Form.Get("client_id") != "cid" || r.Form.Has("scope") {
 				t.Errorf("bad start form %v", r.Form)
 			}
 			_, _ = w.Write([]byte(`{"device_code":"dc","user_code":"ABCD-1234","verification_uri":"https://example.test/device","expires_in":900,"interval":1}`))
@@ -120,7 +122,7 @@ func TestDeviceFlow(t *testing.T) {
 	}))
 	defer srv.Close()
 	d := &DeviceFlow{ClientID: "cid", BaseURL: srv.URL}
-	code, err := d.Start(context.Background(), "read:user")
+	code, err := d.Start(context.Background())
 	if err != nil || code.UserCode != "ABCD-1234" {
 		t.Fatalf("start: %+v %v", code, err)
 	}
@@ -128,6 +130,65 @@ func TestDeviceFlow(t *testing.T) {
 	tok, err := d.Poll(context.Background(), code)
 	if err != nil || tok.AccessToken != "gho_fake" || polls.Load() != 2 {
 		t.Fatalf("poll: %+v %v polls=%d", tok, err, polls.Load())
+	}
+}
+
+func TestInstallationTokenRequiresScope(t *testing.T) {
+	c := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("no request expected")
+	}))
+	perm := &github.InstallationPermissions{Contents: github.Ptr("read")}
+	for _, o := range []TokenOptions{
+		{},
+		{Repositories: []string{"r"}},
+		{Permissions: perm},
+		{Repositories: []string{"r"}, Permissions: &github.InstallationPermissions{}},
+	} {
+		if _, err := c.InstallationToken(context.Background(), o); !errors.Is(err, ErrUnscopedToken) {
+			t.Fatalf("got %v for %+v", err, o)
+		}
+	}
+}
+
+func TestCrossOriginRedirectRefused(t *testing.T) {
+	var leaked atomic.Bool
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		leaked.Store(true)
+	}))
+	defer other.Close()
+	c := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/access_tokens") {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"token":"ghs_fake","expires_at":"2030-01-01T00:00:00Z"}`))
+			return
+		}
+		http.Redirect(w, r, other.URL+"/x", http.StatusFound)
+	}))
+	_, _, err := c.GitHub().Repositories.Get(context.Background(), "o", "r")
+	if !errors.Is(err, ErrCrossOriginRedirect) || leaked.Load() {
+		t.Fatalf("err=%v leaked=%v", err, leaked.Load())
+	}
+}
+
+func TestTokenRefreshRateLimited(t *testing.T) {
+	c := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "30")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"message":"secondary rate limit"}`))
+	}))
+	_, _, err := c.GitHub().Repositories.Get(context.Background(), "o", "r")
+	wait, ok := IsRateLimited(err)
+	if !ok || wait != 30*time.Second {
+		t.Fatalf("wait=%v ok=%v err=%v", wait, ok, err)
+	}
+}
+
+func TestDeviceFlowExpired(t *testing.T) {
+	now := time.Now()
+	d := &DeviceFlow{ClientID: "cid", Now: func() time.Time { return now.Add(time.Hour) }}
+	_, err := d.Poll(context.Background(), DeviceCode{Interval: time.Millisecond, ExpiresAt: now})
+	if !errors.Is(err, ErrDeviceExpired) {
+		t.Fatalf("got %v", err)
 	}
 }
 

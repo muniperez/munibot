@@ -24,6 +24,15 @@ type DeviceFlow struct {
 	// BaseURL defaults to https://github.com.
 	BaseURL string
 	HTTP    *http.Client
+	// Now overrides the clock (tests).
+	Now func() time.Time
+}
+
+func (d *DeviceFlow) now() time.Time {
+	if d.Now != nil {
+		return d.Now()
+	}
+	return time.Now()
 }
 
 // DeviceCode is the user-facing part of a started device flow.
@@ -32,7 +41,9 @@ type DeviceCode struct {
 	UserCode        string
 	VerificationURI string
 	ExpiresIn       time.Duration
-	Interval        time.Duration
+	// ExpiresAt is the absolute expiry, set by Start.
+	ExpiresAt time.Time
+	Interval  time.Duration
 }
 
 // DeviceToken is the user access token obtained after authorization.
@@ -75,12 +86,10 @@ func (d *DeviceFlow) post(ctx context.Context, path string, form url.Values, out
 	return nil
 }
 
-// Start requests a device and user code.
-func (d *DeviceFlow) Start(ctx context.Context, scopes ...string) (DeviceCode, error) {
+// Start requests a device and user code. GitHub App device flow does not use
+// OAuth scopes; the token carries the app's permissions.
+func (d *DeviceFlow) Start(ctx context.Context) (DeviceCode, error) {
 	form := url.Values{"client_id": {d.ClientID}}
-	if len(scopes) > 0 {
-		form.Set("scope", strings.Join(scopes, " "))
-	}
 	var r struct {
 		DeviceCode      string `json:"device_code"`
 		UserCode        string `json:"user_code"`
@@ -103,6 +112,7 @@ func (d *DeviceFlow) Start(ctx context.Context, scopes ...string) (DeviceCode, e
 		UserCode:        r.UserCode,
 		VerificationURI: r.VerificationURI,
 		ExpiresIn:       time.Duration(r.ExpiresIn) * time.Second,
+		ExpiresAt:       d.now().Add(time.Duration(r.ExpiresIn) * time.Second),
 		Interval:        time.Duration(r.Interval) * time.Second,
 	}, nil
 }
@@ -112,10 +122,15 @@ func (d *DeviceFlow) Start(ctx context.Context, scopes ...string) (DeviceCode, e
 func (d *DeviceFlow) Poll(ctx context.Context, code DeviceCode) (DeviceToken, error) {
 	interval := code.Interval
 	for {
+		timer := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return DeviceToken{}, fmt.Errorf("poll device flow: %w", ctx.Err())
-		case <-time.After(interval):
+		case <-timer.C:
+		}
+		if !code.ExpiresAt.IsZero() && !d.now().Before(code.ExpiresAt) {
+			return DeviceToken{}, ErrDeviceExpired
 		}
 		var r struct {
 			AccessToken string `json:"access_token"`
