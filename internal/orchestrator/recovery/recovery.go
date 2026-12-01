@@ -6,17 +6,21 @@
 //
 //  1. Finds non-terminal runs whose leases are free (holder gone or lease
 //     expired). It takes over their leases, which fences the old holder,
-//     and confirms every attributed sandbox (and, for runs that do not
-//     execute only in a sandbox, the host session) is stopped. Only then
-//     does it preserve uncommitted changes when configured, mark the run
-//     abandoned, return its subtask to pending (or cancelled), and release
-//     its capacity slot. Unconfirmed stops keep the run open and the slot
+//     then lists and stops every attributed sandbox (and, for runs that do
+//     not execute only in a sandbox, confirms the host session stopped),
+//     and preserves and retires (never forced) the attempt's checkout,
+//     found by attribution. Only then, in one transaction, does it mark the
+//     run abandoned, return its subtask to pending (or cancelled), release
+//     its capacity slot, and enqueue the job's wake-up. Leases are renewed
+//     between steps; any unconfirmed step keeps the run open and the slot
 //     held.
 //  2. Requeues jobs the dispatcher blocked for run reconciliation once no
-//     open runs remain, and restores missing wake-ups: on startup for every
-//     nonterminal job and unconfirmed delivery, and on every pass for jobs
-//     touched by recovery, jobs with expired leases, and uncertain
-//     deliveries.
+//     open runs remain, clears expired leases, releases slots leaked by
+//     terminal or unrecorded runs, and restores missing wake-ups: on
+//     startup (and every pass until a restore completes) for every
+//     nonterminal job and unconfirmed delivery, and on every pass for
+//     uncertain deliveries. Wake-ups for recovered state are enqueued in
+//     the same transaction as the recovery write.
 //  3. Reconciles labeled sandboxes and attributed worktrees against records.
 //     Resources of inactive (terminal) records are stopped and, after the
 //     evidence retention period, removed. Active, unattributed, and
@@ -34,6 +38,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/muniperez/munibot/internal/domain"
@@ -95,6 +100,9 @@ type Options struct {
 	Retention time.Duration
 	// PageSize bounds each scan page; default 100.
 	PageSize int
+	// SlotGrace is how long a reserved slot may exist without a run record
+	// before it is released; default LeaseTTL.
+	SlotGrace time.Duration
 }
 
 // Dependencies are recovery's collaborators. Preserver and Sessions are
@@ -109,14 +117,20 @@ type Dependencies struct {
 	Worktrees Worktrees
 	Preserver Preserver
 	Sessions  SessionStopper
-	Clock     ports.Clock
-	Logger    *slog.Logger
+	// Slots reconciles leaked capacity slots; optional.
+	Slots  SlotScanner
+	Clock  ports.Clock
+	Logger *slog.Logger
 }
 
 // Recoverer runs recovery passes.
 type Recoverer struct {
 	Dependencies
 	opts Options
+
+	mu sync.Mutex
+	// restorePending repeats the full wake-up restore until one completes.
+	restorePending bool
 }
 
 // Lease kinds used by other components. Recovery takes over the same keys
@@ -170,7 +184,10 @@ func New(deps Dependencies, opts Options) (*Recoverer, error) {
 	if opts.PageSize == 0 {
 		opts.PageSize = 100
 	}
-	if opts.Interval < 0 || opts.LeaseTTL < 0 || opts.StopGrace < 0 || opts.PageSize < 0 {
+	if opts.SlotGrace == 0 {
+		opts.SlotGrace = opts.LeaseTTL
+	}
+	if opts.Interval < 0 || opts.LeaseTTL < 0 || opts.StopGrace < 0 || opts.PageSize < 0 || opts.SlotGrace < 0 {
 		return nil, domain.Permanent(domain.KindInvalid, "recovery_configuration", "invalid recovery timing", nil)
 	}
 	return &Recoverer{Dependencies: deps, opts: opts}, nil
@@ -186,6 +203,7 @@ type Report struct {
 	SandboxesStopped int
 	SandboxesRemoved int
 	WorktreesRemoved int
+	SlotsReleased    int
 	// ResourcesKept counts unattributed, unrecorded, active, retained, or
 	// dirty resources left intact.
 	ResourcesKept int
@@ -211,27 +229,30 @@ func (r *Recoverer) Run(ctx context.Context) error {
 			"runs_abandoned", rep.RunsAbandoned, "runs_active", rep.RunsActive, "runs_uncertain", rep.RunsUncertain,
 			"jobs_requeued", rep.JobsRequeued, "wakeups_restored", rep.WakeupsRestored,
 			"sandboxes_stopped", rep.SandboxesStopped, "sandboxes_removed", rep.SandboxesRemoved,
-			"worktrees_removed", rep.WorktreesRemoved, "resources_kept", rep.ResourcesKept)
+			"worktrees_removed", rep.WorktreesRemoved, "slots_released", rep.SlotsReleased, "resources_kept", rep.ResourcesKept)
 		startup = false
 		t.Reset(r.opts.Interval)
 	}
 }
 
 // Pass runs one recovery pass. startup also restores wake-ups for every
-// nonterminal job and unconfirmed delivery. Per-record failures are joined
+// nonterminal job and unconfirmed delivery; a restore that fails is repeated
+// on later passes until it completes. Per-record failures are joined
 // and do not stop the pass; the next pass retries them.
 func (r *Recoverer) Pass(ctx context.Context, startup bool) (Report, error) {
-	p := &pass{r: r, startup: startup, touched: make(map[jobKey]bool)}
-	var errs []error
-	boxes, boxErr := r.Sandboxes.ListSandboxes(ctx)
-	if boxErr != nil {
-		errs = append(errs, fmt.Errorf("list sandboxes: %w", boxErr))
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	restore := startup || r.restorePending
+	p := &pass{r: r}
+	errs := []error{p.recoverRuns(ctx), p.expiredLeases(ctx), p.slots(ctx)}
+	jobsDone, err := p.jobs(ctx, restore)
+	errs = append(errs, err)
+	deliveriesDone, err := p.deliveries(ctx, restore)
+	errs = append(errs, err)
+	r.restorePending = restore && !(jobsDone && deliveriesDone)
+	if boxes, err := r.Sandboxes.ListSandboxes(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("list sandboxes: %w", err))
 	} else {
-		// Without a sandbox listing no stop can be confirmed.
-		errs = append(errs, p.recoverRuns(ctx, boxes))
-	}
-	errs = append(errs, p.expiredLeases(ctx), p.jobs(ctx), p.deliveries(ctx))
-	if boxErr == nil {
 		errs = append(errs, p.sandboxes(ctx, boxes))
 		// Re-list: sandboxes removed above no longer pin their worktrees.
 		if boxes, err := r.Sandboxes.ListSandboxes(ctx); err != nil {
@@ -249,11 +270,8 @@ type jobKey struct {
 }
 
 type pass struct {
-	r       *Recoverer
-	startup bool
-	rep     Report
-	// touched jobs get their wake-ups restored this pass.
-	touched map[jobKey]bool
+	r   *Recoverer
+	rep Report
 }
 
 // leases acquires keys in order and returns a release func. A key held by a

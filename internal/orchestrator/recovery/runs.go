@@ -11,8 +11,11 @@ import (
 
 var errUnconfirmed = errors.New("run stop cannot be confirmed")
 
+// maxStopRounds bounds list-and-stop rounds while confirming a run stopped.
+const maxStopRounds = 3
+
 // recoverRuns finalizes open runs whose holders are gone.
-func (p *pass) recoverRuns(ctx context.Context, boxes []ports.Sandbox) error {
+func (p *pass) recoverRuns(ctx context.Context) error {
 	var errs []error
 	var after domain.RunID
 	for {
@@ -21,7 +24,7 @@ func (p *pass) recoverRuns(ctx context.Context, boxes []ports.Sandbox) error {
 			return errors.Join(append(errs, fmt.Errorf("scan active runs: %w", err))...)
 		}
 		for _, run := range page {
-			if err := p.recoverRun(ctx, run, boxes); err != nil {
+			if err := p.recoverRun(ctx, run); err != nil {
 				errs = append(errs, fmt.Errorf("recover run %s: %w", run.ID, err))
 			}
 		}
@@ -32,7 +35,23 @@ func (p *pass) recoverRuns(ctx context.Context, boxes []ports.Sandbox) error {
 	}
 }
 
-func (p *pass) recoverRun(ctx context.Context, scanned domain.Run, boxes []ports.Sandbox) error {
+// heldLeases are the leases recovery holds while reconciling one record.
+type heldLeases []domain.Lease
+
+// renew extends every lease so cleanup steps never outlive the fence; a
+// lost lease aborts the reconciliation.
+func (p *pass) renew(ctx context.Context, held heldLeases) error {
+	for i, l := range held {
+		next, err := p.r.Store.Leases().RenewLease(ctx, l.Key, l.Token, p.r.opts.LeaseTTL)
+		if err != nil {
+			return fmt.Errorf("renew %s lease: %w", l.Key.Kind, err)
+		}
+		held[i] = next
+	}
+	return nil
+}
+
+func (p *pass) recoverRun(ctx context.Context, scanned domain.Run) error {
 	if scanned.Status.Terminal() {
 		return nil
 	}
@@ -48,7 +67,7 @@ func (p *pass) recoverRun(ctx context.Context, scanned domain.Run, boxes []ports
 		keys = append(keys, domain.LeaseKey{WorkspaceID: ws, Kind: leaseChat, ID: scanned.OwnerID.String()})
 	}
 	keys = append(keys, domain.LeaseKey{WorkspaceID: ws, Kind: leaseRun, ID: scanned.ID.String()})
-	held, release, err := p.leases(ctx, scanned.OwnerID, keys...)
+	acquired, release, err := p.leases(ctx, scanned.OwnerID, keys...)
 	if isConflict(err) {
 		p.rep.RunsActive++
 		return nil
@@ -57,7 +76,7 @@ func (p *pass) recoverRun(ctx context.Context, scanned domain.Run, boxes []ports
 		return fmt.Errorf("take over run leases: %w", err)
 	}
 	defer release()
-	jobFence, runFence := held[0].Fence(), held[len(held)-1].Fence()
+	held := heldLeases(acquired)
 
 	run, err := p.r.Store.Runs().GetRun(ctx, ws, scanned.ID)
 	if isNotFound(err) {
@@ -70,48 +89,82 @@ func (p *pass) recoverRun(ctx context.Context, scanned domain.Run, boxes []ports
 		return nil
 	}
 	log := p.r.Logger.With("workspace", ws.String(), "run", run.ID.String(), "kind", string(run.Kind))
-	if err := p.confirmStopped(ctx, run, boxes); err != nil {
+	// Every step below may be slow; leases are renewed between steps and the
+	// run is finalized (and its slot released) only after all succeed.
+	if err := p.confirmStopped(ctx, run, held); err != nil {
 		// Keep the run open and its slot held; the next pass retries.
 		p.rep.RunsUncertain++
 		log.Warn("orphaned run kept open: stop not confirmed", "error", err)
 		return nil
 	}
-	if p.r.Preserver != nil && run.WorktreePath != "" {
-		if dir, err := p.r.Preserver.PreserveChanges(ctx, run.WorktreePath); err != nil && !isNotFound(err) {
-			// The checkout is left dirty, so a later non-forced removal keeps it.
-			log.Warn("could not preserve abandoned attempt changes", "error", err)
-		} else if dir != "" {
-			log.Info("preserved abandoned attempt changes", "path", dir)
-		}
+	if err := p.retireWorktrees(ctx, run, held); err != nil {
+		p.rep.RunsUncertain++
+		log.Warn("orphaned run kept open: attempt checkout not retired", "error", err)
+		return nil
 	}
-	if err := p.r.Store.InTx(ctx, func(tx context.Context) error {
-		return p.finalizeRun(tx, run, jobFence, runFence)
+	if err := p.renew(ctx, held); err != nil {
+		p.rep.RunsUncertain++
+		log.Warn("orphaned run kept open: recovery lease lost", "error", err)
+		return nil
+	}
+	var wakes []ports.Wakeup
+	var requeued bool
+	if err := p.r.Store.InTx(ctx, func(tx context.Context) (err error) {
+		wakes, requeued, err = p.finalizeRun(tx, run, held[0].Fence(), held[len(held)-1].Fence())
+		return err
 	}); err != nil {
 		return fmt.Errorf("finalize abandoned run: %w", err)
 	}
-	if !run.JobID.IsZero() {
-		p.touched[jobKey{ws, run.JobID}] = true
-	}
 	p.rep.RunsAbandoned++
+	p.rep.WakeupsRestored += len(wakes)
+	if requeued {
+		p.rep.JobsRequeued++
+	}
 	log.Info("orphaned run abandoned after confirmed stop", "job", run.JobID.String(), "attempt", run.Attempt)
 	return nil
 }
 
 // confirmStopped stops every sandbox attributed to run and, for runs that
-// may execute on the host, confirms the host session stopped.
-func (p *pass) confirmStopped(ctx context.Context, run domain.Run, boxes []ports.Sandbox) error {
-	for _, b := range boxes {
-		mine := b.Owner.RunID == run.ID
-		if !mine && b.ID != run.SandboxID {
-			continue
+// may execute on the host, confirms the host session stopped. Sandboxes are
+// listed only after the run's leases were taken over, and listed again after
+// stopping until no attributed sandbox remains unstopped, so one created by
+// the old holder before it noticed the takeover is also caught.
+func (p *pass) confirmStopped(ctx context.Context, run domain.Run, held heldLeases) error {
+	stopped := make(map[string]bool)
+	for round := 0; ; round++ {
+		boxes, err := p.r.Sandboxes.ListSandboxes(ctx)
+		if err != nil {
+			return fmt.Errorf("%w: list sandboxes: %w", errUnconfirmed, err)
 		}
-		if !mine || b.Owner.WorkspaceID != run.WorkspaceID || b.Owner.JobID != run.JobID {
-			return fmt.Errorf("%w: sandbox attribution does not match the run", errUnconfirmed)
+		var pending []ports.Sandbox
+		for _, b := range boxes {
+			mine := b.Owner.RunID == run.ID
+			if !mine && b.ID != run.SandboxID {
+				continue
+			}
+			if !mine || b.Owner.WorkspaceID != run.WorkspaceID || b.Owner.JobID != run.JobID {
+				return fmt.Errorf("%w: sandbox attribution does not match the run", errUnconfirmed)
+			}
+			if !stopped[b.ID] {
+				pending = append(pending, b)
+			}
 		}
-		if err := p.r.Sandboxes.StopSandbox(ctx, b.ID, p.r.opts.StopGrace); err != nil {
-			return fmt.Errorf("%w: stop sandbox: %w", errUnconfirmed, err)
+		if len(pending) == 0 {
+			break
 		}
-		p.rep.SandboxesStopped++
+		if round == maxStopRounds {
+			return fmt.Errorf("%w: attributed sandboxes keep appearing", errUnconfirmed)
+		}
+		for _, b := range pending {
+			if err := p.renew(ctx, held); err != nil {
+				return fmt.Errorf("%w: %w", errUnconfirmed, err)
+			}
+			if err := p.r.Sandboxes.StopSandbox(ctx, b.ID, p.r.opts.StopGrace); err != nil {
+				return fmt.Errorf("%w: stop sandbox: %w", errUnconfirmed, err)
+			}
+			stopped[b.ID] = true
+			p.rep.SandboxesStopped++
+		}
 	}
 	// Task workers are bound to a launcher inside their sandbox; other run
 	// kinds may own host processes.
@@ -121,37 +174,89 @@ func (p *pass) confirmStopped(ctx context.Context, run domain.Run, boxes []ports
 	if p.r.Sessions == nil {
 		return fmt.Errorf("%w: no host session stopper configured", errUnconfirmed)
 	}
+	if err := p.renew(ctx, held); err != nil {
+		return fmt.Errorf("%w: %w", errUnconfirmed, err)
+	}
 	if err := p.r.Sessions.ConfirmStopped(ctx, run); err != nil {
 		return fmt.Errorf("%w: %w", errUnconfirmed, err)
 	}
 	return nil
 }
 
+// retireWorktrees preserves and removes (never forced) every checkout of the
+// abandoned attempt before its task is returned for a new attempt. The
+// checkout is found by its recorded attribution, so one created before the
+// run recorded WorktreePath is retired too. A checkout that cannot be
+// retired keeps the run open as evidence.
+func (p *pass) retireWorktrees(ctx context.Context, run domain.Run, held heldLeases) error {
+	if run.JobID.IsZero() {
+		return nil
+	}
+	trees, err := p.r.Worktrees.ListWorktrees(ctx)
+	if err != nil {
+		return fmt.Errorf("list worktrees: %w", err)
+	}
+	for _, t := range trees {
+		mine := t.Owner.RunID == run.ID && t.Owner.WorkspaceID == run.WorkspaceID
+		if !mine && (run.WorktreePath == "" || t.Path != run.WorktreePath) {
+			continue
+		}
+		if !mine || t.Owner.JobID != run.JobID {
+			return fmt.Errorf("worktree %s attribution does not match the run", t.Path)
+		}
+		if err := p.renew(ctx, held); err != nil {
+			return err
+		}
+		if p.r.Preserver != nil {
+			dir, err := p.r.Preserver.PreserveChanges(ctx, t.Path)
+			if err != nil && !isNotFound(err) {
+				return fmt.Errorf("preserve worktree %s: %w", t.Path, err)
+			}
+			if dir != "" {
+				p.r.Logger.Info("preserved abandoned attempt changes", "run", run.ID.String(), "path", dir)
+			}
+		}
+		if err := p.r.Worktrees.RemoveWorktree(ctx, t.Path, false); err != nil && !isNotFound(err) {
+			return fmt.Errorf("remove worktree %s: %w", t.Path, err)
+		}
+		p.rep.WorktreesRemoved++
+	}
+	return nil
+}
+
 // finalizeRun marks run abandoned, returns its subtask for a new attempt
-// (or cancels it when cancellation is pending) and releases its slot.
-func (p *pass) finalizeRun(tx context.Context, run domain.Run, jobFence, runFence domain.Fence) error {
+// (or cancels it when cancellation is pending), releases its slot, and
+// enqueues the job's next wake-up, all in tx. A job blocked for run
+// reconciliation is requeued in the same transaction when no runs remain.
+func (p *pass) finalizeRun(tx context.Context, run domain.Run, jobFence, runFence domain.Fence) ([]ports.Wakeup, bool, error) {
 	cur, err := p.r.Store.Runs().GetRun(tx, run.WorkspaceID, run.ID)
 	if err != nil {
-		return err
+		return nil, false, err
 	}
 	if cur.Status.Terminal() {
-		return nil
+		return nil, false, nil
 	}
 	now := p.r.Clock.Now()
 	next := cur
 	next.Status, next.FinishedAt, next.FailureCategory = domain.RunAbandoned, now, reasonAbandoned
 	next.Version++
 	if err := p.r.Store.Runs().UpdateRun(tx, next, cur.Version, runFence); err != nil {
-		return err
+		return nil, false, err
 	}
-	if !cur.JobID.IsZero() && !cur.SubtaskID.IsZero() {
-		job, err := p.r.Store.Jobs().GetJob(tx, cur.WorkspaceID, cur.JobID)
-		if err != nil {
-			return err
-		}
+	if err := p.r.Store.Capacity().ReleaseSlot(tx, cur.ID); err != nil {
+		return nil, false, err
+	}
+	if cur.JobID.IsZero() {
+		return nil, false, nil
+	}
+	job, err := p.r.Store.Jobs().GetJob(tx, cur.WorkspaceID, cur.JobID)
+	if err != nil {
+		return nil, false, err
+	}
+	if !cur.SubtaskID.IsZero() {
 		task, err := p.r.Store.Subtasks().GetSubtask(tx, cur.WorkspaceID, cur.SubtaskID)
 		if err != nil {
-			return err
+			return nil, false, err
 		}
 		// Only the attempt that still owns the task returns it.
 		if task.State == domain.TaskRunning && task.Attempts == cur.Attempt {
@@ -161,12 +266,19 @@ func (p *pass) finalizeRun(tx context.Context, run domain.Run, jobFence, runFenc
 			}
 			version := task.Version
 			if err := task.Transition(to, now, reason); err != nil {
-				return err
+				return nil, false, err
 			}
 			if err := p.r.Store.Subtasks().UpdateSubtask(tx, task, version, jobFence); err != nil {
-				return err
+				return nil, false, err
 			}
 		}
 	}
-	return p.r.Store.Capacity().ReleaseSlot(tx, cur.ID)
+	if job.State == domain.JobBlocked && job.HoldReason == ReasonRunReconciliation {
+		return p.requeueInTx(tx, job, jobFence)
+	}
+	w, ok := jobWakeup(job)
+	if !ok {
+		return nil, false, nil
+	}
+	return []ports.Wakeup{w}, false, p.r.Queue.Enqueue(tx, w)
 }

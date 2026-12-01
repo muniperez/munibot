@@ -21,6 +21,10 @@ type fakeSandboxes struct {
 	running map[string]bool
 	stopErr error
 	removed []string
+	lists   int
+	// onList and onStop run (unlocked) before the operation.
+	onList func(n int)
+	onStop func(id string)
 }
 
 func (f *fakeSandboxes) add(id string, owner ports.ResourceOwner) {
@@ -30,6 +34,9 @@ func (f *fakeSandboxes) add(id string, owner ports.ResourceOwner) {
 }
 
 func (f *fakeSandboxes) StopSandbox(_ context.Context, id string, _ time.Duration) error {
+	if f.onStop != nil {
+		f.onStop(id)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.stopErr != nil {
@@ -51,6 +58,10 @@ func (f *fakeSandboxes) RemoveSandbox(_ context.Context, id string) error {
 }
 
 func (f *fakeSandboxes) ListSandboxes(context.Context) ([]ports.Sandbox, error) {
+	f.lists++
+	if f.onList != nil {
+		f.onList(f.lists)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var out []ports.Sandbox
@@ -111,11 +122,17 @@ func (f *fakeWorktrees) RemoveWorktree(_ context.Context, path string, force boo
 }
 
 // preserver saves dirty worktrees, which makes them removable.
-type preserver struct{ w *fakeWorktrees }
+type preserver struct {
+	w      *fakeWorktrees
+	refuse string
+}
 
 func (p preserver) PreserveChanges(_ context.Context, path string) (string, error) {
 	p.w.mu.Lock()
 	defer p.w.mu.Unlock()
+	if path == p.refuse {
+		return "", errors.New("preserve failed")
+	}
 	if _, ok := p.w.trees[path]; !ok {
 		return "", domain.ErrNotFound
 	}
@@ -128,6 +145,44 @@ func (p preserver) PreserveChanges(_ context.Context, path string) (string, erro
 }
 
 type stopper struct{ err error }
+
+// flakyQueue fails the next fail enqueues.
+type flakyQueue struct {
+	ports.Queue
+	fail int
+}
+
+func (q *flakyQueue) Enqueue(ctx context.Context, w ...ports.Wakeup) error {
+	if q.fail > 0 {
+		q.fail--
+		return errors.New("queue unavailable")
+	}
+	return q.Queue.Enqueue(ctx, w...)
+}
+
+// recStore records slot releases.
+type recStore struct {
+	*portstest.Store
+	released []domain.RunID
+}
+
+type recCapacity struct {
+	ports.CapacityRepository
+	s *recStore
+}
+
+func (c recCapacity) ReleaseSlot(ctx context.Context, holder domain.RunID) error {
+	c.s.released = append(c.s.released, holder)
+	return c.CapacityRepository.ReleaseSlot(ctx, holder)
+}
+
+func (s *recStore) Capacity() ports.CapacityRepository { return recCapacity{s.Store.Capacity(), s} }
+
+type slotList []SlotHolder
+
+func (l slotList) ScanSlotHolders(_ context.Context, after domain.RunID, limit int) ([]SlotHolder, error) {
+	return l, nil
+}
 
 func (s stopper) ConfirmStopped(context.Context, domain.Run) error { return s.err }
 
@@ -160,6 +215,7 @@ func setup(t *testing.T) *fixture {
 		Store: store, Scanner: store.Recovery(), Queue: store, Sandboxes: f.boxes, Worktrees: f.trees,
 		Clock: clock, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
+	f.deps.Preserver = preserver{w: f.trees}
 	f.opts = Options{Holder: "recovery-test", Retention: time.Hour}
 	f.proj = ports.NewID[domain.ProjectID](ids)
 	must(t, store.CreateProject(f.ctx, domain.Project{
@@ -178,11 +234,16 @@ func must(t *testing.T, err error) {
 
 func (f *fixture) pass(startup bool) Report {
 	f.t.Helper()
-	r, err := New(f.deps, f.opts)
-	must(f.t, err)
-	rep, err := r.Pass(f.ctx, startup)
+	rep, err := f.passErr(startup)
 	must(f.t, err)
 	return rep
+}
+
+func (f *fixture) passErr(startup bool) (Report, error) {
+	f.t.Helper()
+	r, err := New(f.deps, f.opts)
+	must(f.t, err)
+	return r.Pass(f.ctx, startup)
 }
 
 func (f *fixture) job(state domain.JobState) domain.Job {
@@ -260,7 +321,6 @@ func (f *fixture) wakeups(kind ports.WakeupKind) []ports.Wakeup {
 
 func TestCrashedAttemptIsAbandonedAfterConfirmedStop(t *testing.T) {
 	f := setup(t)
-	f.deps.Preserver = preserver{f.trees}
 	j := f.job(domain.JobRunning)
 	task, run, old := f.attempt(j)
 	f.clock.Advance(2 * time.Minute) // The old daemon's leases expire.
@@ -282,8 +342,8 @@ func TestCrashedAttemptIsAbandonedAfterConfirmedStop(t *testing.T) {
 	if f.boxes.running[run.SandboxID] {
 		t.Fatal("sandbox still running")
 	}
-	if !slices.Contains(f.trees.preserved, run.WorktreePath) || !f.trees.has(run.WorktreePath) {
-		t.Fatal("abandoned attempt changes must be preserved and the worktree kept for the active job")
+	if !slices.Contains(f.trees.preserved, run.WorktreePath) || f.trees.has(run.WorktreePath) || f.trees.forced {
+		t.Fatal("abandoned attempt checkout must be preserved and retired without force")
 	}
 	if !f.slotFree() {
 		t.Fatal("slot not released after confirmed stop")
@@ -511,7 +571,6 @@ func TestExpiredJobLeaseWakesJob(t *testing.T) {
 
 func TestOrphanResourceReconciliation(t *testing.T) {
 	f := setup(t)
-	f.deps.Preserver = preserver{f.trees}
 	ws := f.owner.WorkspaceID
 
 	done := f.job(domain.JobRunning)
@@ -522,6 +581,7 @@ func TestOrphanResourceReconciliation(t *testing.T) {
 	must(t, err)
 	must(t, f.store.UpdateJob(f.ctx, done, 1, domain.Fence{}, ev))
 	f.boxes.running[doneRun.SandboxID] = true // A stray restart of the container.
+	f.trees.add("/wt/done", ports.ResourceOwner{WorkspaceID: ws, JobID: done.ID}, true)
 
 	active := f.job(domain.JobRunning)
 	activeOwner := ports.ResourceOwner{WorkspaceID: ws, JobID: active.ID}
@@ -537,15 +597,17 @@ func TestOrphanResourceReconciliation(t *testing.T) {
 
 	// Within retention: the stray container is stopped but kept as evidence.
 	rep := f.pass(false)
-	if f.boxes.running[doneRun.SandboxID] || !f.trees.has(doneRun.WorktreePath) || rep.SandboxesRemoved != 0 || rep.WorktreesRemoved != 0 {
+	if f.boxes.running[doneRun.SandboxID] || !f.trees.has("/wt/done") || rep.SandboxesRemoved != 0 || rep.WorktreesRemoved != 0 {
 		t.Fatalf("within retention: %+v", rep)
 	}
 
 	f.clock.Advance(2 * time.Hour)
-	f.deps.Preserver = nil // The cancelled job's dirty checkout cannot be preserved.
-	f.trees.preserved = nil
-	rep = f.pass(false)
-	if _, ok := f.boxes.boxes[doneRun.SandboxID]; ok || f.trees.has(doneRun.WorktreePath) {
+	f.deps.Preserver = preserver{f.trees, "/wt/dirty"} // The cancelled job's checkout cannot be preserved.
+	rep, err = f.passErr(false)
+	if err == nil {
+		t.Fatal("expected the preservation failure to be reported")
+	}
+	if _, ok := f.boxes.boxes[doneRun.SandboxID]; ok || f.trees.has("/wt/done") || !slices.Contains(f.trees.preserved, "/wt/done") {
 		t.Fatalf("inactive resources not removed: %+v", rep)
 	}
 	for _, path := range []string{"/wt/active", "/wt/unrecorded", "/wt/unattributed", "/wt/dirty"} {
@@ -570,5 +632,221 @@ func TestNewRequiresDependencies(t *testing.T) {
 	}
 	if _, err := New(f.deps, Options{}); err == nil {
 		t.Fatal("expected holder error")
+	}
+}
+
+func TestSandboxCreatedAfterTakeoverIsStopped(t *testing.T) {
+	f := setup(t)
+	j := f.job(domain.JobRunning)
+	task, run, _ := f.attempt(j)
+	f.clock.Advance(2 * time.Minute)
+	late := ports.ResourceOwner{WorkspaceID: f.owner.WorkspaceID, JobID: j.ID, SubtaskID: task.ID, RunID: run.ID}
+	f.boxes.onList = func(n int) {
+		if n == 2 { // The old holder created another sandbox before noticing the takeover.
+			f.boxes.add("box-late", late)
+		}
+	}
+	lateStopped := false
+	f.boxes.onStop = func(id string) {
+		if id != "box-late" || lateStopped {
+			return
+		}
+		lateStopped = true
+		got, err := f.store.GetRun(f.ctx, f.owner.WorkspaceID, run.ID)
+		must(t, err)
+		if got.Status.Terminal() {
+			t.Error("run finalized before the late sandbox was stopped")
+		}
+	}
+	if rep := f.pass(false); rep.RunsAbandoned != 1 || !lateStopped {
+		t.Fatalf("report: %+v", rep)
+	}
+	if f.boxes.running["box-late"] || f.boxes.running[run.SandboxID] {
+		t.Fatal("attributed sandbox left running")
+	}
+}
+
+func TestLeaseLostDuringCleanupKeepsRunOpen(t *testing.T) {
+	f := setup(t)
+	j := f.job(domain.JobRunning)
+	_, run, _ := f.attempt(j)
+	f.clock.Advance(2 * time.Minute)
+	f.boxes.onStop = func(string) {
+		// Cleanup outlives recovery's lease and another holder takes the job.
+		f.clock.Advance(domain.DefaultLeaseTTL + time.Second)
+		_, err := f.store.AcquireLease(f.ctx, domain.LeaseKey{WorkspaceID: f.owner.WorkspaceID, Kind: "job", ID: j.ID.String()},
+			f.owner.OwnerID, "other", time.Hour)
+		must(t, err)
+	}
+	if rep := f.pass(false); rep.RunsUncertain != 1 || rep.RunsAbandoned != 0 {
+		t.Fatalf("report: %+v", rep)
+	}
+	got, err := f.store.GetRun(f.ctx, f.owner.WorkspaceID, run.ID)
+	must(t, err)
+	if got.Status.Terminal() || f.slotFree() {
+		t.Fatal("run finalized or slot released after the lease was lost")
+	}
+}
+
+func TestUnrecordedAttemptCheckoutIsRetired(t *testing.T) {
+	f := setup(t)
+	j := f.job(domain.JobRunning)
+	task, run, old := f.attempt(j)
+	// The old holder crashed after creating the checkout but before saving
+	// WorktreePath.
+	got, err := f.store.GetRun(f.ctx, f.owner.WorkspaceID, run.ID)
+	must(t, err)
+	next := got
+	next.WorktreePath, next.Version = "", got.Version+1
+	must(t, f.store.UpdateRun(f.ctx, next, got.Version, old[1].Fence()))
+	f.clock.Advance(2 * time.Minute)
+
+	f.deps.Preserver = preserver{w: f.trees, refuse: run.WorktreePath}
+	if _, err := f.passErr(false); err != nil {
+		t.Fatal(err)
+	}
+	gotTask, err := f.store.GetSubtask(f.ctx, f.owner.WorkspaceID, task.ID)
+	must(t, err)
+	if !f.trees.has(run.WorktreePath) || gotTask.State != domain.TaskRunning || f.slotFree() {
+		t.Fatal("task requeued without retiring its unpreserved checkout")
+	}
+
+	f.deps.Preserver = preserver{w: f.trees}
+	if rep := f.pass(false); rep.RunsAbandoned != 1 || rep.WorktreesRemoved != 1 {
+		t.Fatalf("report: %+v", rep)
+	}
+	if f.trees.has(run.WorktreePath) || !slices.Contains(f.trees.preserved, run.WorktreePath) || f.trees.forced {
+		t.Fatal("checkout not preserved and retired without force")
+	}
+}
+
+func TestEnqueueFailureDoesNotStrandJob(t *testing.T) {
+	f := setup(t)
+	q := &flakyQueue{Queue: f.store, fail: 1}
+	f.deps.Queue = q
+	j := f.job(domain.JobRunning)
+	_, run, _ := f.attempt(j)
+	f.clock.Advance(2 * time.Minute)
+
+	if _, err := f.passErr(false); err == nil {
+		t.Fatal("expected the enqueue failure to be reported")
+	}
+	got, err := f.store.GetRun(f.ctx, f.owner.WorkspaceID, run.ID)
+	must(t, err)
+	if got.Status.Terminal() || f.slotFree() {
+		t.Fatal("run finalized without its wake-up")
+	}
+	f.clock.Advance(domain.DefaultLeaseTTL + time.Second) // Recovery's own lease expires.
+	if rep := f.pass(false); rep.RunsAbandoned != 1 || len(f.wakeups(ports.WakeJobAdvance)) != 1 {
+		t.Fatalf("retry: %+v wake-ups %+v", rep, f.store.Wakeups())
+	}
+}
+
+func TestExpiredLeaseKeptUntilWakeupEnqueued(t *testing.T) {
+	f := setup(t)
+	f.deps.Queue = &flakyQueue{Queue: f.store, fail: 1}
+	j := f.job(domain.JobValidating)
+	_, err := f.store.AcquireLease(f.ctx, domain.LeaseKey{WorkspaceID: f.owner.WorkspaceID, Kind: "job", ID: j.ID.String()},
+		f.owner.OwnerID, "old-daemon", time.Minute)
+	must(t, err)
+	f.clock.Advance(2 * time.Minute)
+
+	if _, err := f.passErr(false); err == nil {
+		t.Fatal("expected the enqueue failure to be reported")
+	}
+	if len(f.store.Wakeups()) != 0 {
+		t.Fatal("unexpected wake-up")
+	}
+	f.clock.Advance(domain.DefaultLeaseTTL + time.Second)
+	f.pass(false)
+	if w := f.wakeups(ports.WakeJobAdvance); len(w) != 1 || w[0].TargetID != j.ID.String() {
+		t.Fatalf("wake-ups after retry: %+v", f.store.Wakeups())
+	}
+}
+
+func TestFailedStartupRestoreIsRepeated(t *testing.T) {
+	f := setup(t)
+	q := &flakyQueue{Queue: f.store, fail: 1}
+	f.deps.Queue = q
+	j := f.job(domain.JobQueued)
+	r, err := New(f.deps, f.opts)
+	must(t, err)
+	if _, err := r.Pass(f.ctx, true); err == nil {
+		t.Fatal("expected the enqueue failure to be reported")
+	}
+	if _, err := r.Pass(f.ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if w := f.wakeups(ports.WakeJobAdvance); len(w) != 1 || w[0].TargetID != j.ID.String() {
+		t.Fatalf("wake-ups: %+v", f.store.Wakeups())
+	}
+	f.store.TakeWakeups()
+	if _, err := r.Pass(f.ctx, false); err != nil || len(f.store.Wakeups()) != 0 {
+		t.Fatalf("restore repeated after completing: %v %+v", err, f.store.Wakeups())
+	}
+}
+
+func TestUncertainDeliveryIsOnlyWokenForReconciliation(t *testing.T) {
+	f := setup(t)
+	j := f.job(domain.JobPublishing)
+	d, _, err := f.store.CreateDelivery(f.ctx, domain.Delivery{
+		ID: ports.NewID[domain.DeliveryID](f.ids), Ownership: f.owner, JobID: j.ID,
+		Effect: domain.EffectIssueComment, Version: 2, Status: domain.DeliveryUncertain,
+	})
+	must(t, err)
+	for range 2 {
+		f.pass(false)
+		if w := f.wakeups(ports.WakeDeliveryReconcile); len(w) != 1 {
+			t.Fatalf("reconcile wake-ups: %+v", w)
+		}
+		f.store.TakeWakeups() // The lookup ran but found nothing.
+	}
+	got, err := f.store.GetDelivery(f.ctx, f.owner.WorkspaceID, j.ID, d.Effect)
+	must(t, err)
+	if got != d {
+		t.Fatalf("recovery modified the delivery: %+v", got)
+	}
+}
+
+func TestLeakedSlotsReconciledAgainstRuns(t *testing.T) {
+	f := setup(t)
+	rs := &recStore{Store: f.store}
+	f.deps.Store = rs
+	ws := f.owner.WorkspaceID
+	mk := func(status domain.RunStatus) domain.RunID {
+		run := domain.Run{ID: ports.NewID[domain.RunID](f.ids), Ownership: f.owner, Kind: domain.RunChat, Attempt: 1, Version: 1, Status: status}
+		must(t, f.store.CreateRun(f.ctx, run))
+		return run.ID
+	}
+	terminal, open := mk(domain.RunSucceeded), mk(domain.RunStarting)
+	_, err := f.store.AcquireLease(f.ctx, domain.LeaseKey{WorkspaceID: ws, Kind: "chat", ID: f.owner.OwnerID.String()},
+		f.owner.OwnerID, "daemon", time.Hour)
+	must(t, err)
+	stale, fresh := ports.NewID[domain.RunID](f.ids), ports.NewID[domain.RunID](f.ids)
+	now := f.clock.Now()
+	f.deps.Slots = slotList{
+		{WorkspaceID: ws, Pool: ports.PoolChat, Holder: terminal, ReservedAt: now.Add(-time.Hour)},
+		{WorkspaceID: ws, Pool: ports.PoolChat, Holder: open, ReservedAt: now.Add(-time.Hour)},
+		{WorkspaceID: ws, Pool: ports.PoolChat, Holder: stale, ReservedAt: now.Add(-time.Hour)},
+		{WorkspaceID: ws, Pool: ports.PoolChat, Holder: fresh, ReservedAt: now},
+	}
+	if rep := f.pass(false); rep.SlotsReleased != 2 {
+		t.Fatalf("report: %+v", rep)
+	}
+	slices.SortFunc(rs.released, func(a, b domain.RunID) int {
+		if a.String() < b.String() {
+			return -1
+		}
+		return 1
+	})
+	want := []domain.RunID{terminal, stale}
+	slices.SortFunc(want, func(a, b domain.RunID) int {
+		if a.String() < b.String() {
+			return -1
+		}
+		return 1
+	})
+	if !slices.Equal(rs.released, want) {
+		t.Fatalf("released %v, want %v", rs.released, want)
 	}
 }

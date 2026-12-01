@@ -105,8 +105,8 @@ func (p *pass) sandboxes(ctx context.Context, boxes []ports.Sandbox) error {
 
 // worktrees removes worktrees of terminal jobs after the retention period,
 // preserving changes first when configured. Removal is never forced: a
-// worktree with unpreserved changes is kept. Worktrees of active jobs are
-// left to the dispatcher, which retires a prior attempt's checkout itself.
+// worktree with unpreserved changes is kept. Checkouts of abandoned
+// attempts of active jobs are retired by [pass.retireWorktrees].
 func (p *pass) worktrees(ctx context.Context, boxes []ports.Sandbox) error {
 	trees, err := p.r.Worktrees.ListWorktrees(ctx)
 	if err != nil {
