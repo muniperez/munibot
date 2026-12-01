@@ -46,7 +46,7 @@ func terminalLaunch(c LoginCommand) (string, []string) {
 // terminateTree asks the supervisor to kill the tree. If it does not exit in
 // time, the process group is killed; the leader is not yet reaped, so the
 // group ID cannot have been reused.
-func terminateTree(cmd *exec.Cmd) {
+func terminateTree(cmd *exec.Cmd, _ <-chan struct{}) {
 	_ = cmd.Process.Signal(syscall.SIGTERM)
 	exited := make(chan struct{})
 	go func() {
@@ -146,4 +146,14 @@ func parentPID(pid int) int {
 	}
 	ppid, _ := strconv.Atoi(f[1])
 	return ppid
+}
+
+// waitExit blocks until the process has exited, without reaping it.
+func waitExit(pid int, _ <-chan struct{}) {
+	var st unix.Siginfo
+	for {
+		if err := unix.Waitid(unix.P_PID, pid, &st, unix.WEXITED|unix.WNOWAIT, nil); !errors.Is(err, syscall.EINTR) {
+			return
+		}
+	}
 }

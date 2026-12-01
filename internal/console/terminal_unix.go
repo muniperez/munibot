@@ -17,10 +17,12 @@ import (
 // Setsid). How its whole tree is contained and stopped is platform specific:
 // see terminalLaunch and terminateTree.
 type terminalProcess struct {
-	cmd    *exec.Cmd
-	tty    *os.File
-	exited chan struct{} // closed once the leader is reaped and the slave closed
-	once   sync.Once
+	cmd        *exec.Cmd
+	tty        *os.File
+	exited     chan struct{} // closed once the leader has exited (not reaped) and the slave is closed
+	done       chan struct{} // closed by stop so waitExit can give up
+	once       sync.Once
+	signalOnce sync.Once
 }
 
 // startTerminalProcess keeps the pty slave open in this process until the
@@ -50,9 +52,9 @@ func startTerminalProcess(c LoginCommand, env []string) (*terminalProcess, error
 		_ = slave.Close()
 		return nil, fmt.Errorf("start login command in pty: %w", err)
 	}
-	p := &terminalProcess{cmd: cmd, tty: ptmx, exited: make(chan struct{})}
+	p := &terminalProcess{cmd: cmd, tty: ptmx, exited: make(chan struct{}), done: make(chan struct{})}
 	go func() {
-		_ = cmd.Wait()
+		waitExit(cmd.Process.Pid, p.done)
 		_ = slave.Close()
 		close(p.exited)
 	}()
@@ -68,16 +70,19 @@ func (p *terminalProcess) resize(rows, cols int) error {
 	return pty.Setsize(p.tty, &pty.Winsize{Rows: uint16(rows), Cols: uint16(cols)})
 }
 
-// stop terminates the process tree, closes the pty and waits for the leader
-// to be reaped. The tree is only signalled while the leader is unreaped, so
-// its process group ID cannot have been reused.
+func (p *terminalProcess) leaderExited() <-chan struct{} { return p.exited }
+
+// terminate signals the whole process group; the leader is not reaped.
+func (p *terminalProcess) terminate() { p.signalOnce.Do(func() { terminateTree(p.cmd, p.exited) }) }
+
+// stop terminates the process group, reaps the leader and closes the pty.
+// The leader is only observed (never reaped) until the group has been
+// signalled, so its process group ID cannot have been reused by then.
 func (p *terminalProcess) stop() {
 	p.once.Do(func() {
-		select {
-		case <-p.exited:
-		default:
-			terminateTree(p.cmd)
-		}
+		p.terminate()
+		_ = p.cmd.Wait()
+		close(p.done)
 		_ = p.tty.Close()
 		<-p.exited
 	})

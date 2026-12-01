@@ -465,3 +465,24 @@ func TestTerminalSessionTimeout(t *testing.T) {
 		t.Errorf("audit = %v", got)
 	}
 }
+
+func TestTerminalKillsSameGroupChildAfterLeaderExit(t *testing.T) {
+	f := newTermFixture(t, LoginCommand{Executable: "/bin/sh", Args: []string{"-c", "sleep 60 & echo child=$!"}}, time.Minute)
+	f.owner()
+	out, status := readAll(t, f.dialOK(t))
+	m := regexp.MustCompile(`child=(\d+)`).FindStringSubmatch(out)
+	if m == nil || status != websocket.StatusNormalClosure {
+		t.Fatalf("out=%q status=%v", out, status)
+	}
+	child, _ := strconv.Atoi(m[1])
+	f.waitIdle(t)
+	f.waitAudit(t, 2)
+	deadline := time.Now().Add(5 * time.Second)
+	for alive(child) && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if alive(child) {
+		syscall.Kill(child, syscall.SIGKILL)
+		t.Fatal("same-group child survived leader exit")
+	}
+}
