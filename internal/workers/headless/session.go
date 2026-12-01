@@ -45,8 +45,6 @@ func (b *outputBudget) add(n int) (exceeded bool) {
 	return b.limit > 0 && total > b.limit
 }
 
-func (b *outputBudget) refund(n int) { b.used.Add(-int64(n)) }
-
 type cancelRequested workers.CancelReason
 
 func (c cancelRequested) Error() string { return "cancel: " + string(c) }
@@ -98,16 +96,16 @@ func readLines(r io.Reader, budget *outputBudget, out chan<- lineResult) {
 }
 
 // charge accounts for one complete line and reports whether the budget is gone.
+// The exemption is decided before the counter moves, so concurrent stderr
+// never observes the handshake as charged.
 func charge(b *outputBudget, line []byte, first *bool) bool {
-	exceeded := b.add(len(line))
 	if *first && len(trimNewline(line)) > 0 {
 		*first = false
 		if len(line) <= handshakeMax {
-			b.refund(len(line))
-			exceeded = b.limit > 0 && b.used.Load() > b.limit
+			return b.limit > 0 && b.used.Load() > b.limit
 		}
 	}
-	return exceeded
+	return b.add(len(line))
 }
 
 type pendingPermission struct {

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -16,6 +17,9 @@ import (
 const (
 	fakeFlag   = "--fake-cli"
 	fakePrompt = "prompt:do the thing"
+
+	// holdFifoEnv names the FIFO whose EOF releases the pipe-holding descendant.
+	holdFifoEnv = "MUNIBOT_FAKE_HOLD_FIFO"
 )
 
 // runFakeCLI is a deterministic stand-in for a provider CLI. The test binary
@@ -35,6 +39,17 @@ func runFakeCLI(args []string) int {
 		return 0
 	}
 
+	if scenario == "hold" {
+		// A descendant holds the inherited pipes without speaking the protocol.
+		// It stays until the test closes the write side of the control FIFO.
+		f, err := os.Open(os.Getenv(holdFifoEnv))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "open hold fifo:", err)
+			return 1
+		}
+		_, _ = io.Copy(io.Discard, f)
+		return 0
+	}
 	in := bufio.NewReader(os.Stdin)
 	prompt, _ := in.ReadString('\n')
 	if strings.TrimSpace(prompt) != fakePrompt && scenario != contracttest.InvalidStartup {
@@ -53,10 +68,13 @@ func runFakeCLI(args []string) int {
 	switch scenario {
 	case "descendant":
 		// The child leads its own session, so a process-group kill misses it.
-		child := exec.Command(os.Args[0], fakeFlag, "run", "hang")
+		child := exec.Command(os.Args[0], fakeFlag, "run", "hold")
 		child.Stdout, child.Stderr = os.Stdout, os.Stderr
 		child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		_ = child.Start()
+		if err := child.Start(); err != nil {
+			fmt.Fprintln(os.Stderr, "start descendant:", err)
+			return 1
+		}
 		session()
 		time.Sleep(time.Minute)
 	case "chatty":
