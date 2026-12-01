@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/muniperez/munibot/internal/domain"
+	"github.com/muniperez/munibot/internal/orchestrator/recovery"
 	"github.com/muniperez/munibot/internal/ports"
 	"github.com/muniperez/munibot/internal/store/postgres"
 )
@@ -14,8 +15,8 @@ import (
 // pgStore aggregates the Postgres repositories into ports.Store.
 //
 // Upstream gap (#25): Postgres has no receipt or capacity tables yet, so
-// Receipts and Capacity are process-local and transaction-aware (rolled back
-// with the surrounding transaction).
+// Receipts are process-local and transaction-aware (rolled back with the
+// surrounding transaction).
 type pgStore struct {
 	db         *postgres.DB
 	work       *postgres.WorkStore
@@ -29,7 +30,7 @@ type pgStore struct {
 	chat       *postgres.ChatRepo
 	leases     *postgres.LeaseRepo
 	receipts   *memReceipts
-	capacity   ports.CapacityRepository
+	capacity   *postgres.CapacityStore
 }
 
 func newPGStore(db *postgres.DB) *pgStore {
@@ -46,7 +47,7 @@ func newPGStore(db *postgres.DB) *pgStore {
 		chat:       postgres.NewChatRepo(db),
 		leases:     postgres.NewLeaseRepo(db),
 		receipts:   newMemReceipts(),
-		capacity:   newMemCapacity(),
+		capacity:   postgres.NewCapacityStore(db),
 	}
 }
 
@@ -72,8 +73,11 @@ func (s *pgStore) Quota() ports.QuotaRepository              { return s.quota }
 func (s *pgStore) Chat() ports.ChatRepository                { return s.chat }
 func (s *pgStore) Leases() ports.LeaseRepository             { return s.leases }
 func (s *pgStore) Capacity() ports.CapacityRepository        { return s.capacity }
-func (s *pgStore) Receipts() ports.ReceiptRepository         { return s.receipts }
-func (s *pgStore) Codes() ports.CodeRepository               { return s.codes }
+
+// Slots lists capacity slot holders for recovery.
+func (s *pgStore) Slots() recovery.SlotScanner       { return s.capacity }
+func (s *pgStore) Receipts() ports.ReceiptRepository { return s.receipts }
+func (s *pgStore) Codes() ports.CodeRepository       { return s.codes }
 
 // Recovery returns the cross-workspace scanner over the same database.
 func (s *pgStore) Recovery() ports.RecoveryScanner {
@@ -159,65 +163,6 @@ func (r *memReceipts) ReceiptBySource(_ context.Context, ws domain.WorkspaceID, 
 		return rec, nil
 	}
 	return domain.Receipt{}, domain.ErrNotFound
-}
-
-type memCapacity struct {
-	mu    sync.Mutex
-	slots map[domain.RunID]ports.SlotRequest
-}
-
-func newMemCapacity() *memCapacity { return &memCapacity{slots: map[domain.RunID]ports.SlotRequest{}} }
-
-func (c *memCapacity) ReserveSlot(ctx context.Context, req ports.SlotRequest, l ports.SlotLimits) (bool, error) {
-	if req.Holder.IsZero() || req.WorkspaceID.IsZero() {
-		return false, domain.Permanent(domain.KindInvalid, "slot_incomplete", "slot requires holder and workspace", nil)
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if _, held := c.slots[req.Holder]; held {
-		return true, nil
-	}
-	var global, ws, prov, acct int
-	for _, r := range c.slots {
-		if r.Pool != req.Pool {
-			continue
-		}
-		global++
-		if r.WorkspaceID == req.WorkspaceID {
-			ws++
-		}
-		if r.Provider == req.Provider {
-			prov++
-			if r.AccountRef == req.AccountRef {
-				acct++
-			}
-		}
-	}
-	if global >= l.Global || ws >= l.Workspace || prov >= l.Provider || acct >= l.Account {
-		return false, nil
-	}
-	c.slots[req.Holder] = req
-	onRollback(ctx, func() {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		delete(c.slots, req.Holder)
-	})
-	return true, nil
-}
-
-func (c *memCapacity) ReleaseSlot(ctx context.Context, holder domain.RunID) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	prev, ok := c.slots[holder]
-	delete(c.slots, holder)
-	if ok {
-		onRollback(ctx, func() {
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			c.slots[holder] = prev
-		})
-	}
-	return nil
 }
 
 // pgScanner implements ports.RecoveryScanner with keyset scans over IDs,

@@ -99,9 +99,10 @@ func Run(ctx context.Context, opts Options) error {
 		return fmt.Errorf("migrate queue: %w", err)
 	}
 	db := postgres.New(pool)
+	store := newPGStore(db)
 	g, err := Build(ctx, Deps{
 		Config: cfg, ConfigPath: opts.ConfigPath, StateDir: opts.StateDir, HealthAddr: opts.HealthAddr,
-		Store: newPGStore(db),
+		Store: store, Slots: store.Slots(),
 		NewQueue: func(h queue.Handler) (QueueRunner, error) {
 			return queue.New(db, queue.Options{Handler: h, Logger: log.With(slog.String("component", "queue"))})
 		},
@@ -137,6 +138,9 @@ type Deps struct {
 	StateDir   string
 	HealthAddr string
 	Store      Store
+	// Slots lists capacity slot holders for recovery; nil skips slot
+	// reconciliation.
+	Slots recovery.SlotScanner
 	// NewQueue builds the queue around the root wake-up handler.
 	NewQueue func(queue.Handler) (QueueRunner, error)
 	// Engine is the Docker engine; nil connects to the local daemon.
@@ -347,8 +351,7 @@ func Build(ctx context.Context, d Deps) (*Graph, error) {
 		ports.WakeNotify:            pl,
 		ports.WakeChatTurn:          pl,
 	}
-	// Hook (#126): a dedicated wake-up handler registers here by replacing
-	// its kind's entry before the router is attached.
+	// The pipeline owns every kind, including delivery.reconcile (#126).
 	root.set(&router{handlers: handlers})
 	for k := range handlers {
 		g.Handlers = append(g.Handlers, k)
@@ -357,7 +360,7 @@ func Build(ctx context.Context, d Deps) (*Graph, error) {
 
 	rec, err := recovery.New(recovery.Dependencies{
 		Store: store, Scanner: store.Recovery(), Queue: q, Sandboxes: sbx, Worktrees: wt, Preserver: wt,
-		// Slots stays unset until #126 provides the capacity slot scanner.
+		Slots: d.Slots,
 		Clock: clock, Logger: named("recovery"),
 	}, recovery.Options{Holder: holder("recovery"), Boot: boot, Interval: recoveryInterval})
 	if err != nil {

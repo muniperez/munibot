@@ -25,6 +25,9 @@ func TestPGScannerQueriesSchema(t *testing.T) {
 	if ds, err := sc.ScanUnconfirmedDeliveries(ctx, domain.DeliveryID{}, 10); err != nil || len(ds) != 0 {
 		t.Errorf("deliveries = %v, %v", ds, err)
 	}
+	if hs, err := store.Slots().ScanSlotHolders(ctx, domain.RunID{}, 10); err != nil || len(hs) != 0 {
+		t.Errorf("slot holders = %v, %v", hs, err)
+	}
 }
 
 func TestReceiptsRollBackWithTransaction(t *testing.T) {
