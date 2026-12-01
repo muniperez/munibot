@@ -101,12 +101,17 @@ func newFixture(t *testing.T, scenario contracttest.Scenario, mediate bool) cont
 	case contracttest.StartupTimeout:
 		req.Limits.Deadline = time.Now().Add(-time.Second)
 	case contracttest.SessionDeadline:
-		req.Limits.SessionTimeout = 100 * time.Millisecond
+		req.Limits.SessionTimeout = 250 * time.Millisecond
 	case contracttest.OutputLimit:
 		req.Limits.MaxOutputBytes = 200
 	}
 	return contracttest.Fixture{
 		Worker: w, Request: req,
+		AssertDeadline: func(t *testing.T, err *workers.Error) {
+			if err.Diagnostic != "session deadline reached" {
+				t.Errorf("cancel cause is not the session deadline: %q", err.Diagnostic)
+			}
+		},
 		ExpectedFeatures: map[workers.Feature]workers.Support{
 			workers.FeatureStreaming: workers.Supported, workers.FeatureSandboxControls: workers.Unsupported,
 			workers.FeatureToolControls: workers.Unknown,
@@ -274,15 +279,22 @@ func TestHeldPipesDoNotHangTeardown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan struct{})
+	done := make(chan []workers.Event, 1)
 	go func() {
 		_ = s.Cancel(t.Context(), workers.CancelRequested)
-		drain(t, s)
+		var events []workers.Event
+		for e := range s.Events() {
+			events = append(events, e)
+		}
 		_ = s.Close()
-		close(done)
+		done <- events
 	}()
 	select {
-	case <-done:
+	case events := <-done:
+		// Only the forced closure of the held pipes marks cleanup uncertain.
+		if len(events) == 0 || events[len(events)-1].Result == nil || !events[len(events)-1].Result.CleanupUncertain {
+			t.Fatalf("teardown did not force-close the held pipes: %+v", events)
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("teardown hung on a descendant holding stdout")
 	}

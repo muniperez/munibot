@@ -35,9 +35,10 @@ func runFakeCLI(args []string) int {
 		return 0
 	}
 
-	if scenario == "hang" {
+	if scenario == "hold" {
 		// A descendant holds the inherited pipes without speaking the protocol.
-		time.Sleep(time.Minute)
+		// It outlives the teardown timeout but exits on its own soon after.
+		time.Sleep(5 * time.Second)
 		return 0
 	}
 	in := bufio.NewReader(os.Stdin)
@@ -58,10 +59,13 @@ func runFakeCLI(args []string) int {
 	switch scenario {
 	case "descendant":
 		// The child leads its own session, so a process-group kill misses it.
-		child := exec.Command(os.Args[0], fakeFlag, "run", "hang")
+		child := exec.Command(os.Args[0], fakeFlag, "run", "hold")
 		child.Stdout, child.Stderr = os.Stdout, os.Stderr
 		child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		_ = child.Start()
+		if err := child.Start(); err != nil {
+			fmt.Fprintln(os.Stderr, "start descendant:", err)
+			return 1
+		}
 		session()
 		time.Sleep(time.Minute)
 	case "chatty":
@@ -97,6 +101,8 @@ func runFakeCLI(args []string) int {
 		emit(map[string]any{"type": "result", "outcome": "failed", "error": map[string]any{"kind": "session_failed", "code": "token=" + contracttest.SecretMarker}})
 	case contracttest.InvalidStartup:
 		fmt.Println("this is not json")
+	case "hang":
+		time.Sleep(time.Minute)
 	case "exit_quota":
 		fmt.Fprintln(os.Stderr, "error: usage limit reached for synthetic plan")
 		return 3

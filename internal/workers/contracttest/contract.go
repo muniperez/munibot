@@ -49,6 +49,9 @@ type Fixture struct {
 	Verify           func(*testing.T)
 	ExpectedFeatures map[workers.Feature]workers.Support
 	CleanupUncertain bool
+	// AssertDeadline, if set, checks that the session_deadline terminal error
+	// was caused by the deadline rather than another cancellation.
+	AssertDeadline func(*testing.T, *workers.Error)
 }
 
 // Factory prepares a deterministic peer for the scenario, using t.Cleanup
@@ -143,23 +146,33 @@ func startupError(kinds ...workers.ErrorKind) func(*testing.T, context.Context, 
 	}
 }
 
-// sessionDeadline needs the deadline to expire while the session runs. Under
-// load the fixture's short deadline can expire before startup completes, which
-// fails Start itself and never exercises a running session. Such an attempt is
-// retried with a doubled budget until startup wins the race.
-func sessionDeadline(t *testing.T, ctx context.Context, f Fixture) {
+// sessionDeadline needs the deadline to expire while the session runs. The
+// adapters start the timer with the process, so under load a short deadline
+// can expire during startup, which fails Start itself and never exercises a
+// running session. Such an attempt is retried with a doubled budget, at most
+// maxDeadlineAttempts times, each with its own context.
+func sessionDeadline(t *testing.T, _ context.Context, f Fixture) {
 	t.Helper()
+	const maxDeadlineAttempts = 3
 	req := f.Request
-	for {
+	for attempt := 1; ; attempt++ {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		s, err := f.Worker.Start(ctx, req)
 		if err == nil {
 			checkClose(t, s)
 			events := drain(t, ctx, s, workers.EventSessionStarted, nil)
-			assertTerminalError(t, events[len(events)-1].Result, workers.ErrCancelled)
+			cancel()
+			result := events[len(events)-1].Result
+			assertTerminalError(t, result, workers.ErrCancelled)
+			var typed *workers.Error
+			if f.AssertDeadline != nil && errors.As(result.Error, &typed) {
+				f.AssertDeadline(t, typed)
+			}
 			return
 		}
-		if !errors.Is(err, workers.ErrCancelled) || ctx.Err() != nil {
-			t.Fatalf("start session: %v", err)
+		cancel()
+		if !errors.Is(err, workers.ErrCancelled) || attempt == maxDeadlineAttempts {
+			t.Fatalf("start session (attempt %d): %v", attempt, err)
 		}
 		if req.Limits.SessionTimeout > 0 {
 			req.Limits.SessionTimeout *= 2
