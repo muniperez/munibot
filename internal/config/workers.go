@@ -217,7 +217,7 @@ func (v *validator) workerConfig(w Workers, projects []Project) {
 	}
 
 	accounts := map[string]Account{}
-	homes := map[string]int{}
+	var homes []accountHome
 	for i, a := range w.Accounts {
 		path := fmt.Sprintf("workers.accounts[%d]", i)
 		if !idPattern.MatchString(a.ID) {
@@ -238,11 +238,18 @@ func (v *validator) workerConfig(w Workers, projects []Project) {
 		v.nonEmpty(path+".version", a.Version)
 		v.cleanAbsPath(path+".home_dir", a.HomeDir, false)
 		if a.HomeDir != "" {
-			clean := filepath.Clean(a.HomeDir)
-			if other, dup := homes[clean]; dup {
-				v.add(path+".home_dir", "must be isolated; another account uses the same directory (accounts[%d])", other)
+			h := accountHome{index: i, clean: filepath.Clean(a.HomeDir)}
+			h.real = h.clean
+			if real, err := filepath.EvalSymlinks(h.clean); err == nil {
+				h.real = real
 			}
-			homes[clean] = i
+			for _, other := range homes {
+				if pathsOverlap(h.clean, other.clean) || pathsOverlap(h.real, other.real) {
+					v.add(path+".home_dir", "must be isolated; it is, contains, or is inside another account's home (accounts[%d])", other.index)
+					break
+				}
+			}
+			homes = append(homes, h)
 		}
 		if a.CredentialMount != "" {
 			v.cleanAbsPath(path+".credential_mount", a.CredentialMount, true)
@@ -391,4 +398,20 @@ func (v *validator) cleanAbsPath(path, value string, notRoot bool) {
 	case notRoot && value == string(filepath.Separator):
 		v.add(path, "must not be the filesystem root")
 	}
+}
+
+// accountHome is a validated account home_dir, lexically clean and with
+// symlinks resolved when it exists.
+type accountHome struct {
+	index       int
+	clean, real string
+}
+
+// pathsOverlap reports whether a and b are the same directory or one
+// contains the other.
+func pathsOverlap(a, b string) bool { return within(a, b) || within(b, a) }
+
+func within(p, dir string) bool {
+	rel, err := filepath.Rel(dir, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }

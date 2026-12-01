@@ -59,6 +59,9 @@ func baseConfig(t *testing.T) *config.Config {
 				{ID: "claude-main", Provider: "claude", Executable: filepath.Join(bin, "claude"), Version: "2.1.0", HomeDir: filepath.Join(homes, "claude", "main"), Concurrency: 1},
 				{ID: "codex-main", Provider: "codex", Executable: filepath.Join(bin, "codex"), Version: "0.172.0", HomeDir: filepath.Join(homes, "codex", "main"), Concurrency: 1},
 			},
+			Attestations: []config.Attestation{
+				{Provider: "codex", Version: "0.172.0", Account: "codex-main", Transport: "codex-exec", VerifiedAt: "2026-01-01", Claims: []string{"auth"}},
+			},
 			Capacity: config.Capacity{
 				Work: config.Pool{Global: 1, Workspace: 1, Provider: 1, Account: 1},
 				Chat: config.Pool{Global: 1, Workspace: 1, Provider: 1, Account: 1},

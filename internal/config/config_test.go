@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ tailscale:
 sandbox:
   root: /var/lib/munibot/worktrees
   image: ghcr.io/example/worker@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  egress: {network: munibot-egress, proxy_url: "http://egress-proxy:3128"}
 `
 
 // writeConfig writes synthetic YAML to a temporary file and returns its path.
@@ -435,5 +437,52 @@ func TestSandboxImageRequiredWithRoutes(t *testing.T) {
 	var verr *ValidationError
 	if !errors.As(err, &verr) || len(verr.Issues) != 1 || verr.Issues[0].Path != "sandbox.image" {
 		t.Fatalf("Load = %v, want only a sandbox.image issue", err)
+	}
+}
+
+func TestSandboxEgressRequiredWithRoutes(t *testing.T) {
+	isolateEnv(t)
+	noEgress := strings.Replace(workersYAML, "  egress: {network: munibot-egress, proxy_url: \"http://egress-proxy:3128\"}\n", "", 1)
+	_, err := Load(writeConfig(t, noEgress))
+	var verr *ValidationError
+	if !errors.As(err, &verr) || len(verr.Issues) != 1 || verr.Issues[0].Path != "sandbox.egress" {
+		t.Fatalf("Load = %v, want only a sandbox.egress issue", err)
+	}
+	bad := strings.Replace(workersYAML, "network: munibot-egress, proxy_url: \"http://egress-proxy:3128\"", "network: host, proxy_url: \"http://u:p@proxy:3128\"", 1)
+	_, err = Load(writeConfig(t, bad))
+	if !errors.As(err, &verr) || len(verr.Issues) != 2 {
+		t.Fatalf("Load = %v, want network and proxy_url issues", err)
+	}
+}
+
+func TestAccountHomesMustNotOverlap(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "claude")
+	if err := os.MkdirAll(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, filepath.Join(base, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	for name, second := range map[string]string{
+		"nested":  filepath.Join(real, "codex"),
+		"parent":  base,
+		"symlink": filepath.Join(base, "alias"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := Workers{
+				Enabled:  []string{"claude", "codex"},
+				Versions: map[string]string{"claude": "1", "codex": "1"},
+				Accounts: []Account{
+					{ID: "a", Provider: "claude", Executable: "/bin/claude", Version: "1", HomeDir: real, Concurrency: 1},
+					{ID: "b", Provider: "codex", Executable: "/bin/codex", Version: "1", HomeDir: second, Concurrency: 1},
+				},
+			}
+			var v validator
+			v.workers(w, nil)
+			if !slices.ContainsFunc(v.issues, func(i Issue) bool { return i.Path == "workers.accounts[1].home_dir" }) {
+				t.Fatalf("issues = %+v, want an overlapping home_dir issue", v.issues)
+			}
+		})
 	}
 }

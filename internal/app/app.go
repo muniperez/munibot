@@ -346,9 +346,7 @@ func Build(ctx context.Context, d Deps) (*Graph, error) {
 			}
 			engine = e
 		}
-		m, err := docker.NewManager(engine, docker.Options{
-			WorktreeRoot: wtRoot, AccountCredentials: accountCredentials(cfg.Workers), Logger: named("sandbox"),
-		})
+		m, err := docker.NewManager(engine, dockerOptions(cfg, wtRoot, named("sandbox")))
 		if err != nil {
 			return nil, fmt.Errorf("sandbox: %w", err)
 		}
@@ -358,6 +356,9 @@ func Build(ctx context.Context, d Deps) (*Graph, error) {
 	// Worker routing: one adapter per configured account, bound to its
 	// sandbox at run time. Without routes every role fails closed with
 	// route_not_configured.
+	if err := checkServeAccounts(cfg.Workers); err != nil {
+		return nil, err
+	}
 	regs, providers := d.Registrations, []string(nil)
 	if regs == nil {
 		regs, providers = buildRegistrations(cfg.Workers, named("workers"))
@@ -383,7 +384,7 @@ func Build(ctx context.Context, d Deps) (*Graph, error) {
 	rt, err := routing.New(cfg.Workers, routing.Dependencies{
 		Registrations: regs, Launcher: sbx.Launcher, Quota: tracker, Logger: named("routing"),
 	}, routing.Options{
-		WorkSandbox: ports.SandboxSpec{Image: image}, WorkWorkingDir: sandboxWorkDir, WorkLimits: limits,
+		WorkSandbox: workSandbox(cfg, image), WorkWorkingDir: sandboxWorkDir, WorkLimits: limits,
 		ChatWorkingDir: chatDir, ChatLimits: limits,
 	})
 	if err != nil {
@@ -393,7 +394,7 @@ func Build(ctx context.Context, d Deps) (*Graph, error) {
 	h, err := hosts.New(hosts.Dependencies{
 		Store: store, Worktrees: wt, Preserver: wt, Sandboxes: sbx, Router: rt, Binder: rt, Limits: rt.WorkLimits,
 		Intents: d.Intents, Clock: clock, IDs: ids, Logger: named("hosts"),
-	}, hosts.Options{Sandbox: ports.SandboxSpec{Image: image}, WorkingDir: sandboxWorkDir, SessionLimits: limits})
+	}, hosts.Options{Sandbox: workSandbox(cfg, image), WorkingDir: sandboxWorkDir, SessionLimits: limits})
 	if err != nil {
 		return nil, fmt.Errorf("hosts: %w", err)
 	}
@@ -707,4 +708,33 @@ func (l *lazyWhoIs) WhoIs(ctx context.Context, addr string) (*apitype.WhoIsRespo
 		return nil, errors.New("tailnet not ready")
 	}
 	return c.WhoIs(ctx, addr)
+}
+
+// dockerOptions configures the sandbox manager. Containers run as the
+// daemon's own uid:gid, so they can read the 0700 account homes and write the
+// worktrees the daemon owns without widening their permissions; a root
+// daemon keeps the manager's unprivileged default.
+func dockerOptions(cfg *config.Config, wtRoot string, log *slog.Logger) docker.Options {
+	o := docker.Options{
+		WorktreeRoot: wtRoot, AccountCredentials: accountCredentials(cfg.Workers), Logger: log,
+		Egress: docker.Egress{Network: cfg.Sandbox.Egress.Network, ProxyURL: cfg.Sandbox.Egress.ProxyURL},
+	}
+	if uid := os.Getuid(); uid > 0 {
+		o.User = fmt.Sprintf("%d:%d", uid, os.Getgid())
+	}
+	return o
+}
+
+// workSandbox is the sandbox for planner, implementer and reviewer sessions.
+// Provider CLIs must reach their APIs, so with egress configured these
+// sandboxes join the internal egress network and reach only the allowlisting
+// proxy (docs/specs/orchestration.md, egress allowlists). Check sandboxes keep
+// no network.
+func workSandbox(cfg *config.Config, image string) ports.SandboxSpec {
+	spec := ports.SandboxSpec{Image: image}
+	if cfg.Sandbox.Egress.Network != "" {
+		spec.Network = ports.NetworkAllowlist
+		spec.AllowedHosts = slices.Clone(cfg.Sandbox.Egress.AllowedHosts)
+	}
+	return spec
 }

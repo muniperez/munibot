@@ -132,6 +132,24 @@ type Sandbox struct {
 	// implementer, reviewer and check sandboxes. Required when routes are
 	// configured.
 	Image string `koanf:"image"`
+	// Egress is the restricted network for planner, implementer and
+	// reviewer sandboxes, whose provider CLIs must reach their APIs.
+	// Required when routes are configured. Check sandboxes have no network.
+	Egress Egress `koanf:"egress"`
+}
+
+// Egress names an operator-created internal Docker network whose only
+// route out is an allowlisting HTTP(S) proxy. Docker cannot filter by host
+// name; the proxy enforces AllowedHosts.
+type Egress struct {
+	// Network is a Docker network created with --internal.
+	Network string `koanf:"network"`
+	// ProxyURL is the allowlisting proxy (http or https, no credentials),
+	// exported to sandboxes as HTTP(S)_PROXY.
+	ProxyURL string `koanf:"proxy_url"`
+	// AllowedHosts documents the hosts the proxy permits (recorded on each
+	// sandbox); entries are host names, optionally "*." wildcards or ":port".
+	AllowedHosts []string `koanf:"allowed_hosts"`
 }
 
 type Policy struct {

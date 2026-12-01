@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -321,11 +322,26 @@ func TestBuildCreateMountsLinkedWorktreeGitMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got.HostConfig.Mounts) != 2 {
+	if len(got.HostConfig.Mounts) != 3 {
 		t.Fatalf("mounts = %+v", got.HostConfig.Mounts)
 	}
 	if g := got.HostConfig.Mounts[1]; g.Source != mirror || g.Target != mirror || !g.ReadOnly {
 		t.Fatalf("git mount = %+v", g)
+	}
+	name := got.Config.Labels[LabelGit]
+	if g := got.HostConfig.Mounts[2]; g.Source != filepath.Join(m.shadowDir(name), "git") || g.Target != shadowTarget || g.ReadOnly {
+		t.Fatalf("sandbox git mount = %+v", g)
+	}
+	if !slices.Contains(got.Config.Env, "GIT_DIR="+shadowTarget) || !slices.Contains(got.Config.Env, "GIT_WORK_TREE=/workspace") {
+		t.Fatalf("env = %v", got.Config.Env)
+	}
+	if err := m.removeShadow(name); err != nil {
+		t.Fatal(err)
+	}
+	ro := spec
+	ro.ReadOnly = true
+	if got, err := m.buildCreate(ro); err != nil || len(got.HostConfig.Mounts) != 2 || got.Config.Labels[LabelGit] != "" {
+		t.Fatalf("read-only sandbox: %v %+v", err, got.HostConfig.Mounts)
 	}
 
 	// A .git file pointing at another checkout's admin dir is refused.
@@ -353,6 +369,92 @@ func TestBuildCreateMountsLinkedWorktreeGitMetadata(t *testing.T) {
 	}
 	if _, err := m.buildCreate(spec); !errors.Is(err, domain.ErrPermissionDenied) {
 		t.Fatalf("symlinked .git err = %v", err)
+	}
+}
+
+// sandboxGit runs Git the way a sandbox process would: with the per-sandbox
+// Git dir, whose alternates name the mirror at its literal host path.
+func sandboxGit(t *testing.T, shadow, worktree string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = worktree
+	cmd.Env = append(os.Environ(), "GIT_DIR="+shadow, "GIT_WORK_TREE="+worktree, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func TestImportGitFastForwardsTaskBranchOnly(t *testing.T) {
+	root := realDir(t)
+	mirror, worktree := gitLinkedWorktree(t, root)
+	m := newTestManager(t, nopEngine{}, Options{WorktreeRoot: root})
+	spec := ports.SandboxSpec{Owner: testOwner(), Image: testImageRef, WorktreePath: worktree}
+	mirrorRef := func(ref string) string {
+		out, err := runGit(context.Background(), "--git-dir", mirror, "rev-parse", ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	base, main := mirrorRef("refs/heads/munibot/task/x"), mirrorRef("refs/heads/main")
+
+	got, err := m.buildCreate(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := got.Config.Labels[LabelGit]
+	shadow := filepath.Join(m.shadowDir(name), "git")
+	if err := os.WriteFile(filepath.Join(worktree, "f.txt"), []byte("hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sandboxGit(t, shadow, worktree, "add", "f.txt")
+	sandboxGit(t, shadow, worktree, "commit", "-q", "-m", "work")
+	head := sandboxGit(t, shadow, worktree, "rev-parse", "HEAD")
+	// Refs outside the task branch never reach the mirror.
+	sandboxGit(t, shadow, worktree, "update-ref", "refs/heads/main", head)
+	if mirrorRef("refs/heads/munibot/task/x") != base {
+		t.Fatal("mirror changed before import")
+	}
+	for range 2 {
+		if err := m.importGit(context.Background(), name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if mirrorRef("refs/heads/munibot/task/x") != head || mirrorRef("refs/heads/main") != main {
+		t.Fatal("import did not fast-forward only the task branch")
+	}
+	if out, err := runGit(context.Background(), "-C", worktree, "status", "--porcelain"); err != nil || out != "" {
+		t.Fatalf("host worktree status = %q %v", out, err)
+	}
+
+	// A rewritten (non-fast-forward) task branch is refused.
+	got, err = m.buildCreate(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name = got.Config.Labels[LabelGit]
+	shadow = filepath.Join(m.shadowDir(name), "git")
+	sandboxGit(t, shadow, worktree, "update-ref", "refs/heads/munibot/task/x", base)
+	sandboxGit(t, shadow, worktree, "commit", "-q", "--allow-empty", "-m", "rewrite")
+	if err := m.importGit(context.Background(), name); !errors.Is(err, domain.ErrPermissionDenied) {
+		t.Fatalf("non-fast-forward import err = %v", err)
+	}
+	// A symlinked task ref is refused.
+	ref := filepath.Join(shadow, "refs", "heads", "munibot", "task", "x")
+	if err := os.Remove(ref); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(mirror, "refs", "heads", "main"), ref); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.importGit(context.Background(), name); !errors.Is(err, domain.ErrPermissionDenied) {
+		t.Fatalf("symlinked ref import err = %v", err)
+	}
+	if mirrorRef("refs/heads/munibot/task/x") != head {
+		t.Fatal("refused import changed the mirror")
 	}
 }
 
@@ -507,7 +609,7 @@ func TestBuildCreateMountsPerAccountCredentialHome(t *testing.T) {
 		WorktreeRoot: root,
 		AccountCredentials: map[string]AccountCredential{
 			"claude-main": {Provider: "claude-code", Home: home, Target: "/run/munibot/credentials/claude"},
-			"codex-main":  {Provider: "codex", Home: filepath.Join(home, "missing")},
+			"codex-main":  {Provider: "codex", Home: filepath.Join(filepath.Dir(home), "missing")},
 			"bad-home":    {Provider: "claude-code", Home: worktree, Target: "/run/x"},
 		},
 	})
@@ -537,5 +639,22 @@ func TestBuildCreateMountsPerAccountCredentialHome(t *testing.T) {
 	}
 	if _, err := NewManager(nopEngine{}, Options{WorktreeRoot: root, AccountCredentials: map[string]AccountCredential{"a": {Provider: "x", Home: "rel"}}}); err == nil {
 		t.Error("relative account home accepted")
+	}
+	nested := map[string]AccountCredential{"a": {Provider: "x", Home: home}, "b": {Provider: "x", Home: filepath.Join(home, "b")}}
+	if _, err := NewManager(nopEngine{}, Options{WorktreeRoot: root, AccountCredentials: nested}); err == nil {
+		t.Error("nested account homes accepted")
+	}
+	// A symlink alias of another account's home is refused when binding.
+	alias := filepath.Join(realDir(t), "alias")
+	if err := os.Symlink(filepath.Dir(home), alias); err != nil {
+		t.Fatal(err)
+	}
+	m = newTestManager(t, nopEngine{}, Options{WorktreeRoot: root, AccountCredentials: map[string]AccountCredential{
+		"claude-main": {Provider: "claude-code", Home: home, Target: "/run/a"},
+		"alias":       {Provider: "claude-code", Home: alias, Target: "/run/b"},
+	}})
+	spec = ports.SandboxSpec{Owner: testOwner(), Image: testImageRef, WorktreePath: worktree, Provider: "claude-code", CredentialRef: "alias"}
+	if _, err := m.buildCreate(spec); !errors.Is(err, domain.ErrPermissionDenied) {
+		t.Errorf("aliased account home err = %v", err)
 	}
 }
