@@ -30,7 +30,7 @@ func (f *fakeClient) InstallationToken(_ context.Context, o ghclient.TokenOption
 	return ghclient.Token{Value: "tok-secret"}, nil
 }
 
-var repo = domain.Repository{Owner: "o", Name: "r", InstallationID: 1}
+var repo = domain.Repository{ID: 7, Owner: "o", Name: "r", InstallationID: 1}
 
 func newDelivery(t *testing.T, h http.Handler, dir, gitBase string) (*Delivery, *fakeClient) {
 	t.Helper()
@@ -46,6 +46,8 @@ func newDelivery(t *testing.T, h http.Handler, dir, gitBase string) (*Delivery, 
 		ClientFor:  func(int64) (Client, error) { return fc, nil },
 		RepoDir:    func(domain.Repository) (string, error) { return dir, nil },
 		GitBaseURL: gitBase,
+		BotID:      42,
+		BotLogin:   "munibot[bot]",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -60,9 +62,10 @@ func TestCommentsAndPRs(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /repos/o/r/issues/5/comments", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`[
-		{"id":1,"body":"<!-- m:j1 --> hi","user":{"type":"User"}},
-		{"id":2,"body":"<!-- m:j1 --> hi","user":{"type":"Bot"},"html_url":"u2"},
-		{"id":3,"body":"other","user":{"type":"Bot"}}]`))
+		{"id":1,"body":"<!-- m:j1 --> hi","user":{"id":5,"login":"someone","type":"User"}},
+		{"id":4,"body":"<!-- m:j1 --> hi","user":{"id":43,"login":"other[bot]","type":"Bot"}},
+		{"id":2,"body":"<!-- m:j1 --> hi","user":{"id":42,"login":"munibot[bot]","type":"Bot"},"html_url":"u2"},
+		{"id":3,"body":"other","user":{"id":42,"login":"munibot[bot]"}}]`))
 	})
 	mux.HandleFunc("PATCH /repos/o/r/issues/comments/2", func(w http.ResponseWriter, r *http.Request) {
 		var b map[string]string
@@ -76,8 +79,13 @@ func TestCommentsAndPRs(t *testing.T) {
 		if r.URL.Query().Get("head") != "o:munibot/job/j1" || r.URL.Query().Get("base") != "main" {
 			t.Errorf("query %v", r.URL.Query())
 		}
-		_, _ = w.Write([]byte(`[{"id":9,"number":3,"state":"open","draft":true,"body":"x <!-- m:j1 -->","head":{"ref":"munibot/job/j1","sha":"abc"},"base":{"ref":"main"}},
-		{"id":10,"number":4,"body":"nomarker"}]`))
+		_, _ = w.Write([]byte(`[{"id":9,"number":3,"state":"open","draft":true,"body":"x <!-- m:j1 -->","user":{"id":42,"login":"munibot[bot]"},"head":{"ref":"munibot/job/j1","sha":"abc","repo":{"id":7}},"base":{"ref":"main","repo":{"id":7}}},
+		{"id":10,"number":4,"body":"nomarker","user":{"id":42,"login":"munibot[bot]"},"head":{"repo":{"id":7}},"base":{"repo":{"id":7}}},
+		{"id":12,"number":8,"body":"x <!-- m:j1 -->","user":{"id":42,"login":"munibot[bot]"},"head":{"repo":{"id":99}},"base":{"repo":{"id":7}}},
+		{"id":13,"number":9,"body":"x <!-- m:j1 -->","user":{"id":5,"login":"mallory"},"head":{"repo":{"id":7}},"base":{"repo":{"id":7}}}]`))
+	})
+	mux.HandleFunc("POST /repos/o/r/issues/5/comments", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"id":50}`))
 	})
 	mux.HandleFunc("POST /repos/o/r/pulls", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&created)
@@ -100,6 +108,9 @@ func TestCommentsAndPRs(t *testing.T) {
 	pr, err := d.CreateDraftPullRequest(ctx, ports.DraftPRRequest{Repository: repo, Head: "munibot/job/j1", Base: "main", Title: "t", Body: "b <!-- m:j1 -->", Marker: "<!-- m:j1 -->"})
 	if err != nil || pr.Number != 6 || created["draft"] != true {
 		t.Fatalf("create %+v %v %v", pr, created, err)
+	}
+	if _, err := d.CreateIssueComment(ctx, repo, 5, "x"); err != nil {
+		t.Fatal(err)
 	}
 	for _, bad := range []ports.DraftPRRequest{
 		{Repository: repo, Head: "feature", Base: "main", Body: "m", Marker: "m"},
@@ -144,10 +155,17 @@ func TestPushBranch(t *testing.T) {
 	ctx := context.Background()
 	br := "munibot/job/j1"
 
-	if err := d.PushBranch(ctx, ports.PushRequest{Repository: repo, RemoteBranch: "main", SHA: sha}); !errors.Is(err, ErrForbiddenBranch) {
-		t.Fatalf("want forbidden, got %v", err)
+	for _, b := range []string{"main", "munibot/job/x:refs/heads/main", "munibot/job/../main", "munibot/job/-x y"} {
+		if err := d.PushBranch(ctx, ports.PushRequest{Repository: repo, RemoteBranch: b, SHA: sha}); !errors.Is(err, ErrForbiddenBranch) {
+			t.Fatalf("%q: want forbidden, got %v", b, err)
+		}
 	}
-	if err := d.PushBranch(ctx, ports.PushRequest{Repository: repo, RemoteBranch: br, SHA: sha, ExpectedRemoteSHA: "deadbeef"}); !errors.Is(err, ErrRemoteMismatch) {
+	for _, bad := range []string{"HEAD", "main", sha + ":refs/heads/main", "--delete"} {
+		if err := d.PushBranch(ctx, ports.PushRequest{Repository: repo, RemoteBranch: br, SHA: bad}); err == nil {
+			t.Fatalf("SHA %q accepted", bad)
+		}
+	}
+	if err := d.PushBranch(ctx, ports.PushRequest{Repository: repo, RemoteBranch: br, SHA: sha, ExpectedRemoteSHA: strings.Repeat("a", 40)}); !errors.Is(err, ErrRemoteMismatch) {
 		t.Fatalf("want mismatch, got %v", err)
 	}
 	if err := d.PushBranch(ctx, ports.PushRequest{Repository: repo, RemoteBranch: br, SHA: sha}); err != nil {
@@ -158,6 +176,19 @@ func TestPushBranch(t *testing.T) {
 	}
 	if fc.perm == nil || fc.perm.GetContents() != "write" || len(fc.repo) != 1 || fc.repo[0] != "r" {
 		t.Fatalf("token scope %+v %v", fc.perm, fc.repo)
+	}
+	// Lease: remote advanced behind the API's back; the push itself refuses.
+	git(t, work, "commit", "--allow-empty", "-qm", "c2")
+	sha2 := git(t, work, "rev-parse", "HEAD")
+	if err := d.PushBranch(ctx, ports.PushRequest{Repository: repo, RemoteBranch: br, SHA: sha2, ExpectedRemoteSHA: strings.Repeat("b", 40)}); err == nil {
+		t.Fatal("stale API view must not push")
+	}
+	remote = strings.Repeat("c", 40) // API stale vs real remote (sha)
+	if err := d.PushBranch(ctx, ports.PushRequest{Repository: repo, RemoteBranch: br, SHA: sha2, ExpectedRemoteSHA: remote}); err == nil {
+		t.Fatal("lease must reject")
+	}
+	if got := strings.TrimSpace(gitDir(t, bare, "rev-parse", "refs/heads/"+br)); got != sha {
+		t.Fatalf("remote moved to %s", got)
 	}
 	// Retry after success is a no-op.
 	remote = sha
@@ -177,4 +208,23 @@ func gitDir(t *testing.T, gitDir string, args ...string) string {
 		t.Fatalf("git %v: %v: %s", args, err, out)
 	}
 	return string(out)
+}
+
+func TestRenderStatus(t *testing.T) {
+	body, err := StatusComment{JobID: "j1", State: "running", Summary: "ok @user <b>\nAuthorization: Bearer abcdefghij1234 ghp_" + strings.Repeat("A", 30),
+		Branch: "munibot/job/j1", PRURL: "https://github.com/o/r/pull/1"}.Render()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"abcdefghij1234", "ghp_", "<b>", "@user"} {
+		if strings.Contains(body, bad) {
+			t.Errorf("body leaks %q: %s", bad, body)
+		}
+	}
+	if !strings.HasPrefix(body, "<!-- munibot:job:j1 -->") {
+		t.Errorf("marker missing: %s", body)
+	}
+	if _, err := (StatusComment{JobID: "j 1", State: "x"}).Render(); err == nil {
+		t.Error("bad job ID accepted")
+	}
 }

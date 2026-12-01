@@ -11,7 +11,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 
 	"github.com/google/go-github/v93/github"
@@ -45,7 +47,12 @@ type Options struct {
 	// GitBaseURL is the git remote base, default https://github.com. The
 	// remote is <base>/<owner>/<name>.git.
 	GitBaseURL string
-	Logger     *slog.Logger
+	// BotID and BotLogin identify the configured App's bot user. At least one
+	// is required; every set field must match for MuniBot to adopt a comment
+	// or pull request as its own.
+	BotID    int64
+	BotLogin string
+	Logger   *slog.Logger
 }
 
 // Delivery is the GitHub-backed ports.GitHubDelivery.
@@ -60,6 +67,9 @@ var _ ports.GitHubDelivery = (*Delivery)(nil)
 func New(o Options) (*Delivery, error) {
 	if o.ClientFor == nil || o.RepoDir == nil {
 		return nil, errors.New("delivery: ClientFor and RepoDir are required")
+	}
+	if o.BotID == 0 && o.BotLogin == "" {
+		return nil, errors.New("delivery: BotID or BotLogin is required")
 	}
 	if o.GitBaseURL == "" {
 		o.GitBaseURL = "https://github.com"
@@ -101,11 +111,14 @@ func (d *Delivery) RemoteBranchSHA(ctx context.Context, repo domain.Repository, 
 // PushBranch implements ports.GitHubDelivery. It is a plain (fast-forward
 // only) push of SHA to a munibot/job/* branch; a matching remote is a no-op.
 func (d *Delivery) PushBranch(ctx context.Context, req ports.PushRequest) error {
-	if !strings.HasPrefix(req.RemoteBranch, JobBranchPrefix) || strings.Contains(req.RemoteBranch, "..") {
-		return fmt.Errorf("%w: %q", ErrForbiddenBranch, req.RemoteBranch)
+	if err := validBranch(req.RemoteBranch); err != nil {
+		return err
 	}
-	if req.SHA == "" {
-		return errors.New("delivery: push SHA is required")
+	if !oidRE.MatchString(req.SHA) {
+		return fmt.Errorf("delivery: push SHA must be a full hex object ID")
+	}
+	if req.ExpectedRemoteSHA != "" && !oidRE.MatchString(req.ExpectedRemoteSHA) {
+		return fmt.Errorf("delivery: expected remote SHA must be a full hex object ID")
 	}
 	repo := req.Repository
 	c, _, err := d.api(repo)
@@ -126,6 +139,15 @@ func (d *Delivery) PushBranch(ctx context.Context, req ports.PushRequest) error 
 	if err != nil {
 		return fmt.Errorf("delivery: repo dir: %w", err)
 	}
+	// The lease below can overwrite non-descendants, so the update must be a
+	// fast-forward from the expected head.
+	if req.ExpectedRemoteSHA != "" {
+		anc := exec.CommandContext(ctx, "git", "-C", dir, "merge-base", "--is-ancestor", req.ExpectedRemoteSHA, req.SHA)
+		anc.Env = gitEnv()
+		if err := anc.Run(); err != nil {
+			return fmt.Errorf("%w: push is not a fast-forward of %s", ErrRemoteMismatch, req.ExpectedRemoteSHA)
+		}
+	}
 	tok, err := c.InstallationToken(ctx, ghclient.TokenOptions{
 		Repositories: []string{repo.Name},
 		Permissions:  &github.InstallationPermissions{Contents: github.Ptr("write")},
@@ -136,10 +158,13 @@ func (d *Delivery) PushBranch(ctx context.Context, req ports.PushRequest) error 
 	remote := strings.TrimRight(d.o.GitBaseURL, "/") + "/" + repo.Owner + "/" + repo.Name + ".git"
 	// The credential travels in the environment, never in arguments.
 	basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + tok.Value))
-	cmd := exec.CommandContext(ctx, "git", "-C", dir, "push", "--no-verify", remote,
-		req.SHA+":refs/heads/"+req.RemoteBranch)
-	cmd.Env = append(cmd.Environ(),
-		"GIT_TERMINAL_PROMPT=0",
+	ref := "refs/heads/" + req.RemoteBranch
+	// The push itself enforces the expected remote head (empty = must not
+	// exist), closing the race with the API read above.
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "push", "--no-verify", "--no-follow-tags",
+		"--recurse-submodules=no", "--force-with-lease="+ref+":"+req.ExpectedRemoteSHA,
+		remote, req.SHA+":"+ref)
+	cmd.Env = append(gitEnv(),
 		"GIT_CONFIG_COUNT=1",
 		"GIT_CONFIG_KEY_0=http.extraHeader",
 		"GIT_CONFIG_VALUE_0=Authorization: Basic "+basic,
@@ -152,6 +177,52 @@ func (d *Delivery) PushBranch(ctx context.Context, req ports.PushRequest) error 
 	}
 	d.log.Info("pushed job branch", "repo", repo.FullName(), "branch", req.RemoteBranch)
 	return nil
+}
+
+var (
+	oidRE    = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
+	branchRE = regexp.MustCompile(`^munibot/job/[A-Za-z0-9][A-Za-z0-9._-]*$`)
+)
+
+func validBranch(b string) error {
+	if !branchRE.MatchString(b) || strings.Contains(b, "..") || strings.HasSuffix(b, ".lock") || strings.HasSuffix(b, ".") {
+		return fmt.Errorf("%w: %q", ErrForbiddenBranch, b)
+	}
+	return nil
+}
+
+// gitEnv is an allowlisted environment: no inherited GIT_* variables or user
+// and system configuration.
+func gitEnv() []string {
+	env := []string{"GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_CONFIG_NOSYSTEM=1"}
+	for _, k := range []string{"PATH", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"} {
+		if v, ok := os.LookupEnv(k); ok {
+			env = append(env, k+"="+v)
+		}
+	}
+	return env
+}
+
+func (d *Delivery) isBot(u *github.User) bool {
+	if u == nil {
+		return false
+	}
+	if d.o.BotID != 0 && u.GetID() != d.o.BotID {
+		return false
+	}
+	return d.o.BotLogin == "" || u.GetLogin() == d.o.BotLogin
+}
+
+// ownPR reports whether p is a PR authored by the App inside repo itself
+// (not a fork), with matching repository IDs when known.
+func (d *Delivery) ownPR(p *github.PullRequest, repo domain.Repository) bool {
+	if !d.isBot(p.GetUser()) {
+		return false
+	}
+	if repo.ID != 0 && (p.GetBase().GetRepo().GetID() != repo.ID || p.GetHead().GetRepo().GetID() != repo.ID) {
+		return false
+	}
+	return true
 }
 
 func toPR(p *github.PullRequest) ports.PullRequest {
@@ -180,7 +251,7 @@ func (d *Delivery) FindPullRequests(ctx context.Context, repo domain.Repository,
 			return nil, fmt.Errorf("delivery: list pull requests: %w", err)
 		}
 		for _, p := range prs {
-			if strings.Contains(p.GetBody(), marker) {
+			if strings.Contains(p.GetBody(), marker) && d.ownPR(p, repo) {
 				out = append(out, toPR(p))
 			}
 		}
@@ -194,8 +265,8 @@ func (d *Delivery) FindPullRequests(ctx context.Context, repo domain.Repository,
 // CreateDraftPullRequest implements ports.GitHubDelivery. It always creates a
 // draft and rejects heads outside munibot/job/ or bodies missing the marker.
 func (d *Delivery) CreateDraftPullRequest(ctx context.Context, req ports.DraftPRRequest) (ports.PullRequest, error) {
-	if !strings.HasPrefix(req.Head, JobBranchPrefix) {
-		return ports.PullRequest{}, fmt.Errorf("%w: %q", ErrForbiddenBranch, req.Head)
+	if err := validBranch(req.Head); err != nil {
+		return ports.PullRequest{}, err
 	}
 	if req.Marker == "" || !strings.Contains(req.Body, req.Marker) {
 		return ports.PullRequest{}, errors.New("delivery: pull request body must contain the job marker")
@@ -215,7 +286,7 @@ func (d *Delivery) CreateDraftPullRequest(ctx context.Context, req ports.DraftPR
 }
 
 // FindIssueComments implements ports.GitHubDelivery. Only comments authored
-// by a GitHub App (bot) are returned.
+// by the configured App's bot identity are returned.
 func (d *Delivery) FindIssueComments(ctx context.Context, repo domain.Repository, issueNumber int, marker string) ([]ports.IssueComment, error) {
 	_, gh, err := d.api(repo)
 	if err != nil {
@@ -229,7 +300,7 @@ func (d *Delivery) FindIssueComments(ctx context.Context, repo domain.Repository
 			return nil, fmt.Errorf("delivery: list comments: %w", err)
 		}
 		for _, c := range cs {
-			if c.GetUser().GetType() == "Bot" && strings.Contains(c.GetBody(), marker) {
+			if d.isBot(c.GetUser()) && strings.Contains(c.GetBody(), marker) {
 				out = append(out, ports.IssueComment{ID: c.GetID(), URL: c.GetHTMLURL()})
 			}
 		}
@@ -246,7 +317,7 @@ func (d *Delivery) CreateIssueComment(ctx context.Context, repo domain.Repositor
 	if err != nil {
 		return ports.IssueComment{}, err
 	}
-	c, _, err := gh.Issues.CreateComment(ctx, repo.Owner, repo.Name, issueNumber, github.IssueCommentRequest{Body: body})
+	c, _, err := gh.Issues.CreateComment(ctx, repo.Owner, repo.Name, issueNumber, github.IssueCommentRequest{Body: sanitizeBody(body)})
 	if err != nil {
 		return ports.IssueComment{}, fmt.Errorf("delivery: create comment: %w", err)
 	}
@@ -259,7 +330,7 @@ func (d *Delivery) UpdateIssueComment(ctx context.Context, repo domain.Repositor
 	if err != nil {
 		return err
 	}
-	if _, _, err := gh.Issues.UpdateComment(ctx, repo.Owner, repo.Name, commentID, github.IssueCommentRequest{Body: body}); err != nil {
+	if _, _, err := gh.Issues.UpdateComment(ctx, repo.Owner, repo.Name, commentID, github.IssueCommentRequest{Body: sanitizeBody(body)}); err != nil {
 		return fmt.Errorf("delivery: update comment: %w", err)
 	}
 	return nil
