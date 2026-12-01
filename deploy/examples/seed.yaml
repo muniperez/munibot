@@ -1,0 +1,30 @@
+# Synthetic example input for `munibot seed plan --config deploy/examples/seed.yaml`.
+# Non-secret values only. Secrets are named by reference; omit an entry to be
+# prompted (hidden input) at apply time. Never put secret values in this file.
+instance_id: demo
+provider:
+  project: demo-project
+  region: nbg1
+hetzner:
+  server_type: cx22
+  image: ubuntu-24.04
+  ssh_public_key_file: ~/.ssh/id_ed25519.pub   # replace with an absolute path
+  bootstrap_ssh: true                          # temporary public tcp/22, closed after bootstrap
+access:
+  node_name: munibot
+  hostname: munibot.example-tailnet.ts.net     # the daemon's MagicDNS name
+owner:
+  tailscale_user: owner@example.com            # login name or numeric Tailscale user ID
+release:
+  version: v0.1.0
+  installer_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+  checksums_sha256: "1111111111111111111111111111111111111111111111111111111111111111"
+secrets:
+  hetzner_api_token:
+    source: env
+    ref: HCLOUD_TOKEN
+  tailscale_host_auth_key:
+    source: file
+    ref: /run/secrets/tailscale-host-authkey
+  tailscale_daemon_auth_key:
+    source: prompt

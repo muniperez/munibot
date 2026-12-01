@@ -19,6 +19,7 @@ func newRootCmd() *cobra.Command {
 	}
 
 	addVersionCommand(root)
+	addSeedCommand(root)
 
 	return root
 }
