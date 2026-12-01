@@ -290,6 +290,15 @@ func configError(message string) error {
 	return domain.Permanent(domain.KindFailedPrecondition, "dispatch_configuration", message, nil)
 }
 
+func versionConflict(err error) bool {
+	switch domain.CodeOf(err) {
+	case "version_conflict", "version_mismatch":
+		return true
+	default:
+		return false
+	}
+}
+
 func (d *Dispatcher) keepLease(parent context.Context, lease domain.Lease) (context.Context, context.CancelCauseFunc, func()) {
 	ctx, cancel := context.WithCancelCause(parent)
 	done := make(chan struct{})

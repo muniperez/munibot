@@ -171,7 +171,7 @@ func (d *Dispatcher) scan(j *jobRun, done chan<- completion) error {
 		a := attempt{job: job, project: project, task: task, route: route, chosen: selected, prior: prior,
 			retries: retries, previousParent: task.ParentSHA}
 		ok, err := d.claim(j, &a, limits)
-		if errors.Is(err, errRescan) || domain.CodeOf(err) == "version_conflict" {
+		if errors.Is(err, errRescan) || versionConflict(err) {
 			j.result.wake(now.Add(d.opts.PollInterval))
 			return nil
 		}
@@ -249,7 +249,7 @@ func (d *Dispatcher) transition(j *jobRun, snapshot domain.Job, to domain.JobSta
 		}
 		return nil
 	})
-	if errors.Is(err, errRescan) || domain.CodeOf(err) == "version_conflict" {
+	if errors.Is(err, errRescan) || versionConflict(err) {
 		j.result.wake(d.Clock.Now())
 		return nil
 	}

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -250,6 +251,34 @@ func TestDispatchRetriesFreshAttemptsOnSameRoute(t *testing.T) {
 			t.Fatalf("unexpected retry identity: %+v", r)
 		}
 	}
+}
+
+func TestDispatchRetriesPostgresJobVersionRaceBeforeCreatingResources(t *testing.T) {
+	f := setup(t, spec("a", "src/"))
+	jobs := &racingJobWrites{JobRepository: f.store}
+	f.d.Store = replacedJobs{Store: f.store, jobs: jobs}
+	if result := f.dispatch(t); !result.NeedsIntegration || !jobs.raced.Load() || f.task(t, "a").Attempts != 1 {
+		t.Fatalf("job CAS race interrupted dispatch: %+v", result)
+	}
+}
+
+type replacedJobs struct {
+	Store
+	jobs ports.JobRepository
+}
+
+func (s replacedJobs) Jobs() ports.JobRepository { return s.jobs }
+
+type racingJobWrites struct {
+	ports.JobRepository
+	raced atomic.Bool
+}
+
+func (r *racingJobWrites) UpdateJob(ctx context.Context, job domain.Job, v int64, fence domain.Fence, e ...domain.JobEvent) error {
+	if v == 2 && r.raced.CompareAndSwap(false, true) {
+		return domain.Permanent(domain.KindConflict, "version_mismatch", "concurrent job change", nil)
+	}
+	return r.JobRepository.UpdateJob(ctx, job, v, fence, e...)
 }
 
 func TestDispatchWaitsForTypedQuotaDeadline(t *testing.T) {

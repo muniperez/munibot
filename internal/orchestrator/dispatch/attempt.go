@@ -184,7 +184,7 @@ func (d *Dispatcher) authorize(ctx context.Context, j *jobRun, a *attempt, start
 			}
 			return nil
 		})
-		if domain.CodeOf(err) == "version_conflict" {
+		if versionConflict(err) {
 			continue
 		}
 		switch {
@@ -337,7 +337,7 @@ func (d *Dispatcher) stopAttempt(ctx context.Context, owner ports.ResourceOwner,
 func (d *Dispatcher) finish(ctx context.Context, j *jobRun, a *attempt, next disposition, result string) error {
 	for range 4 {
 		err := d.finishTx(ctx, j, a, next, result)
-		if domain.CodeOf(err) == "version_conflict" {
+		if versionConflict(err) {
 			continue
 		}
 		if err != nil {
