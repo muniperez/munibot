@@ -1078,3 +1078,43 @@ func TestLaunchIntentKeptWhileAnInProcessLaunchIsInFlight(t *testing.T) {
 		t.Fatalf("old intent not reconciled: %d %v", intents.len(), f.boxes.stopped)
 	}
 }
+
+func TestSessionStopperRetriesWhenALaunchRacesTheScan(t *testing.T) {
+	f := newFixture(t, domain.JobValidating)
+	f.h.d.Intents = &memIntents{m: map[uuid.UUID]LaunchIntent{}}
+	checks := f.h.CheckSandbox(f.boxes)
+	owner := ports.ResourceOwner{WorkspaceID: f.job.WorkspaceID, JobID: f.job.ID, RunID: ports.NewID[domain.RunID](f.ids)}
+	run := domain.Run{ID: owner.RunID, Ownership: f.job.Ownership, JobID: f.job.ID}
+
+	// The launch starts, completes and deletes its intent while the stop
+	// scan runs, after the scan already listed sandboxes.
+	f.boxes.stopErr = nil
+	scanning := &scanHookBoxes{fakeBoxes: f.boxes, afterList: func() {
+		if _, err := checks.CreateSandbox(f.ctx, ports.SandboxSpec{Owner: owner}); err != nil {
+			t.Error(err)
+		}
+	}}
+	f.h.d.Sandboxes = scanning
+	err := f.h.Sessions().ConfirmStopped(f.ctx, run)
+	if domain.CodeOf(err) != "launch_unsettled" {
+		t.Fatalf("ConfirmStopped = %v, want launch_unsettled", err)
+	}
+	scanning.afterList = nil
+	f.must(f.h.Sessions().ConfirmStopped(f.ctx, run))
+	if !f.boxes.stopped["box-0"] {
+		t.Fatal("late sandbox was not stopped on retry")
+	}
+}
+
+type scanHookBoxes struct {
+	*fakeBoxes
+	afterList func()
+}
+
+func (s *scanHookBoxes) ListSandboxes(ctx context.Context) ([]ports.Sandbox, error) {
+	out, err := s.fakeBoxes.ListSandboxes(ctx)
+	if s.afterList != nil {
+		s.afterList()
+	}
+	return out, err
+}
