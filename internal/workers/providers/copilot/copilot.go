@@ -74,6 +74,18 @@ type Config struct {
 	ProbeDir string
 	Launcher workers.Launcher
 	Logger   *slog.Logger
+	// AuthCacheTTL is how long a positive sign-in result is reused per
+	// account and CLI version. Zero uses acp.DefaultAuthCacheTTL; negative
+	// disables caching. An authentication error from a session invalidates it.
+	AuthCacheTTL time.Duration
+	// AuthCache, when set, is shared with other bindings of the same account
+	// (for example the daemon's routing probe and each sandbox); AuthScope
+	// must then identify provider and account home so keys match. Without
+	// one, the worker keeps a private cache.
+	AuthCache *acp.AuthCache
+	AuthScope string
+	// Now is a clock for tests.
+	Now func() time.Time
 }
 
 // isolatedLauncher runs Copilot under `env` so HOME and COPILOT_HOME point at
@@ -132,7 +144,12 @@ func ACPConfig(cfg Config) (acp.Config, error) {
 	}
 	launcher := &isolatedLauncher{inner: inner, home: filepath.Clean(cfg.Home), passToken: cfg.PassToken}
 	env := launcher.allowlist(nil)
-	p := &prober{cfg: cfg, launcher: launcher, env: env}
+	cache := cfg.AuthCache
+	if cache == nil {
+		cache = acp.NewAuthCache(cfg.AuthCacheTTL, cfg.Now)
+	}
+	account := acp.AuthAccount(cfg.AuthScope, cfg.CredentialRef)
+	p := &prober{cfg: cfg, launcher: launcher, env: env, cache: cache, account: account}
 	return acp.Config{
 		Provider:      workers.ProviderCopilot,
 		CredentialRef: cfg.CredentialRef,
@@ -148,6 +165,8 @@ func ACPConfig(cfg Config) (acp.Config, error) {
 			At:          VerifiedAt,
 		},
 		Probe:        p.probe,
+		AuthCache:    cache,
+		AuthAccount:  account,
 		SessionIDKey: cfg.SessionIDKey,
 		Models:       cfg.Models,
 		ControlLimits: "Tool permission requests are mediated over ACP session/request_permission. " +
@@ -187,6 +206,8 @@ type prober struct {
 	cfg      Config
 	launcher workers.Launcher
 	env      []string
+	cache    *acp.AuthCache
+	account  workers.CredentialRef
 }
 
 var versionPattern = regexp.MustCompile(`^GitHub Copilot CLI (\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b`)
@@ -197,12 +218,21 @@ func (p *prober) probe(ctx context.Context, in acp.ProbeInput) (acp.ProbeResult,
 		return acp.ProbeResult{}, err
 	}
 	res := acp.ProbeResult{CLIVersion: version, Authentication: workers.Unknown}
+	if p.cache.Fresh(p.account, version) {
+		res.Authentication, res.CredentialRef = workers.Supported, in.CredentialRef
+		return res, nil
+	}
+	gen := p.cache.Begin(p.account)
 	var ok bool
 	switch {
 	case p.cfg.VerifyAccount != nil:
 		ok, err = p.cfg.VerifyAccount(ctx, in.CredentialRef)
 	case p.cfg.VerifyWithPrompt:
 		ok, err = p.verifyPrompt(ctx)
+		if err == nil && !ok {
+			// An unrecognized reply is inconclusive, not a rejection.
+			return res, nil
+		}
 	default:
 		return res, nil
 	}
@@ -218,6 +248,7 @@ func (p *prober) probe(ctx context.Context, in acp.ProbeInput) (acp.ProbeResult,
 			Transport: workers.ACP, Diagnostic: "Copilot is not signed in for the configured account",
 		}
 	}
+	p.cache.Remember(p.account, version, gen)
 	res.Authentication = workers.Supported
 	res.CredentialRef = in.CredentialRef
 	return res, nil
@@ -241,7 +272,19 @@ func (p *prober) version(ctx context.Context, dir string) (string, error) {
 func (p *prober) verifyPrompt(ctx context.Context) (bool, error) {
 	out, err := p.capture(ctx, p.cfg.Home, "--no-auto-update", "--disable-builtin-mcps", "--no-custom-instructions",
 		"--deny-tool=*", "--silent", "--prompt", "Respond with exactly MUNIBOT_AUTH_OK. Do not use any tools.")
-	return strings.TrimSpace(out) == "MUNIBOT_AUTH_OK", err
+	return normalizeReply(out) == authReply, err
+}
+
+const authReply = "MUNIBOT_AUTH_OK"
+
+// normalizeReply accepts only the exact token, optionally wrapped in
+// whitespace, quotes or backticks and followed by "." or "!". Anything else,
+// including symbols or words around the token, is a mismatch.
+func normalizeReply(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.TrimRight(s, ".!\"'`")
+	s = strings.TrimLeft(s, "\"'`")
+	return strings.ToUpper(strings.TrimSpace(s))
 }
 
 func (p *prober) capture(ctx context.Context, dir string, args ...string) (string, error) {

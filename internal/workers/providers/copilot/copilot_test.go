@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/muniperez/munibot/internal/workers"
 	"github.com/muniperez/munibot/internal/workers/acp"
@@ -220,6 +221,9 @@ func TestPromptVerifierUsesIsolatedCopilotAccount(t *testing.T) {
 		authenticated bool
 	}{
 		{"signed in", `echo 'MUNIBOT_AUTH_OK'`, true},
+		{"tolerant reply", "printf ' \"MUNIBOT_AUTH_OK\".\\n\\n'", true},
+		{"symbol before token is not a match", `echo '🚫 MUNIBOT_AUTH_OK'`, false},
+		{"lowercase matches", `echo munibot_auth_ok`, true},
 		{"signed out", `echo 'Run copilot login'`, false},
 		{"failed command cannot authenticate", `echo 'MUNIBOT_AUTH_OK'; exit 1`, false},
 	} {
@@ -247,10 +251,60 @@ if [ "$1" = version ]; then echo 'GitHub Copilot CLI 1.0.117'; exit; fi
 				if err != nil || res.Authentication != workers.Supported || res.CredentialRef != testRef {
 					t.Fatalf("verification = %+v, %v", res, err)
 				}
+			} else if tt.reply != "" && tt.name != "failed command cannot authenticate" {
+				if err != nil || res.Authentication != workers.Unknown {
+					t.Fatalf("mismatch must be unknown, not rejected: %+v, %v", res, err)
+				}
 			} else if !errors.Is(err, workers.ErrAuthenticationRequired) {
 				t.Fatalf("unverified account: %+v, %v", res, err)
 			}
 		})
+	}
+}
+
+func TestPositiveAuthProbeIsCachedUntilTTLOrAuthError(t *testing.T) {
+	home := t.TempDir()
+	exe := filepath.Join(home, "copilot")
+	counter := filepath.Join(home, "count")
+	script := `#!/bin/sh
+if [ "$1" = version ]; then echo 'GitHub Copilot CLI 1.0.117'; exit; fi
+echo x >> ` + counter + `
+echo MUNIBOT_AUTH_OK
+`
+	if err := os.WriteFile(exe, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1000, 0)
+	cfg, err := ACPConfig(Config{Executable: exe, Home: home, CredentialRef: testRef, ProbeDir: home,
+		VerifyWithPrompt: true, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompts := func() int {
+		b, _ := os.ReadFile(counter)
+		return len(b) / 2
+	}
+	probe := func() {
+		t.Helper()
+		res, err := cfg.Probe(t.Context(), acp.ProbeInput{CredentialRef: testRef, WorkingDir: home})
+		if err != nil || res.Authentication != workers.Supported {
+			t.Fatalf("probe = %+v, %v", res, err)
+		}
+	}
+	probe()
+	probe()
+	if prompts() != 1 {
+		t.Fatalf("live prompts = %d, want 1 (cached)", prompts())
+	}
+	now = now.Add(acp.DefaultAuthCacheTTL)
+	probe()
+	if prompts() != 2 {
+		t.Fatalf("live prompts after TTL = %d, want 2", prompts())
+	}
+	cfg.AuthCache.Invalidate(cfg.AuthAccount)
+	probe()
+	if prompts() != 3 {
+		t.Fatalf("live prompts after invalidation = %d, want 3", prompts())
 	}
 }
 func TestPassTokenIsOptInAndHomeIsRequired(t *testing.T) {

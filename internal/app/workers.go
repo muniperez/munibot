@@ -80,6 +80,10 @@ func enabledAccounts(cfg config.Workers) []config.Account {
 func buildRegistrations(cfg config.Workers, log *slog.Logger) ([]routing.Registration, []string) {
 	var regs []routing.Registration
 	var wired []string
+	// One cache per process, shared by the routing probe and every sandbox
+	// bind, so positive sign-ins are reused and session auth failures clear
+	// the entry routing sees.
+	auth := acp.NewAuthCache(0, nil)
 	for _, a := range enabledAccounts(cfg) {
 		l := log.With(slog.String("provider", a.Provider), slog.String("account", a.ID))
 		if fi, err := os.Stat(a.Executable); err != nil || fi.IsDir() {
@@ -96,15 +100,18 @@ func buildRegistrations(cfg config.Workers, log *slog.Logger) ([]routing.Registr
 			l.Warn("worker account not available: no route uses it")
 			continue
 		}
-		host := accountWorker{Account: a, executable: a.Executable, home: a.HomeDir, verifiedAt: verifiedAt, models: models}
+		scope := a.Provider + "|" + a.HomeDir
+		host := accountWorker{Account: a, auth: auth, authScope: scope, executable: a.Executable, home: a.HomeDir, verifiedAt: verifiedAt, models: models}
 		probe, err := host.build(nil, l)
 		if err != nil {
 			l.Warn("worker account not available", slog.Any("error", err))
 			continue
 		}
-		box := accountWorker{Account: a, executable: filepath.Join(sandboxCLIDir, providerSpecs[a.Provider].bin), home: a.CredentialMount, probeDir: sandboxWorkDir, verifiedAt: verifiedAt, models: models}
+		box := accountWorker{Account: a, auth: auth, authScope: scope, executable: filepath.Join(sandboxCLIDir, providerSpecs[a.Provider].bin), home: a.CredentialMount, probeDir: sandboxWorkDir, verifiedAt: verifiedAt, models: models}
 		if box.home == "" {
-			box.home = sandboxHome
+			// The sandbox runs with an empty tmpfs home, not the probed one,
+			// so it must not reuse (or feed) the host's sign-in verdict.
+			box.home, box.auth = sandboxHome, nil
 		}
 		regs = append(regs, routing.Registration{
 			Account: a.ID, Transport: providerSpecs[a.Provider].transport, Probe: probe,
@@ -130,6 +137,10 @@ type accountWorker struct {
 	// report them as non-authoritative capabilities so routing can select
 	// the registration.
 	models []workers.ModelCapability
+	// auth is the shared ACP sign-in cache; authScope (provider and the
+	// account's configured home) keys it identically for host and sandbox.
+	auth      *acp.AuthCache
+	authScope string
 }
 
 func (a accountWorker) build(launch workers.Launcher, log *slog.Logger) (workers.Worker, error) {
@@ -146,10 +157,10 @@ func (a accountWorker) build(launch workers.Launcher, log *slog.Logger) (workers
 			Verification: codex.Verification{At: a.verifiedAt, TestedRange: a.Version},
 		}))
 	case "copilot":
-		return asWorker(copilot.New(copilot.Config{Executable: a.executable, CredentialRef: ref, Home: a.home, VerifyWithPrompt: true, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log}))
+		return asWorker(copilot.New(copilot.Config{Executable: a.executable, CredentialRef: ref, Home: a.home, VerifyWithPrompt: true, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log, AuthCache: a.auth, AuthScope: a.authScope}))
 	case "gemini":
 		return asWorker(gemini.New(gemini.Config{
-			Executable: a.executable, CredentialRef: ref, ProviderHome: a.home, VerifyWithPrompt: true, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log,
+			Executable: a.executable, CredentialRef: ref, ProviderHome: a.home, VerifyWithPrompt: true, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log, AuthCache: a.auth, AuthScope: a.authScope,
 			Verification: acp.Verification{CLIVersions: nonEmpty(a.Version), TestedRange: a.Version, At: a.verifiedAt},
 		}))
 	case "grok":

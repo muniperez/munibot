@@ -11,8 +11,15 @@ import (
 	"github.com/muniperez/munibot/internal/workers"
 )
 
-func verifyPrompt(ctx context.Context, launcher homeLauncher) (workers.Support, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+// DefaultProbeTimeout bounds the live sign-in prompt. A cold CLI start can be
+// slow, so it is longer than a warm run needs.
+const DefaultProbeTimeout = 25 * time.Second
+
+func verifyPrompt(ctx context.Context, launcher homeLauncher, timeout time.Duration) (workers.Support, error) {
+	if timeout <= 0 {
+		timeout = DefaultProbeTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	p, err := launcher.Start(ctx, workers.LaunchRequest{
 		Executable: launcher.executable, WorkingDir: launcher.home, EnvAllowlist: []string{"PATH"},

@@ -678,3 +678,21 @@ func TestSessionIDsAreOpaque(t *testing.T) {
 		t.Fatalf("short key accepted: %v", err)
 	}
 }
+
+func TestAuthErrorsInvalidateAuthCache(t *testing.T) {
+	cache := acp.NewAuthCache(0, nil)
+	cache.Remember("acct", "1.0.0", cache.Begin("acct"))
+	peer := acptest.New(acptest.Options{})
+	w := newWorker(t, peer, func(c *acp.Config) {
+		c.AuthCache, c.AuthAccount = cache, "acct"
+		c.Probe = func(context.Context, acp.ProbeInput) (acp.ProbeResult, error) {
+			return acp.ProbeResult{}, &workers.Error{Kind: workers.ErrAuthenticationRequired, Diagnostic: "typed"}
+		}
+	})
+	if _, err := w.Start(t.Context(), request(t)); !errors.Is(err, workers.ErrAuthenticationRequired) {
+		t.Fatalf("start = %v", err)
+	}
+	if cache.Fresh("acct", "1.0.0") {
+		t.Fatal("typed authentication error left the cache warm")
+	}
+}
