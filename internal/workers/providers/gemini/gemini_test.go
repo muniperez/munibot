@@ -6,6 +6,8 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -23,9 +25,6 @@ const (
 	executable = "/opt/fake/bin/gemini"
 	version    = "1.0.0"
 	credential = workers.CredentialRef("gemini-account-ref")
-	// quotaCode is a synthetic JSON-RPC code used to exercise the
-	// ClassifyError passthrough, not a verified Gemini code.
-	quotaCode = -32029
 )
 
 var secretInput = json.RawMessage(`{"token":"` + contracttest.SecretMarker + `"}`)
@@ -49,21 +48,26 @@ func signedIn(context.Context, workers.CredentialRef) (workers.Support, error) {
 	return workers.Supported, nil
 }
 
+// providerHome is a synthetic, repository-owned isolated HOME fixture.
+func providerHome(t *testing.T) string {
+	t.Helper()
+	home, err := filepath.Abs("testdata/provider-home")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return home
+}
+
 func config(t *testing.T, peer *acptest.Peer) gemini.Config {
 	return gemini.Config{
-		Executable:    executable,
-		Verification:  verified,
-		CredentialRef: credential,
-		AuthCheck:     signedIn,
-		ProbeDir:      wd(t),
-		Launcher:      peer,
-		SessionIDKey:  []byte("synthetic-session-id-key-32-bytes!"),
-		ClassifyError: func(e *acpsdk.RequestError) (workers.ErrorKind, bool) {
-			if e.Code == quotaCode {
-				return workers.ErrQuotaExhausted, true
-			}
-			return "", false
-		},
+		Executable:        executable,
+		Verification:      verified,
+		CredentialRef:     credential,
+		ProviderHome:      providerHome(t),
+		AuthCheck:         signedIn,
+		ProbeDir:          wd(t),
+		Launcher:          peer,
+		SessionIDKey:      []byte("synthetic-session-id-key-32-bytes!"),
 		StartupTimeout:    2 * time.Second,
 		CancelGrace:       200 * time.Millisecond,
 		PermissionTimeout: 2 * time.Second,
@@ -95,7 +99,7 @@ func verifyLaunches(peer *acptest.Peer) func(*testing.T) {
 			if strings.Contains(string(wire), contracttest.SecretMarker) {
 				t.Error("launch request contains the synthetic secret")
 			}
-			if l.Executable != executable || len(l.Args) != 1 || l.Args[0] != "--acp" {
+			if l.Executable != "/usr/bin/env" || !slices.Equal(l.Args, []string{"HOME=" + providerHome(t), executable, "--approval-mode", "default", "--acp"}) {
 				t.Errorf("unexpected launch: %+v", l)
 			}
 		}
@@ -130,9 +134,7 @@ func TestContract(t *testing.T) {
 			opts.Turn = waitTurn
 			req.Limits.SessionTimeout = 50 * time.Millisecond
 		case contracttest.Signals:
-			opts.Turn = func(*acptest.Turn) (acpsdk.PromptResponse, error) {
-				return acpsdk.PromptResponse{}, acpsdk.NewRequestError(quotaCode, contracttest.SecretMarker, contracttest.SecretMarker)
-			}
+			opts.Turn = throttled("QUOTA_EXHAUSTED")
 		case contracttest.InvalidOutput:
 			opts.Turn = func(t *acptest.Turn) (acpsdk.PromptResponse, error) {
 				t.WriteRaw("{not json " + contracttest.SecretMarker)
@@ -171,8 +173,8 @@ func TestContract(t *testing.T) {
 			Worker: w, Request: req, Verify: verifyLaunches(peer), CleanupUncertain: true,
 			ExpectedFeatures: map[workers.Feature]workers.Support{
 				workers.FeatureStreaming:          workers.Supported,
-				workers.FeaturePermissionRequests: workers.Supported,
-				workers.FeaturePermissionPause:    workers.Supported,
+				workers.FeaturePermissionRequests: workers.Unknown,
+				workers.FeaturePermissionPause:    workers.Unknown,
 				workers.FeatureCancellation:       workers.Supported,
 				workers.FeatureResume:             workers.Supported,
 				workers.FeatureToolControls:       workers.Unknown,
@@ -225,6 +227,81 @@ func TestNewRequiresPinnedVersion(t *testing.T) {
 	var typed *workers.Error
 	if !errors.As(err, &typed) || typed.Kind != workers.ErrConfigurationInvalid {
 		t.Fatalf("New error = %v, want %s", err, workers.ErrConfigurationInvalid)
+	}
+}
+
+// throttled returns a turn that fails with JSON-RPC 429. A non-empty reason is
+// sent as the error data's reason field.
+func throttled(reason string) acptest.TurnFunc {
+	return func(*acptest.Turn) (acpsdk.PromptResponse, error) {
+		var data any
+		if reason != "" {
+			data = map[string]string{"reason": reason}
+		}
+		return acpsdk.PromptResponse{}, acpsdk.NewRequestError(429, "throttled "+contracttest.SecretMarker, data)
+	}
+}
+
+func terminalResult(s workers.Session) *workers.SessionResult {
+	var last *workers.SessionResult
+	for e := range s.Events() {
+		if e.Result != nil {
+			last = e.Result
+		}
+	}
+	return last
+}
+
+func TestThrottledTurnMapsToContractKind(t *testing.T) {
+	tests := []struct {
+		name   string
+		reason string
+		want   workers.ErrorKind
+	}{
+		{name: "rate limit", want: workers.ErrRateLimited},
+		{name: "quota", reason: "QUOTA_EXHAUSTED", want: workers.ErrQuotaExhausted},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			peer := acptest.New(acptest.Options{AgentVersion: version, Turn: throttled(tt.reason)})
+			w, err := gemini.New(config(t, peer))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			s, err := w.Start(ctx, request(t))
+			if err != nil {
+				t.Fatalf("start: %v", err)
+			}
+			result := terminalResult(s)
+			if result == nil || result.Error == nil || result.Error.Kind != tt.want {
+				t.Fatalf("terminal result = %+v, want kind %s", result, tt.want)
+			}
+			if strings.Contains(result.Error.Diagnostic, contracttest.SecretMarker) {
+				t.Error("throttling diagnostic leaked provider text")
+			}
+		})
+	}
+}
+
+func TestNewRequiresDedicatedProviderHome(t *testing.T) {
+	home := providerHome(t)
+	tests := map[string]string{
+		"relative":  "testdata/provider-home",
+		"missing":   filepath.Join(home, "absent"),
+		"not a dir": filepath.Join(home, ".keep"),
+	}
+	for name, path := range tests {
+		t.Run(name, func(t *testing.T) {
+			c := config(t, acptest.New(acptest.Options{AgentVersion: version}))
+			c.ProviderHome = path
+			_, err := gemini.New(c)
+			var typed *workers.Error
+			if !errors.As(err, &typed) || typed.Kind != workers.ErrConfigurationInvalid {
+				t.Fatalf("New error = %v, want %s", err, workers.ErrConfigurationInvalid)
+			}
+		})
 	}
 }
 

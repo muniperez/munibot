@@ -9,9 +9,15 @@ package gemini
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
+
+	acpsdk "github.com/coder/acp-go-sdk"
 
 	"github.com/muniperez/munibot/internal/workers"
 	"github.com/muniperez/munibot/internal/workers/acp"
@@ -20,9 +26,22 @@ import (
 // Transport is the ACP transport used for this provider.
 const Transport = workers.ACP
 
-// acpFlag starts the CLI in ACP server mode over stdio. The CLI reference
-// lists --experimental-acp instead; see docs/providers/gemini.md.
-const acpFlag = "--acp"
+// launchArgs run the CLI in ACP server mode over stdio with approvals fixed to
+// the CLI default. The CLI reference lists --experimental-acp instead; see
+// docs/providers/gemini.md.
+var launchArgs = []string{"--approval-mode", "default", "--acp"}
+
+// envCommand is used to set HOME for the child process without a shell. The
+// launcher interface passes only variable names from the host environment.
+const envCommand = "/usr/bin/env"
+
+// rateLimitCode is the HTTP-style status the ACP agent is expected to use for
+// throttling. Unverified against Gemini; see docs/providers/gemini.md.
+const rateLimitCode = 429
+
+// quotaReason marks a 429 as quota exhaustion rather than a transient rate
+// limit when it appears in the error data. Unverified against Gemini.
+const quotaReason = "QUOTA_EXHAUSTED"
 
 // Config selects one installed Gemini CLI and the account it must run as.
 type Config struct {
@@ -33,22 +52,25 @@ type Config struct {
 	Verification acp.Verification
 	// CredentialRef is the opaque reference to the account the worker uses.
 	CredentialRef workers.CredentialRef
+	// ProviderHome is the absolute directory that is this account's isolated
+	// HOME. Every launch sets HOME to it, so Gemini's settings and cached
+	// credentials stay in the provider home rather than the daemon's HOME.
+	// It must be dedicated to CredentialRef and must not be the repository.
+	ProviderHome string
 	// AuthCheck reports whether the configured account is signed in. It must
 	// return Supported only after a positive check, and must not return or log
 	// credential material. Nil reports Unknown, which fails closed.
 	AuthCheck func(ctx context.Context, ref workers.CredentialRef) (workers.Support, error)
-	// EnvAllowlist names variables the CLI needs. Add API key variables only
-	// for an intentionally metered route; the default is HOME, which points the
-	// CLI at the isolated provider home.
+	// EnvAllowlist names host variables the CLI needs (never values). Add API
+	// key variables only for an intentionally metered route. The default is
+	// PATH; HOME is always set from ProviderHome.
 	EnvAllowlist []string
 	// ProbeDir is the absolute working directory for capability probes.
 	ProbeDir string
+	// Launcher starts the process. It defaults to workers.LocalLauncher.
 	Launcher workers.Launcher
 	// SessionIDKey seals native session IDs so references survive restarts.
 	SessionIDKey []byte
-	// ClassifyError maps provider JSON-RPC errors to contract kinds. It stays
-	// unset until Gemini's error codes are verified; the default mapping applies.
-	ClassifyError acp.ClassifyError
 	// StartupTimeout, CancelGrace and PermissionTimeout override the ACP
 	// adapter defaults when positive.
 	StartupTimeout    time.Duration
@@ -59,35 +81,91 @@ type Config struct {
 
 // New configures a Gemini CLI worker over ACP.
 func New(cfg Config) (*acp.Worker, error) {
-	if len(cfg.Verification.CLIVersions) == 0 || strings.TrimSpace(cfg.Verification.TestedRange) == "" ||
-		cfg.Verification.At.IsZero() {
-		return nil, &workers.Error{
+	fail := func(diagnostic string) error {
+		return &workers.Error{
 			Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderGemini,
-			Transport: Transport, Diagnostic: "pin the verified Gemini CLI versions and test range",
+			Transport: Transport, Diagnostic: diagnostic,
 		}
 	}
-	env := append([]string(nil), cfg.EnvAllowlist...)
-	if len(env) == 0 {
-		env = []string{"HOME"}
+	if len(cfg.Verification.CLIVersions) == 0 || strings.TrimSpace(cfg.Verification.TestedRange) == "" ||
+		cfg.Verification.At.IsZero() {
+		return nil, fail("pin the verified Gemini CLI versions and test range")
+	}
+	if !filepath.IsAbs(cfg.ProviderHome) {
+		return nil, fail("provider home must be an absolute path dedicated to the configured account")
+	}
+	if info, err := os.Stat(cfg.ProviderHome); err != nil || !info.IsDir() {
+		return nil, fail("provider home must be an existing directory dedicated to the configured account")
+	}
+	env := []string{"PATH"}
+	if len(cfg.EnvAllowlist) > 0 {
+		env = append([]string(nil), cfg.EnvAllowlist...)
+	}
+	launcher := cfg.Launcher
+	if launcher == nil {
+		launcher = workers.LocalLauncher{}
 	}
 	return acp.New(acp.Config{
-		Provider:          workers.ProviderGemini,
-		CredentialRef:     cfg.CredentialRef,
-		Executable:        cfg.Executable,
-		Args:              []string{acpFlag},
-		EnvAllowlist:      env,
-		ProbeDir:          cfg.ProbeDir,
-		Launcher:          cfg.Launcher,
-		Verification:      cfg.Verification,
-		Probe:             probe(cfg),
-		SessionIDKey:      cfg.SessionIDKey,
-		ClassifyError:     cfg.ClassifyError,
+		Provider:      workers.ProviderGemini,
+		CredentialRef: cfg.CredentialRef,
+		Executable:    cfg.Executable,
+		Args:          slices.Clone(launchArgs),
+		EnvAllowlist:  env,
+		ProbeDir:      cfg.ProbeDir,
+		Launcher:      homeLauncher{next: launcher, executable: cfg.Executable, home: cfg.ProviderHome},
+		Verification:  cfg.Verification,
+		Probe:         probe(cfg),
+		SessionIDKey:  cfg.SessionIDKey,
+		Features: map[workers.Feature]workers.Support{
+			// Mediation is unverified on the pinned build, so policy requiring
+			// it fails closed rather than trusting ACP's generic support.
+			workers.FeaturePermissionRequests: workers.Unknown,
+			workers.FeaturePermissionPause:    workers.Unknown,
+		},
+		ClassifyError:     classifyError,
 		StartupTimeout:    cfg.StartupTimeout,
 		CancelGrace:       cfg.CancelGrace,
 		PermissionTimeout: cfg.PermissionTimeout,
-		ControlLimits:     "The CLI documents --approval-mode and --sandbox, but their behavior in ACP mode and their interaction with MuniBot permission mediation are unverified.",
+		ControlLimits:     "--approval-mode is fixed to default. Permission mediation, --sandbox behavior and their interaction with MuniBot policy are unverified on the pinned build.",
 		Logger:            cfg.Logger,
 	})
+}
+
+// homeLauncher starts the pinned CLI with HOME set to the account's provider
+// home. It runs `/usr/bin/env HOME=<home> <cli> <args>`, which sets the child
+// environment without a shell. Any other executable is refused.
+type homeLauncher struct {
+	next       workers.Launcher
+	executable string
+	home       string
+}
+
+func (l homeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (workers.Process, error) {
+	if req.Executable != l.executable {
+		return nil, &workers.Error{
+			Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderGemini, Transport: Transport,
+			Diagnostic: "launch executable is not the pinned Gemini CLI",
+		}
+	}
+	req.Executable = envCommand
+	req.Args = append([]string{"HOME=" + l.home, l.executable}, req.Args...)
+	return l.next.Start(ctx, req)
+}
+
+// classifyError maps ACP throttling to contract kinds. A 429 whose data names
+// QUOTA_EXHAUSTED is quota exhaustion; any other 429 is a rate limit. Error
+// text is untrusted and is never inspected.
+func classifyError(e *acpsdk.RequestError) (workers.ErrorKind, bool) {
+	if e.Code != rateLimitCode {
+		return "", false
+	}
+	var detail struct {
+		Reason string `json:"reason"`
+	}
+	if len(e.Data) > 0 && json.Unmarshal(e.Data, &detail) == nil && detail.Reason == quotaReason {
+		return workers.ErrQuotaExhausted, true
+	}
+	return workers.ErrRateLimited, true
 }
 
 // probe reports the CLI version from the ACP initialize response and the

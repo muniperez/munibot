@@ -46,15 +46,30 @@ after its JSONL schema is verified against a pinned build.
 | ACP start flag | **Conflict:** `--acp` in the ACP page; `--experimental-acp` in the CLI reference | The adapter passes `--acp`. A build that rejects it fails at startup, which is fail-closed. Confirm the flag per pinned version before enabling. |
 | Auth status command | **Unverified.** Official docs describe no status command. A third-party page mentions `gemini auth status`, which is not an official source. | The probe cannot positively confirm sign-in. `AuthCheck` is nil by default, so authentication is Unknown and sessions fail with `auth_required`. |
 | Subscription vs metered billing for each sign-in mode, and for ACP runs | **Unverified** | Nothing is inferred. Subscription billing is not claimed. |
-| `GEMINI_API_KEY` in the allowlist | Routes to metered API billing if used | The default allowlist is `HOME` only. Add API key variables only for an intentionally metered route. |
+| `GEMINI_API_KEY` in the allowlist | Routes to metered API billing if used | The default allowlist is `PATH` only. Add API key variables only for an intentionally metered route. |
 | ACP session model selection | `unstable_setSessionModel` is documented, but the mapping to MuniBot model IDs is unverified | No models are verified, so requests with a model are refused. |
-| Permission requests and pause in ACP | Unverified | The ACP adapter treats every permission request as required. Behavior depends on the CLI. |
-| Approval mode and sandbox under ACP | Unverified | Recorded as `ControlLimits`. Not used by this adapter. |
+| Permission requests and pause in ACP | Unverified. Reported as `Unknown` on purpose. Policy that requires mediation fails closed. | The ACP adapter still pauses on permission requests, but MuniBot does not treat that as verified. |
+| Approval mode and sandbox under ACP | `--approval-mode default` is forced. Its ACP behavior and `--sandbox` are unverified. | Recorded as `ControlLimits`. |
 | Cancellation completion bound | Unverified | Uses the ACP adapter's cancel grace and teardown defaults. |
 | Resume | `loadSession` is documented; `resume` semantics are not | The adapter offers resume only when the agent advertises it. |
-| Usage and quota signals | Headless `stats` exists in JSON output; ACP usage and quota signals are unverified | Reported as unknown. No quota error codes are mapped. |
-| Credential storage location and refresh | Unverified | Isolation depends on `HOME` pointing at the provider home. Writable state needs testing. |
+| Usage and quota signals | Headless `stats` exists in JSON output; ACP usage and quota signals are unverified. A 429 whose data has `reason: QUOTA_EXHAUSTED` maps to `quota_exhausted`, and any other 429 maps to `rate_limited`. Both the 429 code and the reason string are unverified against Gemini. | Usage is reported as unknown. Throttling is mapped only through this rule. |
+| Credential storage location and refresh | Settings and cached credentials are expected under `$HOME` (for example `~/.gemini`). That location and writable-state needs are unverified. | Every launch sets `HOME` to the account's provider home, so the daemon's HOME is never used. |
 | Pinned versions | None verified | Pinned versions are required by `New`. |
+
+## Isolation, approvals and throttling
+
+- **Provider home.** `Config.ProviderHome` is required. It must be an existing
+  absolute directory dedicated to one account. Each launch runs
+  `/usr/bin/env HOME=<ProviderHome> <pinned cli> --approval-mode default --acp`,
+  so the child HOME is the provider home without a shell. Only the pinned
+  executable can be launched. `EnvAllowlist` names host variables (default
+  `PATH`). The adapter does not read API keys or credentials itself.
+- **Approvals.** `--approval-mode default` is fixed. Permission mediation is
+  reported `Unknown`, so a policy that requires it is refused. Enable it only
+  after it is verified on the pinned build.
+- **Throttling.** ACP JSON-RPC `429` maps to `rate_limited`. A `429` whose data
+  has `reason: QUOTA_EXHAUSTED` maps to `quota_exhausted`. Both are unverified
+  against Gemini. The adapter never inspects error text.
 
 ## Enabling the adapter
 
@@ -62,15 +77,18 @@ Complete this checklist before the worker can be selected:
 
 1. Pin the absolute executable path and the exact version that passed the ACP
    contract suite (`acp.Verification.CLIVersions`, `TestedRange`, and `At`).
-2. Supply `AuthCheck` only after a documented or otherwise verified positive
-   sign-in check exists for that version.
-3. Run the opt-in smoke test:
+   Create the account's provider home and pass it as `ProviderHome`.
+2. Supply `AuthCheck` only after a positive sign-in check exists for that
+   version. The smoke test uses the headless JSON `response` field for this.
+3. Run the opt-in smoke test. It asserts the exact CLI version, ACP support,
+   and a positive account check. It sends one prompt, so it has a cost.
 
    ```sh
    MUNIBOT_SMOKE=1 \
    GEMINI_SMOKE_EXECUTABLE=/absolute/path/gemini \
    GEMINI_SMOKE_CLI_VERSION=<pinned version> \
    GEMINI_SMOKE_CREDENTIAL_REF=<non-secret account reference> \
+   GEMINI_SMOKE_PROVIDER_HOME=/absolute/path/to/provider-home \
    go test ./internal/workers/providers/gemini -run TestSmokeCapabilities -v
    ```
 
