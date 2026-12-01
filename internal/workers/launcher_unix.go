@@ -101,7 +101,9 @@ func (p *localProcess) Kill() error {
 	// A negative PID targets the CLI's process group, including child
 	// processes that have not detached into a new group or session.
 	err := syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
-	if err != nil && !errors.Is(err, syscall.ESRCH) {
+	// Darwin reports EPERM instead of ESRCH when every process left in the
+	// group is an unreaped zombie, which means there is nothing to kill.
+	if err != nil && !errors.Is(err, syscall.ESRCH) && !errors.Is(err, syscall.EPERM) {
 		return &Error{Kind: ErrSessionFailed, Diagnostic: "terminate local CLI process group", Cause: err}
 	}
 	return nil
