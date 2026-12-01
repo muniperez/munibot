@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/muniperez/munibot/internal/domain"
@@ -34,25 +35,44 @@ type Route struct {
 	Model      string
 }
 
+// Rule lists the explicitly configured alternatives for one exhausted
+// source. Role and AccountRef match the source exactly; an empty value matches
+// any (set them to avoid rerouting the wrong role or account).
+type Rule struct {
+	Role         string
+	Provider     string
+	AccountRef   string
+	Alternatives []Route
+}
+
+func (r Rule) matches(role string, from Route) bool {
+	return r.Provider == from.Provider &&
+		(r.Role == "" || r.Role == role) &&
+		(r.AccountRef == "" || r.AccountRef == from.AccountRef)
+}
+
 // Config is the explicit operator quota policy.
 type Config struct {
-	// Alternatives maps a provider to the ordered list of routes that may
-	// replace it when it is exhausted. Providers without an entry never reroute.
-	Alternatives map[string][]Route
+	// Rules are checked in order; each matching rule contributes its ordered
+	// alternatives. Sources without a matching rule never reroute.
+	Rules []Rule
 }
 
 // Validate rejects routes that would silently substitute OpenCode.
 func (c Config) Validate() error {
-	for p, alts := range c.Alternatives {
-		if p == string(workers.ProviderOpenCode) {
+	for _, r := range c.Rules {
+		if r.Provider == "" {
+			return fmt.Errorf("quota: rule has no provider")
+		}
+		if r.Provider == string(workers.ProviderOpenCode) {
 			return fmt.Errorf("quota: opencode cannot have quota alternatives configured")
 		}
-		for _, a := range alts {
+		for _, a := range r.Alternatives {
 			if a.Provider == "" {
-				return fmt.Errorf("quota: alternative for %q has no provider", p)
+				return fmt.Errorf("quota: alternative for %q has no provider", r.Provider)
 			}
 			if a.Provider == string(workers.ProviderOpenCode) {
-				return fmt.Errorf("quota: alternative for %q: opencode is never a quota fallback", p)
+				return fmt.Errorf("quota: alternative for %q: opencode is never a quota fallback", r.Provider)
 			}
 		}
 	}
@@ -63,6 +83,18 @@ func (c Config) Validate() error {
 // account are installed, authenticated, and verified right now.
 type AvailabilityFunc func(ctx context.Context, r Route) bool
 
+// maxCASAttempts bounds reload-and-retry on concurrent hold updates.
+const maxCASAttempts = 5
+
+// maxAttemptMemory bounds the per-attempt reset memory.
+const maxAttemptMemory = 4096
+
+type attemptKey struct {
+	ws                      domain.WorkspaceID
+	provider, account, scop string
+	run                     domain.RunID
+}
+
 // Tracker records usage and limit holds and makes wait/reroute decisions.
 type Tracker struct {
 	store     ports.QuotaRepository
@@ -71,6 +103,9 @@ type Tracker struct {
 	cfg       Config
 	available AvailabilityFunc
 	log       *slog.Logger
+
+	mu       sync.Mutex
+	attempts map[attemptKey]time.Time // zero value: seen with no explicit reset
 }
 
 // New builds a Tracker. available may be nil, in which case no alternative is
@@ -82,7 +117,8 @@ func New(store ports.QuotaRepository, clock ports.Clock, ids ports.IDGenerator, 
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Tracker{store: store, clock: clock, ids: ids, cfg: cfg, available: available, log: log}, nil
+	return &Tracker{store: store, clock: clock, ids: ids, cfg: cfg, available: available, log: log,
+		attempts: map[attemptKey]time.Time{}}, nil
 }
 
 // Signal is a normalized limit observation.
@@ -90,11 +126,24 @@ type Signal struct {
 	Ownership  domain.Ownership
 	Provider   string
 	AccountRef string
-	// Model, when set, scopes the hold to that model; otherwise ProviderScope.
-	Model string
-	Job   domain.JobID
+	// LimitModel scopes the hold to a model only when the provider explicitly
+	// reported a model-scoped limit. Leave empty otherwise: the selected model
+	// is not evidence of the limit's scope, so the hold covers the
+	// provider/account.
+	LimitModel string
+	// Role is the worker role (e.g. planner, implementer) that hit the limit;
+	// it selects reroute rules.
+	Role string
+	Job  domain.JobID
+	// Attempt correlates signals of one run so a later terminal error without a
+	// hint cannot erase a reset the same attempt already reported.
+	Attempt domain.RunID
+	// Tried lists routes already used in this incident; they are never chosen
+	// as a reroute alternative again.
+	Tried []Route
 	// RateLimited marks a temporary rate limit. Without a reset or retry hint
-	// it does not create a hold (same-route bounded retry applies).
+	// it creates no hold (same-route bounded retry applies) unless a hold is
+	// already active.
 	RateLimited bool
 	ObservedAt  time.Time
 	ResetAt     time.Time
@@ -103,13 +152,14 @@ type Signal struct {
 }
 
 // SignalFromEvent converts a Quota/RateLimited worker event. ok is false for
-// other event kinds or events without limit data.
-func SignalFromEvent(ev workers.Event, own domain.Ownership, provider, accountRef, model string, job domain.JobID) (Signal, bool) {
+// other event kinds. The signal is provider/account scoped; set LimitModel
+// only if the provider explicitly reported a model-scoped limit.
+func SignalFromEvent(ev workers.Event, own domain.Ownership, provider, accountRef string, job domain.JobID) (Signal, bool) {
 	if ev.Kind != workers.EventQuota && ev.Kind != workers.EventRateLimited {
 		return Signal{}, false
 	}
 	s := Signal{
-		Ownership: own, Provider: provider, AccountRef: accountRef, Model: model, Job: job,
+		Ownership: own, Provider: provider, AccountRef: accountRef, Job: job,
 		RateLimited: ev.Kind == workers.EventRateLimited,
 		ObservedAt:  ev.Timestamp,
 		Source:      "event",
@@ -131,13 +181,13 @@ func SignalFromEvent(ev workers.Event, own domain.Ownership, provider, accountRe
 // SignalFromError converts a QuotaExhausted or RateLimited adapter error. The
 // error carries no reset hint, so the reset stays unknown. ok is false for any
 // other error.
-func SignalFromError(err error, own domain.Ownership, accountRef, model string, job domain.JobID, at time.Time) (Signal, bool) {
+func SignalFromError(err error, own domain.Ownership, accountRef string, job domain.JobID, at time.Time) (Signal, bool) {
 	var we *workers.Error
 	if !errors.As(err, &we) || (we.Kind != workers.ErrQuotaExhausted && we.Kind != workers.ErrRateLimited) {
 		return Signal{}, false
 	}
 	return Signal{
-		Ownership: own, Provider: string(we.Provider), AccountRef: accountRef, Model: model, Job: job,
+		Ownership: own, Provider: string(we.Provider), AccountRef: accountRef, Job: job,
 		RateLimited: we.Kind == workers.ErrRateLimited,
 		ObservedAt:  at,
 		Source:      "error",
@@ -156,8 +206,8 @@ const (
 	ActionBlock Action = "block"
 	// ActionReroute: use the explicitly configured Alternative.
 	ActionReroute Action = "reroute"
-	// ActionRetry: temporary rate limit without a hint; bounded same-route
-	// retry by the caller. No hold is recorded.
+	// ActionRetry: temporary rate limit without a hint and no active hold;
+	// bounded same-route retry by the caller. No hold is recorded.
 	ActionRetry Action = "retry"
 )
 
@@ -174,7 +224,8 @@ type Decision struct {
 
 // Observe records a limit signal and returns the resulting decision. Stale
 // or duplicate signals (not newer than the recorded observation) never
-// overwrite or clear a newer hold.
+// overwrite or clear a newer hold. Concurrent updates reload and recheck
+// freshness, so a newer hold is never dropped.
 func (t *Tracker) Observe(ctx context.Context, s Signal) (Decision, error) {
 	if err := s.Ownership.Validate(); err != nil {
 		return Decision{}, fmt.Errorf("quota: observe: %w", err)
@@ -186,48 +237,100 @@ func (t *Tracker) Observe(ctx context.Context, s Signal) (Decision, error) {
 	if s.ObservedAt.IsZero() {
 		s.ObservedAt = now
 	}
+	scope := scopeOf(s.LimitModel)
 	reset := s.ResetAt
 	if reset.IsZero() && s.RetryAfter > 0 {
 		reset = s.ObservedAt.Add(s.RetryAfter)
 	}
+	reset, seen := t.correlate(s, scope, reset)
+	req := Request{Ownership: s.Ownership, Provider: s.Provider, AccountRef: s.AccountRef, Model: s.LimitModel, Role: s.Role, Tried: s.Tried}
+
 	if s.RateLimited && reset.IsZero() {
+		// An active hold takes precedence over a same-route retry.
+		d, err := t.Decide(ctx, req)
+		if err != nil || d.Action != ActionProceed {
+			return d, err
+		}
 		t.log.Info("rate limit without hint", "provider", s.Provider, "account", s.AccountRef)
 		return Decision{Action: ActionRetry, HoldReason: "rate_limited"}, nil
 	}
 
-	scope := scopeOf(s.Model)
+	for range maxCASAttempts {
+		done, err := t.putHold(ctx, s, scope, reset, seen)
+		if err != nil {
+			return Decision{}, err
+		}
+		if done {
+			return t.Decide(ctx, req)
+		}
+	}
+	return Decision{}, domain.Transient(domain.KindConflict, "quota_hold_contended", "quota hold update kept conflicting", nil)
+}
+
+// putHold creates or updates the hold once. It reports false on a CAS
+// conflict so the caller reloads and rechecks freshness.
+func (t *Tracker) putHold(ctx context.Context, s Signal, scope string, reset time.Time, seenAttempt bool) (bool, error) {
 	cur, err := t.store.GetQuotaRecord(ctx, s.Ownership.WorkspaceID, s.Provider, s.AccountRef, scope)
 	switch {
 	case errors.Is(err, domain.ErrNotFound):
 		rec := domain.QuotaRecord{
 			ID:        ports.NewID[domain.QuotaRecordID](t.ids),
 			Ownership: s.Ownership, Provider: s.Provider, AccountRef: s.AccountRef, Scope: scope,
+			Version: 1,
 			ResetAt: reset, LastObservedAt: s.ObservedAt, Source: s.Source,
 			AffectedJobs: appendJob(nil, s.Job),
 		}
-		if err := t.store.PutQuotaRecord(ctx, rec, 0); err != nil {
-			return Decision{}, fmt.Errorf("quota: create hold: %w", err)
-		}
+		err = t.store.PutQuotaRecord(ctx, rec, 0)
 	case err != nil:
-		return Decision{}, fmt.Errorf("quota: load hold: %w", err)
+		return false, fmt.Errorf("quota: load hold: %w", err)
 	default:
-		if !s.ObservedAt.After(cur.LastObservedAt) {
+		// Same-attempt upgrade: an explicit reset may fill in a hold that the
+		// same attempt first reported without one, even at an equal timestamp.
+		upgrade := seenAttempt && cur.ResetAt.IsZero() && !reset.IsZero() && cur.ClearedAt.IsZero()
+		if !s.ObservedAt.After(cur.LastObservedAt) && !upgrade {
 			t.log.Info("discarding stale quota signal", "provider", s.Provider, "account", s.AccountRef, "scope", scope)
-			// Still affected by the existing hold, if it is active.
-			return t.Decide(ctx, Request{Ownership: s.Ownership, Provider: s.Provider, AccountRef: s.AccountRef, Model: s.Model})
+			return true, nil
 		}
 		next := cur
-		next.LastObservedAt = s.ObservedAt
+		next.Version = cur.Version + 1
+		if s.ObservedAt.After(cur.LastObservedAt) {
+			next.LastObservedAt = s.ObservedAt
+		}
 		next.Source = s.Source
 		next.ResetAt = reset
 		next.ClearedAt = time.Time{}
 		next.AffectedJobs = appendJob(slices.Clone(cur.AffectedJobs), s.Job)
-		if err := t.store.PutQuotaRecord(ctx, next, cur.Version); err != nil {
-			return Decision{}, fmt.Errorf("quota: update hold: %w", err)
-		}
+		err = t.store.PutQuotaRecord(ctx, next, cur.Version)
+	}
+	if errors.Is(err, domain.ErrConflict) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("quota: store hold: %w", err)
 	}
 	t.log.Warn("provider quota hold recorded", "provider", s.Provider, "account", s.AccountRef, "scope", scope, "reset_known", !reset.IsZero())
-	return t.Decide(ctx, Request{Ownership: s.Ownership, Provider: s.Provider, AccountRef: s.AccountRef, Model: s.Model})
+	return true, nil
+}
+
+// correlate remembers the explicit reset reported by an attempt and returns it
+// for a later signal of the same attempt that carries none. seen reports
+// whether the attempt had already signalled this hold.
+func (t *Tracker) correlate(s Signal, scope string, reset time.Time) (time.Time, bool) {
+	if s.Attempt.IsZero() {
+		return reset, false
+	}
+	k := attemptKey{s.Ownership.WorkspaceID, s.Provider, s.AccountRef, scope, s.Attempt}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	prev, seen := t.attempts[k]
+	if reset.IsZero() {
+		reset = prev
+	}
+	if len(t.attempts) >= maxAttemptMemory {
+		clear(t.attempts)
+	}
+	t.attempts[k] = reset
+	return reset, seen
 }
 
 // Request asks whether work on a route may start.
@@ -235,44 +338,61 @@ type Request struct {
 	Ownership  domain.Ownership
 	Provider   string
 	AccountRef string
-	Model      string
+	// Model is the model about to run; model-scoped holds apply only to it.
+	Model string
+	// Role selects reroute rules.
+	Role string
+	// Tried lists routes already attempted in this incident; they are excluded
+	// from reroute.
+	Tried []Route
 }
 
 // Decide returns what to do for work that wants to run on the requested
 // route. Holds are per provider/account; a hold scoped to a model affects only
-// that model. When the route is held it reroutes only to an explicitly
-// configured, available, unheld alternative; otherwise it waits (known reset)
-// or blocks (unknown reset).
+// that model. When the route is held it reroutes only to an alternative from a
+// rule matching the role and source account that is configured, available,
+// unheld and not already tried; otherwise it waits (known reset) or blocks
+// (unknown reset).
 func (t *Tracker) Decide(ctx context.Context, r Request) (Decision, error) {
 	now := t.clock.Now()
-	hold, held, err := t.activeHold(ctx, r.Ownership.WorkspaceID, Route{r.Provider, r.AccountRef, r.Model}, now)
+	from := Route{r.Provider, r.AccountRef, r.Model}
+	hold, held, err := t.activeHold(ctx, r.Ownership.WorkspaceID, from, now)
 	if err != nil {
 		return Decision{}, err
 	}
 	if !held {
 		return Decision{Action: ActionProceed}, nil
 	}
-	for _, alt := range t.cfg.Alternatives[r.Provider] {
-		if alt.Provider == string(workers.ProviderOpenCode) {
+	for _, rule := range t.cfg.Rules {
+		if !rule.matches(r.Role, from) {
 			continue
 		}
-		if t.available == nil || !t.available(ctx, alt) {
-			continue
+		for _, alt := range rule.Alternatives {
+			if sameAccount(alt, from) || slices.ContainsFunc(r.Tried, func(x Route) bool { return sameAccount(x, alt) }) {
+				continue
+			}
+			if t.available == nil || !t.available(ctx, alt) {
+				continue
+			}
+			_, altHeld, err := t.activeHold(ctx, r.Ownership.WorkspaceID, alt, now)
+			if err != nil {
+				return Decision{}, err
+			}
+			if altHeld {
+				continue
+			}
+			t.log.Info("quota reroute to configured alternative", "from", r.Provider, "to", alt.Provider, "role", r.Role, "reason", "quota_reroute")
+			return Decision{Action: ActionReroute, Alternative: alt, HoldReason: "quota_reroute"}, nil
 		}
-		_, altHeld, err := t.activeHold(ctx, r.Ownership.WorkspaceID, alt, now)
-		if err != nil {
-			return Decision{}, err
-		}
-		if altHeld {
-			continue
-		}
-		t.log.Info("quota reroute to configured alternative", "from", r.Provider, "to", alt.Provider, "reason", "quota_reroute")
-		return Decision{Action: ActionReroute, Alternative: alt, HoldReason: "quota_reroute"}, nil
 	}
 	if hold.ResetAt.IsZero() {
 		return Decision{Action: ActionBlock, HoldReason: "quota_unknown_reset"}, nil
 	}
 	return Decision{Action: ActionWait, EligibleAt: hold.ResetAt, HoldReason: "quota_wait"}, nil
+}
+
+func sameAccount(a, b Route) bool {
+	return a.Provider == b.Provider && a.AccountRef == b.AccountRef
 }
 
 // Clear ends a hold on an authorized retry or verified provider update. It is

@@ -129,7 +129,7 @@ func TestPerAccountAndModelScope(t *testing.T) {
 	tr := e.tracker(t, quota.Config{}, nil)
 	ctx := context.Background()
 	s := e.sig("claude-code", "a")
-	s.Model = "opus"
+	s.LimitModel = "opus"
 	s.ResetAt = t0.Add(time.Hour)
 	if _, err := tr.Observe(ctx, s); err != nil {
 		t.Fatal(err)
@@ -153,9 +153,10 @@ func TestPerAccountAndModelScope(t *testing.T) {
 func TestRerouteOnlyToConfiguredAvailableAlternative(t *testing.T) {
 	e := newEnv()
 	ctx := context.Background()
-	cfg := quota.Config{Alternatives: map[string][]quota.Route{
-		"claude-code": {{Provider: "codex", AccountRef: "x"}, {Provider: "gemini", AccountRef: "y"}},
-	}}
+	cfg := quota.Config{Rules: []quota.Rule{{
+		Provider: "claude-code", AccountRef: "a",
+		Alternatives: []quota.Route{{Provider: "codex", AccountRef: "x"}, {Provider: "gemini", AccountRef: "y"}},
+	}}}
 	up := map[string]bool{"gemini": true}
 	tr := e.tracker(t, cfg, func(_ context.Context, r quota.Route) bool { return up[r.Provider] })
 
@@ -187,7 +188,7 @@ func TestRerouteOnlyToConfiguredAvailableAlternative(t *testing.T) {
 
 func TestNilAvailabilityNeverReroutes(t *testing.T) {
 	e := newEnv()
-	cfg := quota.Config{Alternatives: map[string][]quota.Route{"codex": {{Provider: "gemini"}}}}
+	cfg := quota.Config{Rules: []quota.Rule{{Provider: "codex", Alternatives: []quota.Route{{Provider: "gemini"}}}}}
 	tr := e.tracker(t, cfg, nil)
 	if d, _ := tr.Observe(context.Background(), e.sig("codex", "a")); d.Action != quota.ActionBlock {
 		t.Fatalf("got %+v", d)
@@ -197,8 +198,8 @@ func TestNilAvailabilityNeverReroutes(t *testing.T) {
 func TestOpenCodeAlternativeRejected(t *testing.T) {
 	e := newEnv()
 	for _, cfg := range []quota.Config{
-		{Alternatives: map[string][]quota.Route{"codex": {{Provider: "opencode"}}}},
-		{Alternatives: map[string][]quota.Route{"opencode": {{Provider: "codex"}}}},
+		{Rules: []quota.Rule{{Provider: "codex", Alternatives: []quota.Route{{Provider: "opencode"}}}}},
+		{Rules: []quota.Rule{{Provider: "opencode", Alternatives: []quota.Route{{Provider: "codex"}}}}},
 	} {
 		if _, err := quota.New(e.store, e.clock, &portstest.IDs{}, cfg, nil, nil); err == nil {
 			t.Errorf("config %+v accepted", cfg)
@@ -210,19 +211,19 @@ func TestSignalExtraction(t *testing.T) {
 	e := newEnv()
 	reset := t0.Add(time.Hour)
 	ev := workers.Event{Kind: workers.EventQuota, Timestamp: t0, Limit: &workers.Limit{ResetAt: &reset, Source: workers.SourceProvider}}
-	s, ok := quota.SignalFromEvent(ev, e.own, "codex", "a", "", domain.JobID{})
+	s, ok := quota.SignalFromEvent(ev, e.own, "codex", "a", domain.JobID{})
 	if !ok || !s.ResetAt.Equal(reset) || s.RateLimited || s.Source != "provider" {
 		t.Fatalf("got %+v %v", s, ok)
 	}
-	if _, ok := quota.SignalFromEvent(workers.Event{Kind: workers.EventProgress}, e.own, "codex", "a", "", domain.JobID{}); ok {
+	if _, ok := quota.SignalFromEvent(workers.Event{Kind: workers.EventProgress}, e.own, "codex", "a", domain.JobID{}); ok {
 		t.Fatal("progress is not a limit signal")
 	}
 	werr := &workers.Error{Kind: workers.ErrQuotaExhausted, Provider: workers.ProviderCodex}
-	s, ok = quota.SignalFromError(werr, e.own, "a", "", domain.JobID{}, t0)
+	s, ok = quota.SignalFromError(werr, e.own, "a", domain.JobID{}, t0)
 	if !ok || s.Provider != "codex" || !s.ResetAt.IsZero() {
 		t.Fatalf("got %+v %v", s, ok)
 	}
-	if _, ok := quota.SignalFromError(&workers.Error{Kind: workers.ErrSessionFailed}, e.own, "a", "", domain.JobID{}, t0); ok {
+	if _, ok := quota.SignalFromError(&workers.Error{Kind: workers.ErrSessionFailed}, e.own, "a", domain.JobID{}, t0); ok {
 		t.Fatal("generic failure is not quota")
 	}
 }
@@ -254,3 +255,134 @@ func TestRecordUsagePreservesUnknown(t *testing.T) {
 }
 
 var _ ports.QuotaRepository = (*portstest.Store)(nil)
+
+func TestRateLimitUnderActiveHoldDoesNotRetry(t *testing.T) {
+	e := newEnv()
+	tr := e.tracker(t, quota.Config{}, nil)
+	ctx := context.Background()
+	q := e.sig("codex", "a")
+	q.ResetAt = t0.Add(time.Hour)
+	if _, err := tr.Observe(ctx, q); err != nil {
+		t.Fatal(err)
+	}
+	rl := e.sig("codex", "a")
+	rl.RateLimited = true
+	rl.ObservedAt = t0.Add(time.Minute)
+	d, _ := tr.Observe(ctx, rl)
+	if d.Action != quota.ActionWait || !d.EligibleAt.Equal(q.ResetAt) {
+		t.Fatalf("got %+v", d)
+	}
+}
+
+func TestSameAttemptKeepsExplicitReset(t *testing.T) {
+	e := newEnv()
+	tr := e.tracker(t, quota.Config{}, nil)
+	ctx := context.Background()
+	run := domain.IDFromUUID[domain.RunID](uuid.MustParse("00000000-0000-0000-0000-0000000000c1"))
+	ev := e.sig("codex", "a")
+	ev.Attempt, ev.ResetAt = run, t0.Add(time.Hour)
+	if _, err := tr.Observe(ctx, ev); err != nil {
+		t.Fatal(err)
+	}
+	term := e.sig("codex", "a") // terminal error: no hint
+	term.Attempt, term.ObservedAt = run, t0.Add(time.Second)
+	d, _ := tr.Observe(ctx, term)
+	if d.Action != quota.ActionWait || !d.EligibleAt.Equal(ev.ResetAt) {
+		t.Fatalf("reset erased: %+v", d)
+	}
+
+	// Error first, explicit reset arriving later with an equal timestamp.
+	e2 := newEnv()
+	tr2 := e2.tracker(t, quota.Config{}, nil)
+	first := e2.sig("codex", "a")
+	first.Attempt = run
+	if d, _ = tr2.Observe(ctx, first); d.Action != quota.ActionBlock {
+		t.Fatalf("got %+v", d)
+	}
+	late := e2.sig("codex", "a")
+	late.Attempt, late.ResetAt = run, t0.Add(time.Hour)
+	if d, _ = tr2.Observe(ctx, late); d.Action != quota.ActionWait {
+		t.Fatalf("got %+v", d)
+	}
+}
+
+// racingStore applies a newer competing write before the first update lands.
+type racingStore struct {
+	ports.QuotaRepository
+	rival domain.QuotaRecord
+	done  bool
+}
+
+func (r *racingStore) PutQuotaRecord(ctx context.Context, q domain.QuotaRecord, v int64) error {
+	if !r.done {
+		r.done = true
+		if err := r.QuotaRepository.PutQuotaRecord(ctx, r.rival, v); err != nil {
+			return err
+		}
+	}
+	return r.QuotaRepository.PutQuotaRecord(ctx, q, v)
+}
+
+func TestConcurrentObservationKeepsNewerHold(t *testing.T) {
+	e := newEnv()
+	ctx := context.Background()
+	newer := domain.QuotaRecord{
+		ID: domain.IDFromUUID[domain.QuotaRecordID](uuid.MustParse("00000000-0000-0000-0000-0000000000d1")), Ownership: e.own,
+		Provider: "codex", AccountRef: "a", Scope: quota.ProviderScope, Version: 1,
+		ResetAt: t0.Add(5 * time.Hour), LastObservedAt: t0.Add(time.Hour), Source: "provider",
+	}
+	rs := &racingStore{QuotaRepository: e.store, rival: newer}
+	tr, err := quota.New(rs, e.clock, &portstest.IDs{}, quota.Config{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := e.sig("codex", "a")
+	old.ResetAt = t0.Add(time.Hour)
+	d, err := tr.Observe(ctx, old)
+	if err != nil || d.Action != quota.ActionWait || !d.EligibleAt.Equal(newer.ResetAt) {
+		t.Fatalf("newer hold dropped: %+v, %v", d, err)
+	}
+}
+
+func TestSelectedModelDoesNotScopeHold(t *testing.T) {
+	e := newEnv()
+	tr := e.tracker(t, quota.Config{}, nil)
+	ctx := context.Background()
+	s := e.sig("claude-code", "a")
+	s.ResetAt = t0.Add(time.Hour)
+	if _, err := tr.Observe(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := tr.Decide(ctx, quota.Request{Ownership: e.own, Provider: "claude-code", AccountRef: "a", Model: "sonnet"})
+	if d.Action != quota.ActionWait {
+		t.Fatalf("provider-scoped hold must cover any model: %+v", d)
+	}
+}
+
+func TestRerouteMatchesRoleAccountAndSkipsTried(t *testing.T) {
+	e := newEnv()
+	ctx := context.Background()
+	cfg := quota.Config{Rules: []quota.Rule{{
+		Role: "reviewer", Provider: "claude-code", AccountRef: "a",
+		Alternatives: []quota.Route{{Provider: "codex", AccountRef: "x"}, {Provider: "gemini", AccountRef: "y"}},
+	}}}
+	tr := e.tracker(t, cfg, func(context.Context, quota.Route) bool { return true })
+	mk := func(role, acct string, tried ...quota.Route) quota.Signal {
+		s := e.sig("claude-code", acct)
+		s.ResetAt, s.Role, s.Tried = t0.Add(time.Hour), role, tried
+		return s
+	}
+	if d, _ := tr.Observe(ctx, mk("implementer", "a")); d.Action != quota.ActionWait {
+		t.Fatalf("wrong role rerouted: %+v", d)
+	}
+	if d, _ := tr.Observe(ctx, mk("reviewer", "b")); d.Action != quota.ActionWait {
+		t.Fatalf("wrong account rerouted: %+v", d)
+	}
+	if d, _ := tr.Observe(ctx, mk("reviewer", "a")); d.Action != quota.ActionReroute || d.Alternative.Provider != "codex" {
+		t.Fatalf("got %+v", d)
+	}
+	d, _ := tr.Observe(ctx, mk("reviewer", "a", quota.Route{Provider: "codex", AccountRef: "x"}))
+	if d.Action != quota.ActionReroute || d.Alternative.Provider != "gemini" {
+		t.Fatalf("tried route re-picked: %+v", d)
+	}
+}
