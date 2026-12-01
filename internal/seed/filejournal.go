@@ -14,9 +14,18 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/gofrs/flock"
 )
 
-const journalExt = ".jsonl"
+const (
+	journalExt = ".jsonl"
+	lockExt    = ".lock"
+)
+
+// MaxRecordSize is the largest encoded journal event, including its
+// trailing newline, that FileJournal writes or reads.
+const MaxRecordSize = 16 * 1024 * 1024
 
 // FileJournal stores each run as an append-only JSON Lines file
 // <dir>/<run-id>.jsonl. The directory is created with mode 0700 and files
@@ -24,8 +33,10 @@ const journalExt = ".jsonl"
 // trailing partial line left by a crash mid-write is ignored on read and
 // truncated before the next append.
 //
-// FileJournal serializes appends within one process only. Concurrent seed
-// invocations against the same directory are not coordinated.
+// Appends are serialized within a process by a mutex. Seed invocations in
+// different processes coordinate through [FileJournal.Lock], an flock-based
+// lock file <dir>/<run-id>.lock that the engine holds for the whole of every
+// apply, resume, and cancel.
 type FileJournal struct {
 	dir string
 	mu  sync.Mutex
@@ -90,6 +101,9 @@ func (j *FileJournal) Append(_ context.Context, ev Event) (Event, error) {
 		return Event{}, fmt.Errorf("encode journal event: %w", err)
 	}
 	line = append(line, '\n')
+	if len(line) > MaxRecordSize {
+		return Event{}, fmt.Errorf("%w: %d bytes exceeds %d", ErrRecordTooLarge, len(line), MaxRecordSize)
+	}
 
 	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE, 0o600)
 	if err != nil {
@@ -158,7 +172,7 @@ func readEvents(p string) ([]Event, int64, error) {
 		validLen int64
 	)
 	sc := bufio.NewScanner(bytes.NewReader(data))
-	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	sc.Buffer(make([]byte, 0, 64*1024), MaxRecordSize)
 	for sc.Scan() {
 		line := sc.Bytes()
 		end := validLen + int64(len(line)) + 1
@@ -192,4 +206,21 @@ func (j *FileJournal) Runs(_ context.Context) ([]string, error) {
 	}
 	slices.Sort(ids)
 	return ids, nil
+}
+
+// Lock implements [Journal] with an exclusive, non-blocking flock on
+// <dir>/<run-id>.lock. The OS releases the lock if the process dies.
+func (j *FileJournal) Lock(_ context.Context, runID string) (func() error, error) {
+	if err := ValidateRunID(runID); err != nil {
+		return nil, err
+	}
+	fl := flock.New(filepath.Join(j.dir, runID+lockExt), flock.SetPermissions(0o600))
+	ok, err := fl.TryLock()
+	if err != nil {
+		return nil, fmt.Errorf("lock run %s: %w", runID, err)
+	}
+	if !ok {
+		return nil, fmt.Errorf("%w: %s (lock file %s)", ErrRunLocked, runID, fl.Path())
+	}
+	return fl.Unlock, nil
 }

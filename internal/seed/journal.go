@@ -79,17 +79,38 @@ type Journal interface {
 	Events(ctx context.Context, runID string) ([]Event, error)
 	// Runs returns the IDs of all journaled runs.
 	Runs(ctx context.Context) ([]string, error)
+	// Lock acquires an exclusive lock on runID shared across processes. It
+	// fails fast with ErrRunLocked if another holder has it. The returned
+	// function releases the lock.
+	Lock(ctx context.Context, runID string) (unlock func() error, err error)
 }
 
 // MemoryJournal is an in-memory [Journal] for tests.
 type MemoryJournal struct {
-	mu   sync.Mutex
-	runs map[string][]Event
+	mu     sync.Mutex
+	runs   map[string][]Event
+	locked map[string]bool
 }
 
 // NewMemoryJournal returns an empty in-memory journal.
 func NewMemoryJournal() *MemoryJournal {
-	return &MemoryJournal{runs: map[string][]Event{}}
+	return &MemoryJournal{runs: map[string][]Event{}, locked: map[string]bool{}}
+}
+
+// Lock implements [Journal] within one process.
+func (j *MemoryJournal) Lock(_ context.Context, runID string) (func() error, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.locked[runID] {
+		return nil, fmt.Errorf("%w: %s", ErrRunLocked, runID)
+	}
+	j.locked[runID] = true
+	return func() error {
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		delete(j.locked, runID)
+		return nil
+	}, nil
 }
 
 // Append implements [Journal].
@@ -182,28 +203,48 @@ func (r *Run) CreatedResources() []ResourceRef {
 	return out
 }
 
-// Replay reconstructs a run from its events.
+// Replay reconstructs a run from its events. It validates sequence numbers,
+// run identity, event payloads, and lifecycle transitions, and returns a
+// [*CorruptJournalError] for any inconsistency.
 func Replay(events []Event) (*Run, error) {
 	if len(events) == 0 {
 		return nil, ErrRunNotFound
 	}
-	if events[0].Type != EventPlanned || events[0].Plan == nil {
-		return nil, fmt.Errorf("%w: journal for %s does not start with a plan", ErrInvalidPlan, events[0].RunID)
+	runID := events[0].RunID
+	corrupt := func(ev Event, format string, args ...any) error {
+		return &CorruptJournalError{RunID: runID, Seq: ev.Seq, Reason: fmt.Sprintf(format, args...)}
 	}
-	r := &Run{ID: events[0].RunID, State: StateDraft, Outputs: map[string]string{}}
-	for _, ev := range events {
+	r := &Run{ID: runID, State: StateDraft, Outputs: map[string]string{}}
+	for i, ev := range events {
+		if ev.Seq != int64(i+1) {
+			return nil, corrupt(ev, "sequence %d at position %d", ev.Seq, i+1)
+		}
+		if ev.RunID != runID {
+			return nil, corrupt(ev, "run id %q does not match %q", ev.RunID, runID)
+		}
+		if (i == 0) != (ev.Type == EventPlanned) {
+			return nil, corrupt(ev, "planned event must be first and only once, got %q", ev.Type)
+		}
 		r.UpdatedAt = ev.Time
 		switch ev.Type {
 		case EventPlanned:
+			if ev.Plan == nil || ev.Digest == "" || ev.Plan.RunID != runID {
+				return nil, corrupt(ev, "planned event without matching plan and digest")
+			}
 			r.Plan, r.Digest, r.State = ev.Plan, ev.Digest, StatePlanned
-			r.Stages = r.Stages[:0]
 			for _, s := range ev.Plan.Stages {
 				r.Stages = append(r.Stages, StageRecord{Name: s.Name, Phase: s.Phase, Status: StagePending})
 			}
 		case EventApproved:
+			if ev.Digest != r.Digest || !CanTransition(r.State, StateApproved) {
+				return nil, corrupt(ev, "approval of digest %q in state %s", ev.Digest, r.State)
+			}
 			r.Approval = &Approval{Digest: ev.Digest, Actor: ev.Actor, At: ev.Time}
 			r.State = StateApproved
 		case EventStateChanged:
+			if !CanTransition(r.State, ev.State) {
+				return nil, corrupt(ev, "invalid transition %s → %s", r.State, ev.State)
+			}
 			r.State = ev.State
 			if ev.Error != "" {
 				r.LastError = ev.Error
@@ -211,28 +252,63 @@ func Replay(events []Event) (*Run, error) {
 		case EventStageStarted, EventStageSucceeded, EventStageFailed, EventStageNeedsOp:
 			s := r.Stage(ev.Stage)
 			if s == nil {
-				return nil, fmt.Errorf("%w: event for unknown stage %q", ErrInvalidPlan, ev.Stage)
+				return nil, corrupt(ev, "event for unknown stage %q", ev.Stage)
+			}
+			if !r.State.IsPhase() {
+				return nil, corrupt(ev, "stage event in state %s", r.State)
 			}
 			s.UpdatedAt = ev.Time
 			switch ev.Type {
 			case EventStageStarted:
-				s.Status, s.Attempts = StageStarted, max(s.Attempts, ev.Attempt)
+				if ev.Attempt <= s.Attempts {
+					return nil, corrupt(ev, "stage %q attempt %d does not follow %d", ev.Stage, ev.Attempt, s.Attempts)
+				}
+				s.Status, s.Attempts = StageStarted, ev.Attempt
 			case EventStageSucceeded:
 				s.Status, s.Reconciled, s.LastError = StageSucceeded, ev.Reconciled, ""
-			case EventStageFailed:
+			case EventStageFailed, EventStageNeedsOp:
 				s.Status, s.LastError = StageFailed, ev.Error
-			case EventStageNeedsOp:
-				s.Status, s.LastError = StageNeedsOperator, ev.Error
+				if ev.Type == EventStageNeedsOp {
+					s.Status = StageNeedsOperator
+				}
+				// A final failure carries the resulting run state in the same
+				// record so a torn write cannot leave it half-applied.
+				if ev.State != "" {
+					if !CanTransition(r.State, ev.State) {
+						return nil, corrupt(ev, "invalid transition %s → %s", r.State, ev.State)
+					}
+					r.State, r.LastError = ev.State, ev.Error
+				}
 			}
 		case EventOutputRecorded:
+			if ev.Key == "" || !canRecord(r.State) {
+				return nil, corrupt(ev, "output event without key or outside a phase")
+			}
 			r.Outputs[ev.Key] = ev.Value
 		case EventResourceRecorded:
-			if ev.Resource != nil {
-				r.Resources = upsertResource(r.Resources, *ev.Resource)
+			if ev.Resource == nil || ev.Resource.Kind == "" || ev.Resource.ExternalID == "" || !canRecord(r.State) {
+				return nil, corrupt(ev, "resource event without resource or outside a phase")
 			}
+			r.Resources = upsertResource(r.Resources, *ev.Resource)
+		default:
+			return nil, corrupt(ev, "unknown event type %q", ev.Type)
 		}
 	}
 	return r, nil
+}
+
+// canRecord reports whether stages may journal outputs and resources in s.
+// Reconciliation on resume can record before the run re-enters a phase.
+func canRecord(s State) bool { return s.IsActive() || s.IsResumable() }
+
+// Started reports whether any stage attempt has been journaled.
+func (r *Run) Started() bool {
+	for _, s := range r.Stages {
+		if s.Attempts > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func upsertResource(list []ResourceRef, ref ResourceRef) []ResourceRef {

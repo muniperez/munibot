@@ -29,6 +29,18 @@ import (
 //     known, before waiting on long operations. Return errors wrapped with
 //     [Transient], [Uncertain], [NeedsOperator], or [Terminal] to control
 //     retry and run state.
+//   - Reconciliation restores journal records. A process can die after a
+//     provider mutation but before RecordResource or RecordOutput is
+//     durable. So whenever Check finds the postcondition satisfied, it must
+//     (re)record every resource in its StagePlan.Resources (matched by kind
+//     and name, with created=true only for resources labeled with this run
+//     ID) and every key in StagePlan.Outputs. Recording is idempotent: an
+//     identical record is not journaled twice. The engine refuses to mark a
+//     stage succeeded while a declared resource or output is missing
+//     (ErrMissingRecord), and re-runs a completed stage on resume if its
+//     records are incomplete.
+//   - Errors may be redacted by the engine before they are journaled or
+//     returned; stages should still avoid including secret values.
 type Stage interface {
 	Name() string
 	Phase() State
@@ -73,6 +85,9 @@ func (sc *StageContext) Outputs() map[string]string {
 // secrets before they are written.
 func (sc *StageContext) RecordOutput(ctx context.Context, key, value string) error {
 	value = sc.engine.redactor.redact(value)
+	if v, ok := sc.run.Outputs[key]; ok && v == value {
+		return nil
+	}
 	if _, err := sc.engine.append(ctx, Event{
 		RunID: sc.RunID, Type: EventOutputRecorded, Stage: sc.Stage.Name, Key: key, Value: value,
 	}); err != nil {
@@ -87,6 +102,12 @@ func (sc *StageContext) RecordOutput(ctx context.Context, key, value string) err
 // destroy plans can distinguish it from pre-existing resources.
 func (sc *StageContext) RecordResource(ctx context.Context, kind, name, externalID string, created bool) error {
 	ref := ResourceRef{Stage: sc.Stage.Name, Kind: kind, Name: name, ExternalID: externalID, Created: created}
+	for _, existing := range sc.run.Resources {
+		if existing == ref || (existing.Kind == kind && existing.ExternalID == externalID && existing.Stage == ref.Stage &&
+			existing.Name == name && existing.Created && !created) {
+			return nil
+		}
+	}
 	if _, err := sc.engine.append(ctx, Event{RunID: sc.RunID, Type: EventResourceRecorded, Stage: sc.Stage.Name, Resource: &ref}); err != nil {
 		return fmt.Errorf("record resource %s/%s: %w", kind, name, err)
 	}

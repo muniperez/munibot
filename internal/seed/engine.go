@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 )
 
@@ -136,14 +137,17 @@ func (e *Engine) append(ctx context.Context, ev Event) (Event, error) {
 }
 
 // describe builds a plan by asking every stage to describe itself. It is
-// read-only apart from what stages read.
+// read-only apart from what stages read. Stage errors are redacted.
 func (e *Engine) describe(ctx context.Context, runID string, in Inputs) (*Plan, error) {
 	p := &Plan{SchemaVersion: SchemaVersion, RunID: runID, CreatedAt: e.now().UTC(), Inputs: in}
 	pc := PlanContext{RunID: runID, Inputs: in, Logger: e.logger.With("run_id", runID)}
 	for _, s := range e.stages {
 		sp, err := s.Describe(ctx, pc)
 		if err != nil {
-			return nil, fmt.Errorf("describe stage %q: %w", s.Name(), err)
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("describe stage %q interrupted: %w", s.Name(), ctx.Err())
+			}
+			return nil, fmt.Errorf("describe stage %q: %w", s.Name(), sanitize(e.redactor, err))
 		}
 		sp.Name, sp.Phase = s.Name(), s.Phase()
 		p.Stages = append(p.Stages, sp)
@@ -180,7 +184,8 @@ func (e *Engine) Plan(ctx context.Context, in Inputs) (*Plan, Digest, error) {
 	return p, d, nil
 }
 
-// Status returns the replayed state of a run.
+// Status returns the replayed state of a run. It does not take the run
+// lock, so it may observe a run another invocation is applying.
 func (e *Engine) Status(ctx context.Context, runID string) (*Run, error) {
 	evs, err := e.journal.Events(ctx, runID)
 	if err != nil {
@@ -192,11 +197,33 @@ func (e *Engine) Status(ctx context.Context, runID string) (*Run, error) {
 // Runs lists journaled run IDs.
 func (e *Engine) Runs(ctx context.Context) ([]string, error) { return e.journal.Runs(ctx) }
 
+// lock acquires the process-shared run lock or fails fast with
+// ErrRunLocked.
+func (e *Engine) lock(ctx context.Context, runID string) (func(), error) {
+	unlock, err := e.journal.Lock(ctx, runID)
+	if err != nil {
+		return nil, err
+	}
+	return func() {
+		if err := unlock(); err != nil {
+			e.logger.Warn("release seed run lock", "run_id", runID, "error", err)
+		}
+	}, nil
+}
+
 // Cancel cancels a planned or approved run that has not started mutating.
 func (e *Engine) Cancel(ctx context.Context, runID string) error {
+	unlock, err := e.lock(ctx, runID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	run, err := e.Status(ctx, runID)
 	if err != nil {
 		return err
+	}
+	if run.Started() {
+		return fmt.Errorf("%w: run %s has started stages", ErrInvalidState, runID)
 	}
 	return e.transition(ctx, run, StateCancelled, "")
 }
@@ -260,10 +287,42 @@ func (e *Engine) verifyDigest(ctx context.Context, req ApplyRequest) (*Run, Dige
 	return run, d, nil
 }
 
+// preflight rejects a blocked or stale plan. It runs before approval and
+// again on resume until a stage attempt has been durably recorded.
+func (e *Engine) preflight(ctx context.Context, run *Run, d Digest) error {
+	if b := run.Plan.Blockers(); len(b) > 0 {
+		return &BlockedError{Blockers: b}
+	}
+	fresh, err := e.describe(ctx, run.ID, run.Plan.Inputs)
+	if err != nil {
+		return fmt.Errorf("re-check plan preconditions: %w", err)
+	}
+	fd, err := ComputeDigest(fresh)
+	if err != nil {
+		return err
+	}
+	if fd != d {
+		return &StaleError{Changes: Diff(run.Plan, fresh)}
+	}
+	if b := fresh.Blockers(); len(b) > 0 {
+		return &BlockedError{Blockers: b}
+	}
+	return nil
+}
+
 // Apply approves and executes a planned run. It rejects a missing,
 // malformed, mismatched, blocked, or stale plan before any mutation. A stale
-// plan returns a [*StaleError] listing changed effect-bearing fields.
+// plan returns a [*StaleError] listing changed effect-bearing fields. It
+// fails fast with ErrRunLocked if another invocation holds the run.
 func (e *Engine) Apply(ctx context.Context, req ApplyRequest) (*Run, error) {
+	if err := ValidateRunID(req.RunID); err != nil {
+		return nil, err
+	}
+	unlock, err := e.lock(ctx, req.RunID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	run, d, err := e.verifyDigest(ctx, req)
 	if err != nil {
 		return nil, err
@@ -274,20 +333,8 @@ func (e *Engine) Apply(ctx context.Context, req ApplyRequest) (*Run, error) {
 		}
 		return run, fmt.Errorf("%w: run %s is %s", ErrInvalidState, run.ID, run.State)
 	}
-	if b := run.Plan.Blockers(); len(b) > 0 {
-		return run, &BlockedError{Blockers: b}
-	}
-	fresh, err := e.describe(ctx, run.ID, run.Plan.Inputs)
-	if err != nil {
-		return run, fmt.Errorf("re-check plan preconditions: %w", err)
-	}
-	if fd, err := ComputeDigest(fresh); err != nil {
+	if err := e.preflight(ctx, run, d); err != nil {
 		return run, err
-	} else if fd != d {
-		return run, &StaleError{Changes: Diff(run.Plan, fresh)}
-	}
-	if b := fresh.Blockers(); len(b) > 0 {
-		return run, &BlockedError{Blockers: b}
 	}
 	if run.State == StatePlanned {
 		if _, err := e.append(ctx, Event{RunID: run.ID, Type: EventApproved, State: StateApproved, Digest: d, Actor: req.Actor}); err != nil {
@@ -303,9 +350,18 @@ func (e *Engine) Apply(ctx context.Context, req ApplyRequest) (*Run, error) {
 // Resume continues an interrupted, blocked, or recoverably failed run that
 // was approved with the same digest. Every stage's postcondition is
 // re-checked; execution continues from the first unsatisfied one. Resume
-// never re-plans: if desired effects must change, create a new plan.
+// never re-plans: if desired effects must change, create a new plan. If no
+// stage attempt was recorded yet, the full apply preflight runs again.
 func (e *Engine) Resume(ctx context.Context, req ApplyRequest) (*Run, error) {
-	run, _, err := e.verifyDigest(ctx, req)
+	if err := ValidateRunID(req.RunID); err != nil {
+		return nil, err
+	}
+	unlock, err := e.lock(ctx, req.RunID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	run, d, err := e.verifyDigest(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -314,6 +370,11 @@ func (e *Engine) Resume(ctx context.Context, req ApplyRequest) (*Run, error) {
 	}
 	if !run.State.IsResumable() && run.State != StateApproved {
 		return run, fmt.Errorf("%w: run %s is %s", ErrInvalidState, run.ID, run.State)
+	}
+	if !run.Started() {
+		if err := e.preflight(ctx, run, d); err != nil {
+			return run, err
+		}
 	}
 	e.logger.Info("seed run resuming", "run_id", run.ID, "state", run.State)
 	return e.execute(ctx, run)
@@ -342,12 +403,39 @@ func (e *Engine) stageContext(run *Run, sp StagePlan, attempt int) *StageContext
 	}
 }
 
+// missingRecords lists declared resources and outputs of sp that the run
+// has not journaled.
+func missingRecords(run *Run, sp StagePlan) []string {
+	var missing []string
+	for _, r := range sp.Resources {
+		found := false
+		for _, ref := range run.Resources {
+			if ref.Stage == sp.Name && ref.Kind == r.Kind && ref.Name == r.Name {
+				found = true
+				break
+			}
+		}
+		if !found {
+			missing = append(missing, "resource "+r.Kind+"/"+r.Name)
+		}
+	}
+	for _, k := range sp.Outputs {
+		if _, ok := run.Outputs[k]; !ok {
+			missing = append(missing, "output "+k)
+		}
+	}
+	return missing
+}
+
 func (e *Engine) runStage(ctx context.Context, run *Run, stage Stage, sp StagePlan, rec *StageRecord) error {
 	if rec.Status == StageSucceeded {
 		ok, err := stage.Check(ctx, e.stageContext(run, sp, rec.Attempts))
-		if err == nil && ok {
+		if err == nil && ok && len(missingRecords(run, sp)) == 0 {
 			e.logger.Debug("seed stage still satisfied", "run_id", run.ID, "stage", sp.Name)
 			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 	}
 	if err := e.transition(ctx, run, sp.Phase, ""); err != nil {
@@ -363,12 +451,18 @@ func (e *Engine) runStage(ctx context.Context, run *Run, stage Stage, sp StagePl
 		}
 		applied, err := e.attempt(ctx, stage, sc)
 		if err == nil {
+			if missing := missingRecords(run, sp); len(missing) > 0 {
+				err = fmt.Errorf("%w: %s", ErrMissingRecord, strings.Join(missing, ", "))
+			}
+		}
+		if err == nil {
 			rec.Status, rec.Reconciled, rec.LastError = StageSucceeded, !applied, ""
 			_, err := e.append(ctx, Event{RunID: run.ID, Type: EventStageSucceeded, Stage: sp.Name, Attempt: rec.Attempts, Reconciled: !applied})
 			return err
 		}
 		if ctx.Err() != nil {
-			// Interrupted: leave the stage started so resume reconciles it.
+			// Interrupted by the caller: leave the stage started so resume
+			// reconciles it.
 			return ctx.Err()
 		}
 		if !(errors.Is(err, ErrTransient) || errors.Is(err, ErrUncertain)) || try >= e.retry.MaxAttempts {
@@ -410,14 +504,16 @@ func (e *Engine) attempt(ctx context.Context, stage Stage, sc *StageContext) (ap
 }
 
 // fail records a stage failure and moves the run to blocked,
-// failed_recoverable, or failed_terminal. Interruptions leave the run in its
-// current phase for resume.
+// failed_recoverable, or failed_terminal in a single journal event.
+// Cancellation of the caller's context leaves the run in its current phase
+// for resume. Any other error, including a provider timeout that wraps
+// context.DeadlineExceeded, is classified and redacted.
 func (e *Engine) fail(ctx context.Context, run *Run, stageName string, cause error) error {
-	msg := e.redactor.redact(cause.Error())
-	if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
+	if ctx.Err() != nil {
 		e.logger.Warn("seed run interrupted; resume to continue", "run_id", run.ID, "stage", stageName)
-		return fmt.Errorf("seed run %s interrupted at stage %q: %w", run.ID, stageName, cause)
+		return fmt.Errorf("seed run %s interrupted at stage %q: %w", run.ID, stageName, ctx.Err())
 	}
+	msg := e.redactor.redact(cause.Error())
 	var (
 		to    State
 		evt   = EventStageFailed
@@ -431,24 +527,19 @@ func (e *Engine) fail(ctx context.Context, run *Run, stageName string, cause err
 	default:
 		to, class = StateFailedRecoverable, ErrRecoverable
 	}
-	rec := run.Stage(stageName)
-	// Use a context that survives cancellation of ctx so the failure is
-	// journaled even if the caller is shutting down.
-	jctx := context.WithoutCancel(ctx)
-	if rec != nil {
-		if _, err := e.append(jctx, Event{RunID: run.ID, Type: evt, Stage: stageName, Attempt: rec.Attempts, Error: msg}); err != nil {
-			return errors.Join(err, fmt.Errorf("%w: %s", class, msg))
-		}
-		rec.Status, rec.LastError = StageFailed, msg
-		if evt == EventStageNeedsOp {
-			rec.Status = StageNeedsOperator
-		}
-	}
-	if err := e.transition(jctx, run, to, msg); err != nil {
-		return errors.Join(err, fmt.Errorf("%w: %s", class, msg))
-	}
-	run.LastError = msg
 	report := &FailureReport{RunID: run.ID, State: to, Stage: stageName, Message: msg, class: class}
+	if !CanTransition(run.State, to) {
+		return errors.Join(fmt.Errorf("%w: %s → %s", ErrInvalidState, run.State, to), report)
+	}
+	rec := run.Stage(stageName)
+	if _, err := e.append(ctx, Event{RunID: run.ID, Type: evt, Stage: stageName, Attempt: rec.Attempts, State: to, Error: msg}); err != nil {
+		return errors.Join(err, report)
+	}
+	rec.Status, rec.LastError = StageFailed, msg
+	if evt == EventStageNeedsOp {
+		rec.Status = StageNeedsOperator
+	}
+	run.State, run.LastError = to, msg
 	for _, s := range run.Stages {
 		if s.Status == StageSucceeded {
 			report.Completed = append(report.Completed, s.Name)

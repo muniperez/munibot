@@ -34,6 +34,10 @@ func fixturePlan() *Plan {
 					{Direction: "inbound", Protocol: "tcp", Port: "22", Source: "203.0.113.7/32", Reason: "bootstrap", Temporary: true, RemovalCheck: "firewall rule absent"},
 					{Direction: "outbound", Protocol: "tcp", Port: "443", Source: "any", Reason: "packages"},
 				},
+				Checks: []Check{
+					{Name: "provider access", Status: CheckPassed, Blocking: true, Detail: "ok"},
+					{Name: "quota", Status: CheckUnverifiable, Detail: "no API"},
+				},
 				Warnings: []string{"w"},
 			},
 			{Name: "verify", Phase: StateVerifying},
@@ -53,7 +57,7 @@ func mustDigest(t *testing.T, p *Plan) Digest {
 // The golden digest pins canonical format v1. If this changes, the canonical
 // rules changed and CanonicalFormat must be bumped.
 func TestDigestGolden(t *testing.T) {
-	const want = Digest("sha256:3a94b72523e58fa82142041f22a596deef90f9d7a522ec106e174b7c1a3d18a2")
+	const want = Digest("sha256:b7476ecafe05591877ec155312cd759ab47c550c9df54ef0d1b593474273b875")
 	if got := mustDigest(t, fixturePlan()); got != want {
 		t.Fatalf("digest = %s, want %s", got, want)
 	}
@@ -72,7 +76,10 @@ func TestDigestIgnoresOrderingAndInformationalFields(t *testing.T) {
 	p.Stages[0].Warnings = []string{"different"}
 	p.Stages[0].Summary = "reworded"
 	p.Stages[0].Resources[0].Observed = map[string]string{"status": "running"}
-	p.Stages[0].Checks = []Check{{Name: "api", Status: CheckPassed}}
+	p.Stages[0].Checks[0].Detail = "reworded diagnostic"
+	p.Stages[0].Checks = append(p.Stages[0].Checks, Check{Name: "api", Status: CheckPassed})
+	c := p.Stages[0].Checks
+	c[0], c[2] = c[2], c[0]
 	p.Stages[0].EstimatedCost = "€5"
 	if got := mustDigest(t, p); got != base {
 		t.Fatalf("digest changed for non-effect edit: %s != %s", got, base)
@@ -96,7 +103,10 @@ func TestDigestChangesOnEffectBearingFields(t *testing.T) {
 		"new exposure": func(p *Plan) {
 			p.Stages[1].Exposures = []Exposure{{Direction: "inbound", Protocol: "tcp", Port: "443", Source: "any"}}
 		},
-		"stage order": func(p *Plan) { p.Stages[0], p.Stages[1] = p.Stages[1], p.Stages[0] },
+		"remove blocking check":    func(p *Plan) { p.Stages[0].Checks = p.Stages[0].Checks[1:] },
+		"downgrade blocking check": func(p *Plan) { p.Stages[0].Checks[0].Blocking = false },
+		"blocking check status":    func(p *Plan) { p.Stages[0].Checks[0].Status = CheckUnverifiable },
+		"stage order":              func(p *Plan) { p.Stages[0], p.Stages[1] = p.Stages[1], p.Stages[0] },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {

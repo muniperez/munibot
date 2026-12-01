@@ -143,6 +143,9 @@ type StagePlan struct {
 	Warnings     []string       `json:"warnings,omitempty"`
 	Assumptions  []string       `json:"assumptions,omitempty"`
 	Compensation string         `json:"compensation,omitempty"`
+	// Outputs lists output keys the stage must have recorded with
+	// [StageContext.RecordOutput] before it counts as succeeded.
+	Outputs []string `json:"outputs,omitempty"`
 	// EstimatedCost is informational, for example "€4.51/month".
 	EstimatedCost string `json:"estimated_cost,omitempty"`
 }

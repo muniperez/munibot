@@ -18,6 +18,15 @@ var (
 	ErrInvalidState     = errors.New("seed: operation not allowed in current run state")
 	ErrUndeclaredSecret = errors.New("seed: secret is not declared in the plan")
 	ErrPostcondition    = errors.New("seed: stage postcondition not satisfied after apply")
+	// ErrRunLocked is returned when another invocation holds the run lock.
+	ErrRunLocked = errors.New("seed: run is locked by another seed invocation")
+	// ErrJournalCorrupt is matched by a [*CorruptJournalError].
+	ErrJournalCorrupt = errors.New("seed: journal is corrupt")
+	// ErrRecordTooLarge is returned when an event exceeds MaxRecordSize.
+	ErrRecordTooLarge = errors.New("seed: journal record too large")
+	// ErrMissingRecord is returned when a stage reports success without
+	// having journaled the resources or outputs its plan declares.
+	ErrMissingRecord = errors.New("seed: stage succeeded without recording declared resources or outputs")
 )
 
 // Failure classes a [Stage] can attach to its errors with [Transient],
@@ -115,3 +124,46 @@ func (f *FailureReport) Error() string {
 // [ErrRecoverable]. The underlying stage error is not exposed, so callers
 // cannot accidentally print an unredacted message.
 func (f *FailureReport) Unwrap() error { return f.class }
+
+// CorruptJournalError reports an inconsistent journal. The run must not be
+// applied or resumed until the journal is repaired.
+type CorruptJournalError struct {
+	RunID  string
+	Seq    int64
+	Reason string
+}
+
+func (e *CorruptJournalError) Error() string {
+	return fmt.Sprintf("%v: run %s event %d: %s", ErrJournalCorrupt, e.RunID, e.Seq, e.Reason)
+}
+
+func (e *CorruptJournalError) Unwrap() error { return ErrJournalCorrupt }
+
+// sanitizedError carries a redacted message and only the failure-class
+// sentinels of the original error, so the unredacted text cannot leak
+// through Unwrap.
+type sanitizedError struct {
+	msg     string
+	classes []error
+}
+
+func (e *sanitizedError) Error() string   { return e.msg }
+func (e *sanitizedError) Unwrap() []error { return e.classes }
+
+var classSentinels = []error{
+	ErrTransient, ErrUncertain, ErrNeedsOperator, ErrTerminal, ErrPostcondition,
+	ErrMissingRecord, ErrUndeclaredSecret,
+}
+
+func sanitize(r *redactor, err error) error {
+	if err == nil {
+		return nil
+	}
+	out := &sanitizedError{msg: r.redact(err.Error())}
+	for _, c := range classSentinels {
+		if errors.Is(err, c) {
+			out.classes = append(out.classes, c)
+		}
+	}
+	return out
+}

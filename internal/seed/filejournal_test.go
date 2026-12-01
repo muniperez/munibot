@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -86,5 +87,52 @@ func TestFileJournalRejectsSharedDirectory(t *testing.T) {
 	}
 	if _, err := OpenFileJournal(dir); err == nil {
 		t.Fatal("group/other-accessible journal directory accepted")
+	}
+}
+
+func TestFileJournalLockIsExclusiveAcrossHandles(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "journal")
+	a, err := OpenFileJournal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := OpenFileJournal(dir)
+	unlock, err := a.Lock(ctx, "seed-x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Lock(ctx, "seed-x"); !errors.Is(err, ErrRunLocked) {
+		t.Fatalf("second lock: %v", err)
+	}
+	if err := unlock(); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err = b.Lock(ctx, "seed-x")
+	if err != nil {
+		t.Fatalf("lock after release: %v", err)
+	}
+	_ = unlock()
+	if ids, _ := a.Runs(ctx); len(ids) != 0 {
+		t.Fatalf("lock file listed as run: %v", ids)
+	}
+}
+
+func TestFileJournalRejectsOversizedRecord(t *testing.T) {
+	ctx := context.Background()
+	j, err := OpenFileJournal(filepath.Join(t.TempDir(), "journal"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := fixturePlan()
+	if _, err := j.Append(ctx, Event{RunID: p.RunID, Type: EventPlanned, Plan: p, Digest: mustDigest(t, p)}); err != nil {
+		t.Fatal(err)
+	}
+	big := Event{RunID: p.RunID, Type: EventOutputRecorded, Key: "k", Value: strings.Repeat("x", MaxRecordSize)}
+	if _, err := j.Append(ctx, big); !errors.Is(err, ErrRecordTooLarge) {
+		t.Fatalf("oversized append: %v", err)
+	}
+	if evs, err := j.Events(ctx, p.RunID); err != nil || len(evs) != 1 {
+		t.Fatalf("journal after rejected append: %d %v", len(evs), err)
 	}
 }

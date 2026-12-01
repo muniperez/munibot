@@ -49,11 +49,13 @@ func (d Digest) String() string { return string(d) }
 //     inputs (instance, provider, settings, access, owner method/identity,
 //     secret references), stage names and phases in execution order, and per
 //     resource its kind, name, action, external ID, and desired settings, plus
-//     every network exposure.
-//   - Excluded: creation time, observed state, checks, warnings,
+//     every network exposure, plus the name and status of every blocking
+//     check (so removing or downgrading a required check changes the digest).
+//   - Excluded: creation time, observed state, non-blocking checks and all
+//     check details, warnings,
 //     assumptions, summaries, compensation notes, risks, and cost estimates.
-//   - Stage order is significant. Resources, exposures, and secret references
-//     are sorted; maps are emitted with sorted keys.
+//   - Stage order is significant. Resources, exposures, blocking checks, and
+//     secret references are sorted; maps are emitted with sorted keys.
 //   - The document is compact JSON from encoding/json with HTML escaping
 //     disabled and no trailing newline.
 type canonicalPlan struct {
@@ -74,6 +76,12 @@ type canonicalStage struct {
 	Phase     State               `json:"phase"`
 	Resources []canonicalResource `json:"resources"`
 	Exposures []Exposure          `json:"exposures"`
+	Checks    []canonicalCheck    `json:"blocking_checks"`
+}
+
+type canonicalCheck struct {
+	Name   string `json:"name"`
+	Status string `json:"status"`
 }
 
 type canonicalResource struct {
@@ -117,7 +125,16 @@ func canonicalize(p *Plan) canonicalPlan {
 			Phase:     s.Phase,
 			Resources: make([]canonicalResource, 0, len(s.Resources)),
 			Exposures: slices.Clone(s.Exposures),
+			Checks:    []canonicalCheck{},
 		}
+		for _, c := range s.Checks {
+			if c.Blocking {
+				cs.Checks = append(cs.Checks, canonicalCheck{Name: c.Name, Status: c.Status})
+			}
+		}
+		slices.SortFunc(cs.Checks, func(a, b canonicalCheck) int {
+			return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.Status, b.Status))
+		})
 		for _, r := range s.Resources {
 			cs.Resources = append(cs.Resources, canonicalResource{
 				Kind: r.Kind, Name: r.Name, Action: r.Action,
@@ -232,6 +249,9 @@ func flatten(c canonicalPlan) map[string]string {
 			for k, v := range r.Desired {
 				m[rp+".desired."+k] = v
 			}
+		}
+		for _, c := range s.Checks {
+			m[sp+".blocking_checks["+c.Name+"]"] = c.Status
 		}
 		for _, e := range s.Exposures {
 			ep := fmt.Sprintf("%s.exposures[%s %s/%s from %s]", sp, e.Direction, e.Protocol, e.Port, e.Source)

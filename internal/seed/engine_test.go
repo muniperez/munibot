@@ -21,11 +21,20 @@ const fakeToken = "synthetic-token-123456"
 type fakeCloud struct {
 	mu        sync.Mutex
 	resources map[string]string
+	owners    map[string]string // resource name → run ID label
 	creates   int
 	nextID    int
 }
 
-func newFakeCloud() *fakeCloud { return &fakeCloud{resources: map[string]string{}} }
+func newFakeCloud() *fakeCloud {
+	return &fakeCloud{resources: map[string]string{}, owners: map[string]string{}}
+}
+
+func (c *fakeCloud) owner(name string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.owners[name]
+}
 
 func (c *fakeCloud) lookup(name string) (string, bool) {
 	c.mu.Lock()
@@ -34,13 +43,14 @@ func (c *fakeCloud) lookup(name string) (string, bool) {
 	return id, ok
 }
 
-func (c *fakeCloud) create(name string) string {
+func (c *fakeCloud) create(name, runID string) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.nextID++
 	c.creates++
 	id := fmt.Sprint(c.nextID)
 	c.resources[name] = id
+	c.owners[name] = runID
 	return id
 }
 
@@ -55,7 +65,13 @@ type resourceStage struct {
 	// createThenFail).
 	applyHook      func(ctx context.Context, sc *StageContext) error
 	createThenFail bool
-	applies        int
+	// crashAfterCreate simulates the process dying after the provider
+	// created the resource but before the engine journaled it.
+	crashAfterCreate func()
+	// skipReconcileRecord makes Check violate the contract by not
+	// re-recording a resource it finds.
+	skipReconcileRecord bool
+	applies             int
 }
 
 func (s *resourceStage) Name() string { return s.name }
@@ -66,16 +82,22 @@ func (s *resourceStage) Describe(_ context.Context, _ PlanContext) (StagePlan, e
 	if id, ok := s.cloud.lookup(s.name); ok {
 		r.Action, r.ExternalID = ActionReuse, id
 	}
-	sp := StagePlan{Resources: []ResourcePlan{r}}
+	sp := StagePlan{Resources: []ResourcePlan{r}, Outputs: []string{s.name + ".id"}}
 	if s.blocking {
 		sp.Checks = []Check{{Name: "api access", Status: CheckFailed, Blocking: true, Detail: "denied"}}
 	}
 	return sp, nil
 }
 
-func (s *resourceStage) Check(_ context.Context, _ *StageContext) (bool, error) {
-	_, ok := s.cloud.lookup(s.name)
-	return ok, nil
+func (s *resourceStage) Check(ctx context.Context, sc *StageContext) (bool, error) {
+	id, ok := s.cloud.lookup(s.name)
+	if !ok || s.skipReconcileRecord {
+		return ok, nil
+	}
+	if err := sc.RecordResource(ctx, "server", s.name, id, s.cloud.owner(s.name) == sc.RunID); err != nil {
+		return false, err
+	}
+	return true, sc.RecordOutput(ctx, s.name+".id", id)
 }
 
 func (s *resourceStage) Apply(ctx context.Context, sc *StageContext) error {
@@ -87,7 +109,11 @@ func (s *resourceStage) Apply(ctx context.Context, sc *StageContext) error {
 			return hookErr
 		}
 	}
-	id := s.cloud.create(s.name)
+	id := s.cloud.create(s.name, sc.RunID)
+	if s.crashAfterCreate != nil {
+		s.crashAfterCreate()
+		return ctx.Err()
+	}
 	if err := sc.RecordResource(ctx, "server", s.name, id, true); err != nil {
 		return err
 	}
@@ -228,7 +254,7 @@ func TestApplyRequiresExactFreshDigest(t *testing.T) {
 	}
 
 	// Another actor creates the server after planning: the plan is stale.
-	h.cloud.create("server")
+	h.cloud.create("server", "someone-else")
 	_, err := h.engine.Apply(ctx, ApplyRequest{RunID: other.RunID, Digest: string(otherDigest)})
 	var stale *StaleError
 	if !errors.As(err, &stale) || !errors.Is(err, ErrStalePlan) {
@@ -456,5 +482,168 @@ func TestSecretsNeverReachJournalOrErrors(t *testing.T) {
 	}
 	if !bytes.Contains(data, []byte(redacted)) || !bytes.Contains(data, []byte("MUNIBOT_EXAMPLE_TOKEN")) {
 		t.Fatal("journal missing redaction marker or secret reference")
+	}
+}
+
+func TestRunLockFailsFast(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, nil)
+	p, d := h.plan()
+	unlock, err := h.journal.Lock(ctx, p.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := ApplyRequest{RunID: p.RunID, Digest: string(d)}
+	if _, err := h.engine.Apply(ctx, req); !errors.Is(err, ErrRunLocked) {
+		t.Fatalf("apply: %v", err)
+	}
+	if _, err := h.engine.Resume(ctx, req); !errors.Is(err, ErrRunLocked) {
+		t.Fatalf("resume: %v", err)
+	}
+	if err := h.engine.Cancel(ctx, p.RunID); !errors.Is(err, ErrRunLocked) {
+		t.Fatalf("cancel: %v", err)
+	}
+	if h.cloud.creates != 0 {
+		t.Fatal("locked run was mutated")
+	}
+	_ = unlock()
+	if _, err := h.engine.Apply(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	// The engine releases the lock when it returns.
+	unlock, err = h.journal.Lock(ctx, p.RunID)
+	if err != nil {
+		t.Fatalf("lock not released: %v", err)
+	}
+	_ = unlock()
+}
+
+func TestResumeBeforeFirstStageRerunsPreflight(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, nil)
+	p, d := h.plan()
+	// Simulate a crash right after the approval was journaled.
+	if _, err := h.journal.Append(ctx, Event{RunID: p.RunID, Type: EventApproved, Digest: d, Time: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	h.cloud.create("server", "someone-else")
+	if _, err := h.engine.Resume(ctx, ApplyRequest{RunID: p.RunID, Digest: string(d)}); !errors.Is(err, ErrStalePlan) {
+		t.Fatalf("resume of unstarted stale run: %v", err)
+	}
+	h.stages[0].blocking = true
+	if _, err := h.engine.Resume(ctx, ApplyRequest{RunID: p.RunID, Digest: string(d)}); err == nil {
+		t.Fatal("resume of unstarted blocked run succeeded")
+	}
+	if h.cloud.creates != 1 || h.stages[0].applies != 0 {
+		t.Fatal("rejected resume mutated provider state")
+	}
+}
+
+func TestTerminalFailureIsOneEvent(t *testing.T) {
+	h := newHarness(t, nil)
+	h.stages[1].applyHook = func(context.Context, *StageContext) error { return Terminal(errors.New("incompatible")) }
+	p, d := h.plan()
+	if _, err := h.engine.Apply(context.Background(), ApplyRequest{RunID: p.RunID, Digest: string(d)}); !errors.Is(err, ErrTerminal) {
+		t.Fatalf("err = %v", err)
+	}
+	evs, _ := h.journal.Events(context.Background(), p.RunID)
+	last := evs[len(evs)-1]
+	if last.Type != EventStageFailed || last.State != StateFailedTerminal || last.Stage != "daemon" {
+		t.Fatalf("last event = %+v", last)
+	}
+	// Losing that single record leaves the run interrupted, never a
+	// failed stage in a resumable state.
+	r, err := Replay(evs[:len(evs)-1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.State != StateConfiguring || r.Stage("daemon").Status != StageStarted {
+		t.Fatalf("truncated replay = %s / %+v", r.State, r.Stage("daemon"))
+	}
+}
+
+func TestReplayRejectsCorruptJournals(t *testing.T) {
+	p := fixturePlan()
+	d := mustDigest(t, p)
+	planned := Event{Seq: 1, RunID: p.RunID, Type: EventPlanned, Plan: p, Digest: d}
+	approved := Event{Seq: 2, RunID: p.RunID, Type: EventApproved, Digest: d}
+	cases := map[string][]Event{
+		"planned without plan": {{Seq: 1, RunID: p.RunID, Type: EventPlanned}},
+		"not planned first":    {{Seq: 1, RunID: p.RunID, Type: EventApproved, Digest: d}},
+		"sequence gap":         {planned, {Seq: 3, RunID: p.RunID, Type: EventApproved, Digest: d}},
+		"other run":            {planned, {Seq: 2, RunID: "seed-other", Type: EventApproved, Digest: d}},
+		"wrong approval":       {planned, {Seq: 2, RunID: p.RunID, Type: EventApproved, Digest: "sha256:00"}},
+		"bad transition":       {planned, {Seq: 2, RunID: p.RunID, Type: EventStateChanged, State: StateComplete}},
+		"stage before phase":   {planned, approved, {Seq: 3, RunID: p.RunID, Type: EventStageStarted, Stage: "server", Attempt: 1}},
+		"unknown stage": {planned, approved, {Seq: 3, RunID: p.RunID, Type: EventStateChanged, State: StateProvisioning},
+			{Seq: 4, RunID: p.RunID, Type: EventStageStarted, Stage: "nope", Attempt: 1}},
+		"empty resource": {planned, approved, {Seq: 3, RunID: p.RunID, Type: EventStateChanged, State: StateProvisioning},
+			{Seq: 4, RunID: p.RunID, Type: EventResourceRecorded}},
+		"unknown type": {planned, {Seq: 2, RunID: p.RunID, Type: "mystery"}},
+	}
+	for name, evs := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := Replay(evs)
+			var ce *CorruptJournalError
+			if !errors.As(err, &ce) || !errors.Is(err, ErrJournalCorrupt) {
+				t.Fatalf("err = %v", err)
+			}
+		})
+	}
+}
+
+func TestCrashBeforeResourceRecordRequiresReconciliation(t *testing.T) {
+	for _, reconcile := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reconcile=%t", reconcile), func(t *testing.T) {
+			h := newHarness(t, nil)
+			ctx, cancel := context.WithCancel(context.Background())
+			h.stages[0].crashAfterCreate = cancel
+			p, d := h.plan()
+			if _, err := h.engine.Apply(ctx, ApplyRequest{RunID: p.RunID, Digest: string(d)}); !errors.Is(err, context.Canceled) {
+				t.Fatalf("err = %v", err)
+			}
+			if len(h.status(p.RunID).Resources) != 0 {
+				t.Fatal("resource recorded despite crash")
+			}
+			h.stages[0].crashAfterCreate = nil
+			h.stages[0].skipReconcileRecord = !reconcile
+			h.rebuild()
+			run, err := h.engine.Resume(context.Background(), ApplyRequest{RunID: p.RunID, Digest: string(d)})
+			if !reconcile {
+				if !errors.Is(err, ErrRecoverable) || !strings.Contains(err.Error(), "resource server/server") {
+					t.Fatalf("err = %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h.cloud.creates != 2 || len(run.CreatedResources()) != 2 || run.Outputs["server.id"] == "" {
+				t.Fatalf("creates=%d resources=%+v outputs=%v", h.cloud.creates, run.Resources, run.Outputs)
+			}
+		})
+	}
+}
+
+func TestProviderDeadlineIsAFailureNotAnInterruption(t *testing.T) {
+	h := newHarness(t, nil)
+	h.stages[0].applyHook = func(ctx context.Context, sc *StageContext) error {
+		tok, err := sc.Secret(ctx, "api_token")
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("POST /servers?token=%s: %w", tok.Reveal(), context.DeadlineExceeded)
+	}
+	p, d := h.plan()
+	_, err := h.engine.Apply(context.Background(), ApplyRequest{RunID: p.RunID, Digest: string(d)})
+	var report *FailureReport
+	if !errors.As(err, &report) || report.State != StateFailedRecoverable {
+		t.Fatalf("err = %v", err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), fakeToken) {
+		t.Fatalf("provider error leaked: %v", err)
+	}
+	if r := h.status(p.RunID); r.State != StateFailedRecoverable || strings.Contains(r.LastError, fakeToken) {
+		t.Fatalf("run = %s %q", r.State, r.LastError)
 	}
 }
