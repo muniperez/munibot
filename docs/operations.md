@@ -29,17 +29,30 @@ Rules that apply everywhere:
 ### Provider accounts, attestations, routes
 
 ```yaml
+projects:
+  - {name: example-app, repo: example-org/example-app}
+
 workers:
+  enabled: [claude, codex, opencode]
+  versions: {claude: "1.0.0", codex: "1.0.0", opencode: "1.0.0"}   # pinned CLI versions
   accounts:            # isolated credentials per provider login
     - id: claude-main
       provider: claude
       executable: /usr/local/bin/claude   # absolute, pinned CLI
-      version: "X.Y.Z"                    # must equal the attested version
+      version: "1.0.0"                    # must equal the attested version
       home_dir: /var/lib/munibot/providers/claude/main   # unique per account
       credential_mount: /run/munibot/credentials/claude  # optional; omit = no credentials in sandbox
       concurrency: 2                      # defaults to workers.capacity.work.account
+    - {id: codex-main, provider: codex, executable: /usr/local/bin/codex, version: "1.0.0",
+       home_dir: /var/lib/munibot/providers/codex/main}
+    - {id: opencode-main, provider: opencode, executable: /usr/local/bin/opencode, version: "1.0.0",
+       home_dir: /var/lib/munibot/providers/opencode/main}
   attestations:        # only attested combinations are selectable
-    - {provider: claude, version: "X.Y.Z", account: claude-main, transport: acp,
+    - {provider: claude, version: "1.0.0", account: claude-main, transport: acp,
+       verified_at: 2026-01-01, claims: [auth, streaming, cancel]}
+    - {provider: codex, version: "1.0.0", account: codex-main, transport: acp,
+       verified_at: 2026-01-01, claims: [auth, streaming, cancel]}
+    - {provider: opencode, version: "1.0.0", account: opencode-main, transport: acp,
        verified_at: 2026-01-01, claims: [auth, streaming, cancel]}
   routes:
     reviewer_distinct_provider: true
@@ -54,6 +67,8 @@ workers:
     opencode_models:
       - {requested_model: odd-model, account: opencode-main, transport: acp, model: odd-model}
 ```
+
+This fragment is valid together with the required `database`, `tailscale.state_dir`, and `sandbox.root` settings; see [`example/munibot.yaml`](../example/munibot.yaml) for a full file.
 
 - **Accounts.** `id` is a unique lowercase identifier; `home_dir` values must differ between accounts; `credential_mount` is an absolute, clean, non-root path. The provider must appear in `workers.enabled`.
 - **Attestations** record that a provider + version + account + transport combination was verified on `verified_at` (RFC 3339 or `YYYY-MM-DD`) for the listed `claims`. Provider, version, and account must match an account entry. `transport` is `acp` or a provider headless-mode name. Duplicates are rejected. Upgrading a pinned CLI means verifying it again and updating the account `version` and its attestation together.
@@ -92,7 +107,7 @@ Back up these items together, to encrypted, operator-controlled storage. Never s
 | Config | `/etc/munibot/config.yaml` | Contains references only. |
 | Secret files | `/etc/munibot/secrets/`, `/etc/munibot/munibot.env` | Needed to boot; encrypt strictly. |
 | Tailscale node state | `tailscale.state_dir` (for example `/var/lib/munibot/tsnet`) | Losing it creates a new node identity and a new hostname. |
-| Provider homes | `workers.accounts[].home_dir` | Logged-in CLI state. Optional: you can re-login from the console terminal instead. |
+| Provider homes | `workers.accounts[].home_dir` | Logged-in CLI state; the console login terminal and worker credential mounts use the account's configured `home_dir`. Optional to back up: you can re-login instead. |
 | Seed journal | operator machine (`--journal-dir`, `$MUNIBOT_SEED_DIR`) | Needed to resume or audit a seed run. |
 
 Example (adapt paths and encryption tool):
@@ -158,4 +173,4 @@ What to do about it:
 | `/readyz` is 503 | Read `journalctl -u munibot` for `not ready`; usually Postgres is unreachable or `database.url` is wrong. |
 | Provider is not selectable | Check the account `version` equals the attested version, the `transport` is attested, and the provider is in `workers.enabled`. |
 | Labeled issue ignored | The label must be `munibot`, the issue repo must match a configured project's `repo`, the labeler's GitHub identity must be linked to the owner, and the GitHub App must be installed on the repo. |
-| Enrollment code expired | Codes are single-use and valid for 1 hour by default. Re-plan the seed run to issue a new one. |
+| Enrollment code expired | Codes are single-use and valid for 1 hour by default. Run `munibot seed resume RUN_ID --digest DIGEST` for the existing run (same digest as the original approval); it continues the run and delivers a new code on your terminal. |
