@@ -32,6 +32,8 @@ const (
 	defaultPermissionTimeout = 15 * time.Minute
 	defaultMaxMessageBytes   = 1 << 20
 	defaultMaxTextBytes      = 8 << 10
+	defaultTeardownTimeout   = 2 * time.Second
+	minSessionIDKeyBytes     = 32
 )
 
 // Verification lists the exact CLI versions that passed the ACP contract suite
@@ -52,19 +54,30 @@ type InitializeInfo struct {
 	AuthMethods     int
 }
 
-// ProbeResult is returned by a provider readiness probe. CLIVersion, when set,
-// overrides the version reported by ACP initialize. Authentication reports
-// whether the configured account is signed in; Unknown never satisfies
-// selection.
+// ProbeInput is what a provider probe receives for one launch.
+type ProbeInput struct {
+	Initialize InitializeInfo
+	// CredentialRef is the account the session must run as.
+	CredentialRef workers.CredentialRef
+	// WorkingDir is the launch's working directory.
+	WorkingDir string
+}
+
+// ProbeResult is returned by a provider readiness probe for one launch.
+// CLIVersion, when set, overrides the version reported by ACP initialize.
+// Authentication must be Supported and CredentialRef must equal the
+// configured account for a session to start; anything else fails closed.
 type ProbeResult struct {
 	CLIVersion     string
 	Authentication workers.Support
+	CredentialRef  workers.CredentialRef
 }
 
-// Probe checks provider-specific readiness (for example by running the CLI's
-// version or auth-status command through its own launcher). It must not
+// Probe checks provider-specific readiness on every launch (for example by
+// running the CLI's version or auth-status command through its own launcher)
+// and positively confirms the signed-in account. It is required. It must not
 // return or log credential material.
-type Probe func(context.Context, InitializeInfo) (ProbeResult, error)
+type Probe func(context.Context, ProbeInput) (ProbeResult, error)
 
 // SessionHook runs after session/new or a successful resume and before the
 // prompt, for example to select the requested model with a session config
@@ -97,6 +110,11 @@ type Config struct {
 
 	Verification Verification
 	Probe        Probe
+	// SessionIDKey (32+ bytes of operator-held key material, never a provider
+	// credential) seals native ACP session IDs into opaque session IDs so
+	// references survive restarts. Without it, session IDs are random and
+	// resume is unsupported.
+	SessionIDKey []byte
 	// Features overrides protocol-derived feature support with verified
 	// provider facts. An override cannot enable resume when the agent does
 	// not advertise it.
@@ -116,11 +134,14 @@ type Config struct {
 	// request sets a shorter limit. CancelGrace bounds how long the agent may
 	// take to acknowledge session/cancel or exit after stdin closes before the
 	// process is killed. PermissionTimeout sets the expiry of each permission
-	// request. MaxMessageBytes bounds each raw ACP line; MaxTextBytes bounds
-	// each normalized text field.
+	// request. TeardownTimeout bounds each wait for a killed CLI to release
+	// its pipes and be reaped; after it the session reports CleanupUncertain.
+	// MaxMessageBytes bounds each raw ACP line; MaxTextBytes bounds each
+	// normalized text field.
 	StartupTimeout    time.Duration
 	CancelGrace       time.Duration
 	PermissionTimeout time.Duration
+	TeardownTimeout   time.Duration
 	MaxMessageBytes   int
 	MaxTextBytes      int
 
@@ -145,6 +166,9 @@ func (c Config) withDefaults() Config {
 	if c.PermissionTimeout <= 0 {
 		c.PermissionTimeout = defaultPermissionTimeout
 	}
+	if c.TeardownTimeout <= 0 {
+		c.TeardownTimeout = defaultTeardownTimeout
+	}
 	if c.MaxMessageBytes <= 0 {
 		c.MaxMessageBytes = defaultMaxMessageBytes
 	}
@@ -162,6 +186,7 @@ func (c Config) withDefaults() Config {
 	c.EnvAllowlist = slices.Clone(c.EnvAllowlist)
 	c.Verification.CLIVersions = slices.Clone(c.Verification.CLIVersions)
 	c.Features = maps.Clone(c.Features)
+	c.SessionIDKey = slices.Clone(c.SessionIDKey)
 	c.Models = cloneModels(c.Models)
 	c.UsageSignals = slices.Clone(c.UsageSignals)
 	c.QuotaSignals = slices.Clone(c.QuotaSignals)
@@ -186,6 +211,12 @@ func (c Config) validate() error {
 	}
 	if !filepath.IsAbs(c.Executable) || !filepath.IsAbs(c.ProbeDir) {
 		return fail("ACP adapter requires absolute executable and probe directory paths")
+	}
+	if c.Probe == nil {
+		return fail("ACP adapter requires a probe that verifies the CLI version and account authentication")
+	}
+	if len(c.SessionIDKey) > 0 && len(c.SessionIDKey) < minSessionIDKeyBytes {
+		return fail("session ID key must be at least 32 bytes")
 	}
 	for _, name := range c.EnvAllowlist {
 		if name == "" || strings.ContainsAny(name, "=\x00") {

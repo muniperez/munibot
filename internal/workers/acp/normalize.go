@@ -32,7 +32,6 @@ func (s *session) handleUpdate(u acpsdk.SessionUpdate) {
 		if tc.Name != nil && *tc.Name != "" {
 			name = *tc.Name
 		}
-		name = s.trackTool(tc.ToolCallId, name)
 		s.emitTool(tc.ToolCallId, name, tc.Title, string(tc.Status))
 	case u.ToolCallUpdate != nil:
 		tc := u.ToolCallUpdate
@@ -41,7 +40,7 @@ func (s *session) handleUpdate(u acpsdk.SessionUpdate) {
 			return
 		}
 		title, _ := tc.Title.Value()
-		s.emitTool(tc.ToolCallId, s.trackTool(tc.ToolCallId, ""), title, string(status))
+		s.emitTool(tc.ToolCallId, "", title, string(status))
 	case u.Plan != nil:
 		done := 0
 		for _, e := range u.Plan.Entries {
@@ -62,28 +61,42 @@ func (s *session) handleUpdate(u acpsdk.SessionUpdate) {
 	}
 }
 
-func (s *session) trackTool(id acpsdk.ToolCallId, name string) string {
+// toolCall is what the adapter remembers about a native tool call. Native
+// tool call IDs are untrusted provider output and are exposed only as a
+// per-session alias.
+type toolCall struct {
+	name  string
+	alias string
+}
+
+func (s *session) trackTool(id acpsdk.ToolCallId, name string) (string, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if name == "" {
-		if known, ok := s.tools[id]; ok {
-			return known
+	t, ok := s.tools[id]
+	if !ok {
+		if len(s.tools) >= maxTrackedTools {
+			if name == "" {
+				name = "tool"
+			}
+			return name, ""
 		}
-		return "tool"
+		t = &toolCall{name: "tool", alias: "tool-" + strconv.Itoa(len(s.tools)+1)}
+		s.tools[id] = t
 	}
-	if _, ok := s.tools[id]; ok || len(s.tools) < maxTrackedTools {
-		s.tools[id] = name
+	if name != "" {
+		t.name = name
 	}
-	return name
+	return t.name, t.alias
 }
 
 func (s *session) emitTool(id acpsdk.ToolCallId, name, title, status string) {
+	name, alias := s.trackTool(id, name)
 	summary := s.text(title)
 	if status = identifier(status); status != "" {
 		summary = strings.TrimSpace(summary + " (" + status + ")")
 	}
 	s.emit(workers.Event{
-		Kind: workers.EventToolActivity, ProviderEventID: identifier(string(id)),
+		Kind: workers.EventToolActivity, ProviderEventID: alias,
 		Tool: &workers.ToolActivity{Name: s.text(name), Summary: summary},
 	})
 }

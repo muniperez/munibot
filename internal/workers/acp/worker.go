@@ -18,6 +18,7 @@ const maxIdentifierBytes = 256
 // fallback: every failure is returned as a typed error.
 type Worker struct {
 	cfg Config
+	ids sessionIDs
 }
 
 var _ workers.Worker = (*Worker)(nil)
@@ -29,7 +30,7 @@ func New(cfg Config) (*Worker, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
-	return &Worker{cfg: cfg}, nil
+	return &Worker{cfg: cfg, ids: newSessionIDs(cfg.SessionIDKey)}, nil
 }
 
 func (w *Worker) ID() workers.ProviderID { return w.cfg.Provider }
@@ -42,6 +43,9 @@ type handshake struct {
 	resume   bool
 	load     bool
 	verified bool
+	// account is the probe's authentication verdict for the configured
+	// account: Supported only on positive confirmation.
+	account workers.Support
 }
 
 // Capabilities launches the CLI, runs ACP initialize and the provider probe,
@@ -83,19 +87,31 @@ func (w *Worker) handshake(parent, startup, procCtx context.Context, cancel cont
 		info.AgentName = identifier(resp.AgentInfo.Name)
 		info.AgentVersion = identifier(resp.AgentInfo.Version)
 	}
-	probe := ProbeResult{}
-	if w.cfg.Probe != nil {
-		if probe, err = w.cfg.Probe(startup, info); err != nil {
-			return fail(w.classifyStartup(err, parent, startup, nil, "provider readiness probe failed"))
-		}
+	probe, err := w.cfg.Probe(startup, ProbeInput{Initialize: info, CredentialRef: w.cfg.CredentialRef, WorkingDir: dir})
+	if err != nil {
+		return fail(w.classifyStartup(err, parent, startup, nil, "provider readiness probe failed"))
 	}
 	session := resp.AgentCapabilities.SessionCapabilities
 	h := &handshake{conn: c, resume: session.Resume != nil, load: resp.AgentCapabilities.LoadSession}
-	h.caps, h.verified = w.capabilities(info, probe, h.resume || h.load)
+	h.account = w.account(probe)
+	h.caps, h.verified = w.capabilities(info, probe, h.account, w.ids.resumable() && (h.resume || h.load))
 	return h, nil
 }
 
-func (w *Worker) capabilities(info InitializeInfo, probe ProbeResult, resumable bool) (workers.Capabilities, bool) {
+// account fails closed: authentication counts only when the probe positively
+// confirms the configured account. A confirmed different account is
+// Unsupported; anything else is Unknown.
+func (w *Worker) account(p ProbeResult) workers.Support {
+	switch {
+	case p.Authentication == workers.Supported && p.CredentialRef == w.cfg.CredentialRef && p.CredentialRef != "":
+		return workers.Supported
+	case p.Authentication == workers.Supported, p.Authentication == workers.Unsupported:
+		return workers.Unsupported
+	}
+	return workers.Unknown
+}
+
+func (w *Worker) capabilities(info InitializeInfo, probe ProbeResult, auth workers.Support, resumable bool) (workers.Capabilities, bool) {
 	version := identifier(probe.CLIVersion)
 	if version == "" {
 		version = info.AgentVersion
@@ -128,12 +144,6 @@ func (w *Worker) capabilities(info InitializeInfo, probe ProbeResult, resumable 
 			continue
 		}
 		features[feature] = state
-	}
-	auth := probe.Authentication
-	switch auth {
-	case workers.Supported, workers.Unsupported:
-	default:
-		auth = workers.Unknown
 	}
 	caps := workers.Capabilities{
 		Runtime:        runtime,
@@ -179,7 +189,7 @@ func (w *Worker) Start(ctx context.Context, req workers.StartRequest) (workers.S
 // (or session/load, discarding the replayed history). It never creates a
 // replacement session.
 func (w *Worker) Resume(ctx context.Context, req workers.ResumeRequest) (workers.Session, error) {
-	if w.cfg.Features[workers.FeatureResume] == workers.Unsupported {
+	if !w.ids.resumable() || w.cfg.Features[workers.FeatureResume] == workers.Unsupported {
 		return nil, w.failure(workers.ErrResumeUnsupported, "resume is not verified for this provider", nil)
 	}
 	ref := req.Reference
@@ -256,31 +266,36 @@ func (w *Worker) open(ctx context.Context, req workers.StartRequest, ref *worker
 	switch {
 	case !h.verified:
 		return fail(w.failure(workers.ErrTransportUnavailable, "ACP is not verified for the installed CLI version", nil))
-	case h.caps.Authentication == workers.Unsupported:
-		return fail(w.failure(workers.ErrAuthenticationRequired, "sign in to the configured provider account", nil))
+	case h.account == workers.Unknown:
+		return fail(w.failure(workers.ErrAuthenticationRequired, "the configured provider account is not confirmed as signed in", nil))
+	case h.account != workers.Supported:
+		return fail(w.failure(workers.ErrAuthenticationRejected, "the CLI is not signed in to the configured provider account", nil))
 	case req.Policy.RequirePermissionMediation &&
 		(h.caps.Features[workers.FeaturePermissionRequests] != workers.Supported || h.caps.Features[workers.FeaturePermissionPause] != workers.Supported):
 		return fail(w.failure(workers.ErrCapabilityUnsupported, "policy requires verified permission visibility and pause", nil))
 	case ref != nil && h.caps.Features[workers.FeatureResume] != workers.Supported:
 		return fail(w.failure(workers.ErrResumeUnsupported, "agent does not support session resume", nil))
-	case ref != nil && !matches(*ref, req, h.caps.Runtime.CLIVersion):
-		return fail(w.failure(workers.ErrResumeExpired, "session reference does not match the request or installed runtime", nil))
+	}
+	var native acpsdk.SessionId
+	if ref != nil {
+		var ok bool
+		if native, ok = w.ids.open(ref.ID); !ok || !matches(*ref, req, h.caps.Runtime.CLIVersion) {
+			return fail(w.failure(workers.ErrResumeExpired, "session reference does not match the request or installed runtime", nil))
+		}
 	}
 
 	s := newSession(w, c, req, ctx)
-	var id acpsdk.SessionId
 	if ref == nil {
 		resp, err := c.sdk.NewSession(startup, acpsdk.NewSessionRequest{Cwd: req.WorkingDir, McpServers: []acpsdk.McpServer{}})
 		if err != nil {
 			return fail(w.classifyStartup(err, ctx, startup, c, "ACP session/new failed"))
 		}
-		if id = resp.SessionId; identifier(string(id)) != string(id) || id == "" {
+		if native = resp.SessionId; identifier(string(native)) != string(native) || native == "" {
 			return fail(w.failure(workers.ErrOutputProtocolInvalid, "agent returned an invalid session ID", nil))
 		}
-		c.client.bind(s, id, false)
+		c.client.bind(s, native, false)
 	} else {
-		id = acpsdk.SessionId(ref.ID)
-		if err := w.restore(startup, c, h, s, id, req.WorkingDir); err != nil {
+		if err := w.restore(startup, c, h, s, native, req.WorkingDir); err != nil {
 			e := w.classifyStartup(err, ctx, startup, c, "ACP session resume failed")
 			switch e.Kind {
 			case workers.ErrSessionFailed, workers.ErrCapabilityUnsupported, workers.ErrInternalAdapter:
@@ -292,7 +307,7 @@ func (w *Worker) open(ctx context.Context, req workers.StartRequest, ref *worker
 		}
 	}
 	if w.cfg.ConfigureSession != nil {
-		if err := w.cfg.ConfigureSession(startup, c.sdk, id, req); err != nil {
+		if err := w.cfg.ConfigureSession(startup, c.sdk, native, req); err != nil {
 			return fail(w.classifyStartup(err, ctx, startup, c, "provider session configuration failed"))
 		}
 	}
@@ -300,7 +315,7 @@ func (w *Worker) open(ctx context.Context, req workers.StartRequest, ref *worker
 	if ref != nil {
 		first, seq = workers.EventSessionResumed, ref.LastSequence
 	}
-	s.begin(id, seq, first, prompt(req))
+	s.begin(native, w.ids.seal(native), seq, first, prompt(req))
 	return s, nil
 }
 
@@ -319,8 +334,7 @@ func (w *Worker) restore(ctx context.Context, c *conn, h *handshake, s *session,
 }
 
 func matches(ref workers.SessionReference, req workers.StartRequest, cliVersion string) bool {
-	return ref.ID != "" && identifier(string(ref.ID)) == string(ref.ID) &&
-		ref.Provider == req.Provider && ref.Transport == req.Transport && ref.CredentialRef == req.CredentialRef &&
+	return ref.Provider == req.Provider && ref.Transport == req.Transport && ref.CredentialRef == req.CredentialRef &&
 		ref.WorkspaceID == req.WorkspaceID && ref.TaskID == req.TaskID && ref.WorkingDir == req.WorkingDir &&
 		ref.RepositoryRevision == req.RepositoryRevision && ref.Model == req.Model &&
 		ref.AttemptID != "" && ref.AttemptID != req.AttemptID && ref.CLIVersion == cliVersion

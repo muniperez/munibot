@@ -48,6 +48,16 @@ type Options struct {
 	// Replay is sent as an agent message during session/load.
 	Replay string
 	Turn   TurnFunc
+
+	// RewriteOutput, when set, rewrites each line the agent writes, for
+	// malformed-response tests.
+	RewriteOutput func(line string) string
+	// HoldOutput simulates a descendant that survives the kill and keeps
+	// stdout open: Kill leaves the agent running and its pipes open.
+	HoldOutput bool
+	// NeverExits makes Wait block until Release, simulating an unreapable
+	// process.
+	NeverExits bool
 }
 
 // Peer is a fake ACP CLI installation. Sessions persist across launches so
@@ -60,6 +70,9 @@ type Peer struct {
 	launches []workers.LaunchRequest
 	live     int
 	next     int
+
+	release     chan struct{}
+	releaseOnce sync.Once
 }
 
 var _ workers.Launcher = (*Peer)(nil)
@@ -82,7 +95,12 @@ func New(opts Options) *Peer {
 			return acpsdk.PromptResponse{StopReason: acpsdk.StopReasonEndTurn}, nil
 		}
 	}
-	return &Peer{opts: opts, sessions: make(map[acpsdk.SessionId]bool)}
+	return &Peer{opts: opts, sessions: make(map[acpsdk.SessionId]bool), release: make(chan struct{})}
+}
+
+// Release unblocks Wait on processes held by NeverExits.
+func (p *Peer) Release() {
+	p.releaseOnce.Do(func() { close(p.release) })
 }
 
 // Launches returns copies of every launch request, including failed ones.
@@ -116,11 +134,14 @@ func (p *Peer) Start(ctx context.Context, req workers.LaunchRequest) (workers.Pr
 		return nil, &workers.Error{Kind: workers.ErrProviderUnavailable, Diagnostic: "CLI or workspace is missing or inaccessible"}
 	}
 	agentCtx, cancel := context.WithCancel(context.Background())
-	proc := &process{cancel: cancel, exited: make(chan struct{})}
+	proc := &process{cancel: cancel, exited: make(chan struct{}), hold: p.opts.HoldOutput}
+	if p.opts.NeverExits {
+		proc.release = p.release
+	}
 	proc.stdinR, proc.stdinW = io.Pipe()
 	proc.stdoutR, proc.stdoutW = io.Pipe()
 	proc.stderrR, proc.stderrW = io.Pipe()
-	out := &lockedWriter{w: proc.stdoutW}
+	out := &lockedWriter{w: proc.stdoutW, rewrite: p.opts.RewriteOutput}
 	a := &agent{peer: p, ctx: agentCtx, out: out, cancels: make(map[acpsdk.SessionId]context.CancelFunc)}
 
 	p.mu.Lock()
@@ -131,7 +152,9 @@ func (p *Peer) Start(ctx context.Context, req workers.LaunchRequest) (workers.Pr
 	a.conn.Store(conn)
 	go func() {
 		defer func() {
-			_ = proc.stdoutW.Close()
+			if !p.opts.HoldOutput {
+				_ = proc.stdoutW.Close()
+			}
 			p.mu.Lock()
 			p.live--
 			p.mu.Unlock()
@@ -171,6 +194,8 @@ type process struct {
 	stderrW *io.PipeWriter
 	cancel  context.CancelFunc
 	exited  chan struct{}
+	hold    bool
+	release chan struct{}
 }
 
 var errKilled = errors.New("fake ACP process killed")
@@ -180,6 +205,9 @@ func (p *process) Stdout() io.ReadCloser { return p.stdoutR }
 func (p *process) Stderr() io.ReadCloser { return p.stderrR }
 
 func (p *process) Kill() error {
+	if p.hold {
+		return nil
+	}
 	p.cancel()
 	_ = p.stdinR.CloseWithError(errKilled)
 	_ = p.stdoutW.CloseWithError(errKilled)
@@ -188,17 +216,27 @@ func (p *process) Kill() error {
 
 func (p *process) Wait() error {
 	<-p.exited
+	if p.release != nil {
+		<-p.release
+	}
 	return nil
 }
 
 type lockedWriter struct {
-	mu sync.Mutex
-	w  io.Writer
+	mu      sync.Mutex
+	w       io.Writer
+	rewrite func(string) string
 }
 
 func (l *lockedWriter) Write(b []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.rewrite != nil {
+		if _, err := io.WriteString(l.w, l.rewrite(string(b))); err != nil {
+			return 0, err
+		}
+		return len(b), nil
+	}
 	return l.w.Write(b)
 }
 

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	acpsdk "github.com/coder/acp-go-sdk"
@@ -67,11 +68,38 @@ func (f *framedReader) readLine() ([]byte, error) {
 		if len(trimmed) == 0 {
 			return nil, nil
 		}
-		if trimmed[0] != '{' || !json.Valid(trimmed) {
+		if trimmed[0] != '{' || !json.Valid(trimmed) || !validEnvelope(trimmed) {
 			return nil, f.fail()
 		}
 		return append(trimmed, '\n'), nil
 	}
+}
+
+// validEnvelope rejects responses without exactly one of a result object or
+// an error object. The SDK decodes a missing or null result into a zero value
+// with no error, which would let a peer acknowledge a request it never
+// performed. Every ACP request answers with an object.
+func validEnvelope(line []byte) bool {
+	var m struct {
+		ID     json.RawMessage `json:"id"`
+		Method json.RawMessage `json:"method"`
+		Result json.RawMessage `json:"result"`
+		Error  json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(line, &m) != nil {
+		return false
+	}
+	if len(m.Method) > 0 {
+		return true
+	}
+	if len(m.ID) == 0 {
+		return false
+	}
+	object := func(raw json.RawMessage) bool {
+		raw = bytes.TrimSpace(raw)
+		return len(raw) > 0 && raw[0] == '{'
+	}
+	return object(m.Result) != object(m.Error)
 }
 
 func (f *framedReader) fail() error {
@@ -87,17 +115,39 @@ func (f *framedReader) violated() bool {
 	return f.violation
 }
 
+// trackedWriter records whether any write to the agent failed, so a reply
+// the agent may never have received cannot be reported as delivered.
+type trackedWriter struct {
+	w      io.WriteCloser
+	failed atomic.Bool
+}
+
+func (t *trackedWriter) Write(b []byte) (int, error) {
+	n, err := t.w.Write(b)
+	if err != nil {
+		t.failed.Store(true)
+	}
+	return n, err
+}
+
+func (t *trackedWriter) Close() error { return t.w.Close() }
+
 // conn owns one CLI process and its ACP client connection.
 type conn struct {
 	proc       workers.Process
+	stdin      *trackedWriter
 	framed     *framedReader
 	client     *client
 	sdk        *acpsdk.ClientSideConnection
 	stderrDone chan struct{}
 	ctx        context.Context
 	cancel     context.CancelFunc
+	teardown   time.Duration
 
-	shutdownOnce sync.Once
+	terminateOnce sync.Once
+	shutdownOnce  sync.Once
+	reaped        chan struct{}
+	uncertain     atomic.Bool
 }
 
 func (w *Worker) dial(procCtx context.Context, cancel context.CancelFunc, dir string, args, env []string) (*conn, error) {
@@ -112,9 +162,12 @@ func (w *Worker) dial(procCtx context.Context, cancel context.CancelFunc, dir st
 		}
 		return nil, w.failure(workers.ErrProviderUnavailable, "launch ACP CLI", err)
 	}
-	c := &conn{proc: proc, client: &client{}, stderrDone: make(chan struct{}), ctx: procCtx, cancel: cancel}
+	c := &conn{
+		proc: proc, stdin: &trackedWriter{w: proc.Stdin()}, client: &client{}, stderrDone: make(chan struct{}),
+		ctx: procCtx, cancel: cancel, teardown: w.cfg.TeardownTimeout, reaped: make(chan struct{}),
+	}
 	c.framed = newFramedReader(proc.Stdout(), w.cfg.MaxMessageBytes)
-	c.sdk = acpsdk.NewClientSideConnection(c.client, proc.Stdin(), c.framed)
+	c.sdk = acpsdk.NewClientSideConnection(c.client, c.stdin, c.framed)
 	// The SDK logs raw peer messages; provider output may contain secrets.
 	c.sdk.SetLogger(slogDiscard)
 	go func() {
@@ -134,11 +187,56 @@ func (c *conn) disconnected() bool {
 	}
 }
 
-// shutdown closes stdin, lets the agent exit within grace, then kills the
-// process, unblocks the readers and reaps it. It is idempotent.
+// terminate kills the process, force-closes every pipe so pending ACP calls
+// return even if a surviving descendant still holds stdout, and starts
+// bounded reaping. It is idempotent and never blocks.
+func (c *conn) terminate() {
+	c.terminateOnce.Do(func() {
+		_ = c.proc.Kill()
+		_ = c.stdin.Close()
+		_ = c.proc.Stdout().Close()
+		_ = c.proc.Stderr().Close()
+		// Ends any in-flight request and, for the local launcher, signals the
+		// whole process group.
+		c.cancel()
+		go c.reap()
+	})
+}
+
+func (c *conn) reap() {
+	defer close(c.reaped)
+	released := make(chan struct{})
+	go func() {
+		<-c.sdk.Done()
+		<-c.stderrDone
+		close(released)
+	}()
+	timer := time.NewTimer(c.teardown)
+	defer timer.Stop()
+	select {
+	case <-released:
+	case <-timer.C:
+		c.uncertain.Store(true)
+	}
+	waited := make(chan struct{})
+	go func() {
+		_ = c.proc.Wait()
+		close(waited)
+	}()
+	timer.Reset(c.teardown)
+	select {
+	case <-waited:
+	case <-timer.C:
+		_ = c.proc.Kill()
+		c.uncertain.Store(true)
+	}
+}
+
+// shutdown closes stdin, lets the agent exit within grace, then terminates
+// the process and waits for bounded reaping. It is idempotent.
 func (c *conn) shutdown(grace time.Duration) {
 	c.shutdownOnce.Do(func() {
-		_ = c.proc.Stdin().Close()
+		_ = c.stdin.Close()
 		if grace > 0 {
 			timer := time.NewTimer(grace)
 			select {
@@ -147,13 +245,7 @@ func (c *conn) shutdown(grace time.Duration) {
 			}
 			timer.Stop()
 		}
-		_ = c.proc.Kill()
-		// Descendants may still hold the pipes open after the kill.
-		_ = c.proc.Stdout().Close()
-		_ = c.proc.Stderr().Close()
-		<-c.sdk.Done()
-		<-c.stderrDone
-		_ = c.proc.Wait()
-		c.cancel()
+		c.terminate()
 	})
+	<-c.reaped
 }

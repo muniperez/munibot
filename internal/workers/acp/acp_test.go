@@ -8,6 +8,7 @@ import (
 	"os"
 	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -75,10 +76,11 @@ func config(t *testing.T, peer *acptest.Peer) acp.Config {
 		ProbeDir:      wd(t),
 		Launcher:      peer,
 		Verification:  acp.Verification{CLIVersions: []string{"1.0.0"}, TestedRange: "1.0.x", At: time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)},
-		Probe: func(_ context.Context, info acp.InitializeInfo) (acp.ProbeResult, error) {
-			return acp.ProbeResult{CLIVersion: info.AgentVersion, Authentication: workers.Supported}, nil
+		Probe: func(_ context.Context, in acp.ProbeInput) (acp.ProbeResult, error) {
+			return acp.ProbeResult{CLIVersion: in.Initialize.AgentVersion, Authentication: workers.Supported, CredentialRef: in.CredentialRef}, nil
 		},
-		Models: []workers.ModelCapability{{ID: "test-model", Authoritative: true}},
+		SessionIDKey: []byte("synthetic-session-id-key-32-bytes!"),
+		Models:       []workers.ModelCapability{{ID: "test-model", Authoritative: true}},
 		ClassifyError: func(e *acpsdk.RequestError) (workers.ErrorKind, bool) {
 			if e.Code == quotaCode {
 				return workers.ErrQuotaExhausted, true
@@ -410,4 +412,269 @@ func TestSDKVersionMatchesModule(t *testing.T) {
 		}
 	}
 	t.Skip("acp-go-sdk not listed in build info")
+}
+
+func newWorker(t *testing.T, peer *acptest.Peer, tune func(*acp.Config)) *acp.Worker {
+	t.Helper()
+	cfg := config(t, peer)
+	if tune != nil {
+		tune(&cfg)
+	}
+	w, err := acp.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+func drainAll(t *testing.T, ctx context.Context, s workers.Session) []workers.Event {
+	t.Helper()
+	var events []workers.Event
+	for {
+		select {
+		case <-ctx.Done():
+			t.Fatal("event stream did not close")
+		case e, ok := <-s.Events():
+			if !ok {
+				return events
+			}
+			events = append(events, e)
+		}
+	}
+}
+
+func TestCancelEndsTurnWhenDescendantHoldsOutput(t *testing.T) {
+	block := make(chan struct{})
+	t.Cleanup(func() { close(block) })
+	peer := acptest.New(acptest.Options{HoldOutput: true, Turn: func(*acptest.Turn) (acpsdk.PromptResponse, error) {
+		<-block // ignores session/cancel and the kill
+		return acpsdk.PromptResponse{StopReason: acpsdk.StopReasonEndTurn}, nil
+	}})
+	w := newWorker(t, peer, func(c *acp.Config) { c.CancelGrace = 50 * time.Millisecond })
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	s, err := w.Start(ctx, request(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	began := time.Now()
+	if err := s.Cancel(ctx, workers.CancelRequested); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	if time.Since(began) > 2*time.Second {
+		t.Fatal("cancel was not bounded")
+	}
+	if r := terminal(t, drainAll(t, ctx, s)); !errors.Is(r.Error, workers.ErrCancelled) {
+		t.Fatalf("terminal = %+v", r)
+	}
+}
+
+func TestUnreapedProcessReportsCleanupUncertain(t *testing.T) {
+	peer := acptest.New(acptest.Options{HoldOutput: true, NeverExits: true})
+	t.Cleanup(peer.Release)
+	events := run(t, peer, func(c *acp.Config) {
+		c.CancelGrace = 20 * time.Millisecond
+		c.TeardownTimeout = 50 * time.Millisecond
+	}, nil)
+	if r := terminal(t, events); !r.CleanupUncertain {
+		t.Fatalf("terminal = %+v, want cleanup uncertain", r)
+	}
+}
+
+func TestCancelWithoutDrainingDoesNotDeadlock(t *testing.T) {
+	peer := acptest.New(acptest.Options{Turn: func(t *acptest.Turn) (acpsdk.PromptResponse, error) {
+		for i := 0; i < 100 && t.Ctx.Err() == nil; i++ {
+			_ = t.Text("chunk")
+		}
+		return waitTurn(t)
+	}})
+	w := newWorker(t, peer, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	s, err := w.Start(ctx, request(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	for len(s.Events()) < cap(s.Events())-1 {
+		time.Sleep(time.Millisecond)
+	}
+	if err := s.Cancel(ctx, workers.CancelRequested); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	if r := terminal(t, drainAll(t, ctx, s)); !errors.Is(r.Error, workers.ErrCancelled) {
+		t.Fatalf("terminal = %+v", r)
+	}
+}
+
+func TestPermissionExpiresWhileUndelivered(t *testing.T) {
+	var got acpsdk.PermissionOptionId = "unset"
+	peer := acptest.New(acptest.Options{Turn: func(t *acptest.Turn) (acpsdk.PromptResponse, error) {
+		for i := 0; i < 2*eventCap; i++ {
+			_ = t.Text("chunk")
+		}
+		r, err := t.RequestPermission(secretTool())
+		if err != nil {
+			return acpsdk.PromptResponse{}, err
+		}
+		got = acptest.Selected(r)
+		return acpsdk.PromptResponse{StopReason: acpsdk.StopReasonEndTurn}, nil
+	}})
+	w := newWorker(t, peer, func(c *acp.Config) { c.PermissionTimeout = 50 * time.Millisecond })
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	s, err := w.Start(ctx, request(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	time.Sleep(200 * time.Millisecond) // the consumer is not reading
+	events := drainAll(t, ctx, s)
+	if r := terminal(t, events); !errors.Is(r.Error, workers.ErrPermissionDenied) {
+		t.Fatalf("terminal = %+v", r)
+	}
+	if got == "allow-once" || got == "allow-always" {
+		t.Fatalf("expired permission was granted: %q", got)
+	}
+}
+
+const eventCap = 16
+
+func TestEndTurnWithUnresolvedPermissionFails(t *testing.T) {
+	peer := acptest.New(acptest.Options{Turn: func(t *acptest.Turn) (acpsdk.PromptResponse, error) {
+		detached := *t
+		detached.Ctx = context.Background()
+		go func() { _, _ = detached.RequestPermission(secretTool()) }()
+		time.Sleep(50 * time.Millisecond)
+		return acpsdk.PromptResponse{StopReason: acpsdk.StopReasonEndTurn}, nil
+	}})
+	events := run(t, peer, nil, nil)
+	if r := terminal(t, events); r.Outcome == workers.OutcomeSuccess || !errors.Is(r.Error, workers.ErrSessionFailed) {
+		t.Fatalf("terminal = %+v", r)
+	}
+}
+
+func TestFinalUsageCountsTowardOutputLimit(t *testing.T) {
+	peer := acptest.New(acptest.Options{Turn: func(*acptest.Turn) (acpsdk.PromptResponse, error) {
+		return acpsdk.PromptResponse{StopReason: acpsdk.StopReasonEndTurn, Usage: &acpsdk.Usage{InputTokens: 1, OutputTokens: 1, TotalTokens: 2}}, nil
+	}})
+	w := newWorker(t, peer, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req := request(t)
+	req.Limits.MaxOutputBytes = 50
+	s, err := w.Start(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	if r := terminal(t, drainAll(t, ctx, s)); !errors.Is(r.Error, workers.ErrSessionFailed) {
+		t.Fatalf("terminal = %+v", r)
+	}
+}
+
+func TestStartRequiresConfirmedAccount(t *testing.T) {
+	for name, tc := range map[string]struct {
+		result acp.ProbeResult
+		want   workers.ErrorKind
+		auth   workers.Support
+	}{
+		"unknown":       {acp.ProbeResult{CLIVersion: "1.0.0", Authentication: workers.Unknown, CredentialRef: credential}, workers.ErrAuthenticationRequired, workers.Unknown},
+		"unconfirmed":   {acp.ProbeResult{CLIVersion: "1.0.0", Authentication: workers.Supported}, workers.ErrAuthenticationRejected, workers.Unsupported},
+		"other account": {acp.ProbeResult{CLIVersion: "1.0.0", Authentication: workers.Supported, CredentialRef: "other"}, workers.ErrAuthenticationRejected, workers.Unsupported},
+		"wrong version": {acp.ProbeResult{CLIVersion: "2.0.0", Authentication: workers.Supported, CredentialRef: credential}, workers.ErrTransportUnavailable, workers.Supported},
+	} {
+		t.Run(name, func(t *testing.T) {
+			peer := acptest.New(acptest.Options{})
+			w := newWorker(t, peer, func(c *acp.Config) {
+				c.Probe = func(context.Context, acp.ProbeInput) (acp.ProbeResult, error) { return tc.result, nil }
+			})
+			caps, err := w.Capabilities(t.Context())
+			if err != nil || caps.Authentication != tc.auth {
+				t.Fatalf("capabilities authentication = %q, %v", caps.Authentication, err)
+			}
+			s, err := w.Start(t.Context(), request(t))
+			if s != nil || !errors.Is(err, tc.want) {
+				t.Fatalf("start = %v, %v; want %s", s, err, tc.want)
+			}
+		})
+	}
+	if _, err := acp.New(acp.Config{Provider: provider, Executable: "/opt/fake/bin/fake-acp", ProbeDir: wd(t)}); !errors.Is(err, workers.ErrConfigurationInvalid) {
+		t.Fatalf("config without a probe was accepted: %v", err)
+	}
+}
+
+func TestNullResumeResultIsRejected(t *testing.T) {
+	var broken atomic.Bool
+	peer := acptest.New(acptest.Options{Resume: true, RewriteOutput: func(line string) string {
+		if broken.Load() {
+			return strings.Replace(line, `"result":{}`, `"result":null`, 1)
+		}
+		return line
+	}})
+	w := newWorker(t, peer, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	caps, err := w.Capabilities(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := request(t)
+	s, err := w.Start(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := drainAll(t, ctx, s)
+	_ = s.Close()
+	end := events[len(events)-1]
+
+	broken.Store(true)
+	r := workers.ResumeRequest{StartRequest: req}
+	r.AttemptID = "attempt-2"
+	r.Reference = workers.SessionReference{
+		ID: end.SessionID, LastSequence: end.Sequence, Provider: provider, Transport: workers.ACP, Model: req.Model,
+		WorkspaceID: req.WorkspaceID, WorkingDir: req.WorkingDir, TaskID: req.TaskID, AttemptID: req.AttemptID,
+		CLIVersion: caps.Runtime.CLIVersion, CredentialRef: credential,
+	}
+	resumed, err := w.Resume(ctx, r)
+	if resumed != nil {
+		_ = resumed.Close()
+	}
+	if resumed != nil || !errors.Is(err, workers.ErrOutputProtocolInvalid) {
+		t.Fatalf("resume = %v, %v; want output_protocol_invalid", resumed, err)
+	}
+}
+
+func TestSessionIDsAreOpaque(t *testing.T) {
+	peer := acptest.New(acptest.Options{Turn: func(t *acptest.Turn) (acpsdk.PromptResponse, error) {
+		if err := t.Update(acpsdk.SessionUpdate{ToolCall: &acpsdk.SessionUpdateToolCall{
+			ToolCallId: "native-call-id", Title: "edit", Kind: acpsdk.ToolKindEdit, Status: acpsdk.ToolCallStatusCompleted,
+		}}); err != nil {
+			return acpsdk.PromptResponse{}, err
+		}
+		return acpsdk.PromptResponse{StopReason: acpsdk.StopReasonEndTurn}, nil
+	}})
+	for _, e := range run(t, peer, nil, nil) {
+		wire, _ := json.Marshal(e)
+		if strings.Contains(string(wire), "fake-session") || strings.Contains(string(wire), "native-call-id") {
+			t.Fatalf("native ID leaked: %s", wire)
+		}
+	}
+
+	unsealed := newWorker(t, acptest.New(acptest.Options{Resume: true}), func(c *acp.Config) { c.SessionIDKey = nil })
+	caps, err := unsealed.Capabilities(t.Context())
+	if err != nil || caps.Features[workers.FeatureResume] != workers.Unsupported {
+		t.Fatalf("resume without a session ID key = %q, %v", caps.Features[workers.FeatureResume], err)
+	}
+	if _, err := unsealed.Resume(t.Context(), workers.ResumeRequest{StartRequest: request(t)}); !errors.Is(err, workers.ErrResumeUnsupported) {
+		t.Fatalf("resume = %v", err)
+	}
+	if _, err := acp.New(func() acp.Config {
+		c := config(t, peer)
+		c.SessionIDKey = []byte("short")
+		return c
+	}()); !errors.Is(err, workers.ErrConfigurationInvalid) {
+		t.Fatalf("short key accepted: %v", err)
+	}
 }
