@@ -108,6 +108,34 @@ func (s *Server) guard(pattern string, action domain.Action, next http.Handler) 
 	})
 }
 
+type enrollmentHandler func(http.ResponseWriter, *http.Request, domain.ExternalIdentity, string)
+
+// enrollmentGuard authenticates WhoIs without creating a regular console session.
+func (s *Server) enrollmentGuard(next enrollmentHandler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		id, err := s.cfg.Authenticator.Authenticate(r.Context(), r)
+		if err == nil && (id.Provider != domain.ProviderTailscale || id.Subject == "") {
+			err = domain.ErrUnauthenticated
+		}
+		if err != nil {
+			s.deny(w, r, "/enroll", "authenticate", err)
+			return
+		}
+		token := s.csrfTokenFor("owner-enrollment:" + id.Subject)
+		if !safeMethod(r.Method) {
+			// The global cross-origin guard runs first. Also require any
+			// supplied Origin to be HTTPS and exactly this console's origin.
+			origin := r.Header.Get("Origin")
+			if (origin != "" && origin != "https://"+r.Host) || !validCSRF(r, token) {
+				s.deny(w, r, "/enroll", "csrf", domain.ErrPermissionDenied)
+				return
+			}
+		}
+		next(w, r, id, token)
+	})
+}
+
 func (s *Server) deny(w http.ResponseWriter, r *http.Request, pattern, stage string, err error) {
 	status := http.StatusInternalServerError
 	switch {
@@ -137,8 +165,12 @@ func validCSRF(r *http.Request, want string) bool {
 
 // csrfToken derives a per-user token from a per-process random key.
 func (s *Server) csrfToken(user domain.UserID) string {
+	return s.csrfTokenFor(user.String())
+}
+
+func (s *Server) csrfTokenFor(subject string) string {
 	m := hmac.New(sha256.New, s.csrfKey)
-	fmt.Fprint(m, user)
+	fmt.Fprint(m, subject)
 	return base64.RawURLEncoding.EncodeToString(m.Sum(nil))
 }
 
