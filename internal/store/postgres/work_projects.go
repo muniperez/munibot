@@ -81,7 +81,7 @@ func (s *WorkStore) CreateProject(ctx context.Context, p domain.Project) error {
 	}
 	_, err = s.db.Querier(ctx).Exec(ctx, `INSERT INTO projects (`+projectCols+`)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`, args...)
-	return mapErr("create project", err)
+	return workErr("create project", err)
 }
 
 // GetProject returns a project in ws.
@@ -89,7 +89,7 @@ func (s *WorkStore) GetProject(ctx context.Context, ws domain.WorkspaceID, id do
 	p, err := scanProject(s.db.Querier(ctx).QueryRow(ctx,
 		`SELECT `+projectCols+` FROM projects WHERE workspace_id = $1 AND id = $2`, ws, id))
 	if err != nil {
-		return domain.Project{}, mapErr("get project", err)
+		return domain.Project{}, workErr("get project", err)
 	}
 	return p, nil
 }
@@ -99,18 +99,18 @@ func (s *WorkStore) ListProjects(ctx context.Context, ws domain.WorkspaceID) ([]
 	rows, err := s.db.Querier(ctx).Query(ctx,
 		`SELECT `+projectCols+` FROM projects WHERE workspace_id = $1 ORDER BY name, id`, ws)
 	if err != nil {
-		return nil, mapErr("list projects", err)
+		return nil, workErr("list projects", err)
 	}
 	defer rows.Close()
 	var out []domain.Project
 	for rows.Next() {
 		p, err := scanProject(rows)
 		if err != nil {
-			return nil, mapErr("scan project", err)
+			return nil, workErr("scan project", err)
 		}
 		out = append(out, p)
 	}
-	return out, mapErr("list projects", rows.Err())
+	return out, workErr("list projects", rows.Err())
 }
 
 // ProjectByRepository finds the workspace's project for a GitHub repository ID.
@@ -118,7 +118,7 @@ func (s *WorkStore) ProjectByRepository(ctx context.Context, ws domain.Workspace
 	p, err := scanProject(s.db.Querier(ctx).QueryRow(ctx,
 		`SELECT `+projectCols+` FROM projects WHERE workspace_id = $1 AND repository_id = $2`, ws, repositoryID))
 	if err != nil {
-		return domain.Project{}, mapErr("project by repository", err)
+		return domain.Project{}, workErr("project by repository", err)
 	}
 	return p, nil
 }
@@ -140,7 +140,7 @@ func (s *WorkStore) UpdateProject(ctx context.Context, p domain.Project) error {
 		p.WorkspaceID, p.ID, p.Name, p.Repository.ID, p.Repository.Owner, p.Repository.Name,
 		p.Repository.InstallationID, p.BaseRef, args[9], args[10], args[11], args[12], args[13], p.UpdatedAt.UTC())
 	if err != nil {
-		return mapErr("update project", err)
+		return workErr("update project", err)
 	}
 	if tag.RowsAffected() == 0 {
 		return errNotFound()

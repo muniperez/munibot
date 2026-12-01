@@ -52,7 +52,7 @@ func (s *WorkStore) CreateRun(ctx context.Context, r domain.Run) error {
 		r.Selected.Provider, r.Selected.Transport, r.Selected.Model, r.Selected.AccountRef,
 		r.SelectionReason, r.CLIVersion, r.SessionRef, r.SandboxID, r.WorktreePath, r.Branch, r.CheckpointSHA,
 		r.LastEventSeq, string(r.Status), r.FailureCategory, timePtr(r.StartedAt), timePtr(r.FinishedAt))
-	return mapErr("create run", err)
+	return workErr("create run", err)
 }
 
 // GetRun returns a run in ws.
@@ -60,7 +60,7 @@ func (s *WorkStore) GetRun(ctx context.Context, ws domain.WorkspaceID, id domain
 	r, err := scanRun(s.db.Querier(ctx).QueryRow(ctx,
 		`SELECT `+runCols+` FROM runs WHERE workspace_id = $1 AND id = $2`, ws, id))
 	if err != nil {
-		return domain.Run{}, mapErr("get run", err)
+		return domain.Run{}, workErr("get run", err)
 	}
 	return r, nil
 }
@@ -70,18 +70,18 @@ func (s *WorkStore) ListRuns(ctx context.Context, ws domain.WorkspaceID, job dom
 	rows, err := s.db.Querier(ctx).Query(ctx,
 		`SELECT `+runCols+` FROM runs WHERE workspace_id = $1 AND job_id = $2 ORDER BY started_at NULLS LAST, id`, ws, job)
 	if err != nil {
-		return nil, mapErr("list runs", err)
+		return nil, workErr("list runs", err)
 	}
 	defer rows.Close()
 	var out []domain.Run
 	for rows.Next() {
 		r, err := scanRun(rows)
 		if err != nil {
-			return nil, mapErr("scan run", err)
+			return nil, workErr("scan run", err)
 		}
 		out = append(out, r)
 	}
-	return out, mapErr("list runs", rows.Err())
+	return out, workErr("list runs", rows.Err())
 }
 
 // UpdateRun is a fenced compare-and-swap write. A terminal run cannot
@@ -100,7 +100,7 @@ func (s *WorkStore) UpdateRun(ctx context.Context, r domain.Run, expectedVersion
 		err := q.QueryRow(ctx, `SELECT status, version FROM runs WHERE workspace_id = $1 AND id = $2 FOR UPDATE`,
 			r.WorkspaceID, r.ID).Scan(&status, &version)
 		if err != nil {
-			return mapErr("lock run", err)
+			return workErr("lock run", err)
 		}
 		if version != expectedVersion {
 			return errConflict("version_mismatch", "run was modified concurrently")
@@ -116,7 +116,7 @@ func (s *WorkStore) UpdateRun(ctx context.Context, r domain.Run, expectedVersion
 			r.Selected.AccountRef, r.SelectionReason, r.CLIVersion, r.SessionRef, r.SandboxID, r.WorktreePath,
 			r.Branch, r.CheckpointSHA, r.LastEventSeq, string(r.Status), r.FailureCategory,
 			timePtr(r.StartedAt), timePtr(r.FinishedAt))
-		return mapErr("update run", err)
+		return workErr("update run", err)
 	})
 }
 
@@ -166,7 +166,7 @@ func (s *WorkStore) AppendWorkerEvents(ctx context.Context, events ...domain.Wor
 				ev.RunID, ev.Seq, ev.WorkspaceID, ev.OwnerID, ev.Kind, truncate(ev.ProviderEventID, maxEventAttrBytes),
 				truncate(ev.Summary, maxEventSummaryBytes), attrs, ev.At.UTC())
 			if err != nil {
-				return mapErr("append worker event", err)
+				return workErr("append worker event", err)
 			}
 		}
 		return nil
@@ -179,7 +179,7 @@ func (s *WorkStore) ListWorkerEvents(ctx context.Context, ws domain.WorkspaceID,
 		summary, attributes, at FROM worker_events WHERE workspace_id = $1 AND run_id = $2 AND seq > $3
 		ORDER BY seq LIMIT $4`, ws, run, afterSeq, clampLimit(limit, defaultEventLimit, maxEventLimit))
 	if err != nil {
-		return nil, mapErr("list worker events", err)
+		return nil, workErr("list worker events", err)
 	}
 	defer rows.Close()
 	var out []domain.WorkerEvent
@@ -188,7 +188,7 @@ func (s *WorkStore) ListWorkerEvents(ctx context.Context, ws domain.WorkspaceID,
 		var attrs []byte
 		if err := rows.Scan(&ev.RunID, &ev.WorkspaceID, &ev.OwnerID, &ev.Seq, &ev.Kind, &ev.ProviderEventID,
 			&ev.Summary, &attrs, &ev.At); err != nil {
-			return nil, mapErr("scan worker event", err)
+			return nil, workErr("scan worker event", err)
 		}
 		ev.At = utc(ev.At)
 		if ev.Attributes, err = attrsFromJSON(attrs); err != nil {
@@ -196,7 +196,7 @@ func (s *WorkStore) ListWorkerEvents(ctx context.Context, ws domain.WorkspaceID,
 		}
 		out = append(out, ev)
 	}
-	return out, mapErr("list worker events", rows.Err())
+	return out, workErr("list worker events", rows.Err())
 }
 
 // CreateArtifact inserts an artifact reference.
@@ -214,7 +214,7 @@ func (s *WorkStore) CreateArtifact(ctx context.Context, a domain.Artifact) error
 	_, err = s.db.Querier(ctx).Exec(ctx, `INSERT INTO artifacts (id, workspace_id, owner_id, job_id, run_id, kind,
 		ref, summary, uri, attributes, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
 		a.ID, a.WorkspaceID, a.OwnerID, a.JobID, a.RunID, string(a.Kind), a.Ref, a.Summary, a.URI, attrs, a.CreatedAt.UTC())
-	return mapErr("create artifact", err)
+	return workErr("create artifact", err)
 }
 
 // ListArtifacts lists a job's artifacts in creation order.
@@ -223,7 +223,7 @@ func (s *WorkStore) ListArtifacts(ctx context.Context, ws domain.WorkspaceID, jo
 		summary, uri, attributes, created_at FROM artifacts WHERE workspace_id = $1 AND job_id = $2
 		ORDER BY created_at, id`, ws, job)
 	if err != nil {
-		return nil, mapErr("list artifacts", err)
+		return nil, workErr("list artifacts", err)
 	}
 	defer rows.Close()
 	var out []domain.Artifact
@@ -232,7 +232,7 @@ func (s *WorkStore) ListArtifacts(ctx context.Context, ws domain.WorkspaceID, jo
 		var attrs []byte
 		if err := rows.Scan(&a.ID, &a.WorkspaceID, &a.OwnerID, &a.JobID, &a.RunID, &a.Kind, &a.Ref, &a.Summary,
 			&a.URI, &attrs, &a.CreatedAt); err != nil {
-			return nil, mapErr("scan artifact", err)
+			return nil, workErr("scan artifact", err)
 		}
 		a.CreatedAt = utc(a.CreatedAt)
 		if a.Attributes, err = attrsFromJSON(attrs); err != nil {
@@ -240,5 +240,5 @@ func (s *WorkStore) ListArtifacts(ctx context.Context, ws domain.WorkspaceID, jo
 		}
 		out = append(out, a)
 	}
-	return out, mapErr("list artifacts", rows.Err())
+	return out, workErr("list artifacts", rows.Err())
 }

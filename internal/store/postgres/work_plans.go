@@ -22,7 +22,7 @@ func (s *WorkStore) CreatePlan(ctx context.Context, p domain.Plan) error {
 	_, err = s.db.Querier(ctx).Exec(ctx, `INSERT INTO plans (job_id, revision, workspace_id, owner_id, document,
 		base_sha, planner_attempt, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
 		p.JobID, p.Revision, p.WorkspaceID, p.OwnerID, doc, p.BaseSHA, p.PlannerAttempt, p.CreatedAt.UTC())
-	return mapErr("create plan", err)
+	return workErr("create plan", err)
 }
 
 const planSelect = `SELECT job_id, workspace_id, owner_id, revision, document, base_sha, planner_attempt, created_at FROM plans`
@@ -45,7 +45,7 @@ func (s *WorkStore) GetPlan(ctx context.Context, ws domain.WorkspaceID, job doma
 	p, err := scanPlan(s.db.Querier(ctx).QueryRow(ctx,
 		planSelect+` WHERE workspace_id = $1 AND job_id = $2 AND revision = $3`, ws, job, revision))
 	if err != nil {
-		return domain.Plan{}, mapErr("get plan", err)
+		return domain.Plan{}, workErr("get plan", err)
 	}
 	return p, nil
 }
@@ -55,7 +55,7 @@ func (s *WorkStore) LatestPlan(ctx context.Context, ws domain.WorkspaceID, job d
 	p, err := scanPlan(s.db.Querier(ctx).QueryRow(ctx,
 		planSelect+` WHERE workspace_id = $1 AND job_id = $2 ORDER BY revision DESC LIMIT 1`, ws, job))
 	if err != nil {
-		return domain.Plan{}, mapErr("latest plan", err)
+		return domain.Plan{}, workErr("latest plan", err)
 	}
 	return p, nil
 }
@@ -104,7 +104,7 @@ func (s *WorkStore) CreateSubtasks(ctx context.Context, tasks ...domain.Subtask)
 				string(t.State), t.Version, t.ParentSHA, t.ResultSHA, t.Attempts, t.Route.Provider,
 				t.Route.Transport, t.Route.Model, t.Route.AccountRef, t.Reason, t.CreatedAt.UTC(), t.UpdatedAt.UTC())
 			if err != nil {
-				return mapErr("create subtask", err)
+				return workErr("create subtask", err)
 			}
 		}
 		return nil
@@ -116,7 +116,7 @@ func (s *WorkStore) GetSubtask(ctx context.Context, ws domain.WorkspaceID, id do
 	t, err := scanSubtask(s.db.Querier(ctx).QueryRow(ctx,
 		`SELECT `+subtaskCols+` FROM subtasks WHERE workspace_id = $1 AND id = $2`, ws, id))
 	if err != nil {
-		return domain.Subtask{}, mapErr("get subtask", err)
+		return domain.Subtask{}, workErr("get subtask", err)
 	}
 	return t, nil
 }
@@ -126,18 +126,18 @@ func (s *WorkStore) ListSubtasks(ctx context.Context, ws domain.WorkspaceID, job
 	rows, err := s.db.Querier(ctx).Query(ctx, `SELECT `+subtaskCols+` FROM subtasks
 		WHERE workspace_id = $1 AND job_id = $2 ORDER BY created_at, corrective_round, key`, ws, job)
 	if err != nil {
-		return nil, mapErr("list subtasks", err)
+		return nil, workErr("list subtasks", err)
 	}
 	defer rows.Close()
 	var out []domain.Subtask
 	for rows.Next() {
 		t, err := scanSubtask(rows)
 		if err != nil {
-			return nil, mapErr("scan subtask", err)
+			return nil, workErr("scan subtask", err)
 		}
 		out = append(out, t)
 	}
-	return out, mapErr("list subtasks", rows.Err())
+	return out, workErr("list subtasks", rows.Err())
 }
 
 // UpdateSubtask is a fenced compare-and-swap write. A state change must be
@@ -160,7 +160,7 @@ func (s *WorkStore) UpdateSubtask(ctx context.Context, t domain.Subtask, expecte
 		err := q.QueryRow(ctx, `SELECT state, version FROM subtasks WHERE workspace_id = $1 AND id = $2 FOR UPDATE`,
 			t.WorkspaceID, t.ID).Scan(&state, &version)
 		if err != nil {
-			return mapErr("lock subtask", err)
+			return workErr("lock subtask", err)
 		}
 		if version != expectedVersion {
 			return errConflict("version_mismatch", "subtask was modified concurrently")
@@ -173,6 +173,6 @@ func (s *WorkStore) UpdateSubtask(ctx context.Context, t domain.Subtask, expecte
 			reason=$13, updated_at=$14 WHERE workspace_id = $1 AND id = $2`,
 			t.WorkspaceID, t.ID, spec, string(t.State), t.Version, t.ParentSHA, t.ResultSHA, t.Attempts,
 			t.Route.Provider, t.Route.Transport, t.Route.Model, t.Route.AccountRef, t.Reason, t.UpdatedAt.UTC())
-		return mapErr("update subtask", err)
+		return workErr("update subtask", err)
 	})
 }

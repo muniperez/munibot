@@ -92,7 +92,7 @@ func errPrecondition(code, msg string) error {
 }
 
 // mapErr translates pgx errors into domain errors, wrapping with op.
-func mapErr(op string, err error) error {
+func workErr(op string, err error) error {
 	if err == nil {
 		return nil
 	}

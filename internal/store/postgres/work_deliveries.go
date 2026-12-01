@@ -33,7 +33,7 @@ func (s *WorkStore) CreateDelivery(ctx context.Context, d domain.Delivery) (doma
 		d.ID, d.WorkspaceID, d.OwnerID, d.JobID, string(d.Effect), d.Version, d.Target, d.ExpectedRevision,
 		string(d.Status), d.AppliedSeq, d.RemoteID, d.Number, d.URL, d.CreatedAt.UTC(), d.UpdatedAt.UTC())
 	if err != nil {
-		return domain.Delivery{}, false, mapErr("create delivery", err)
+		return domain.Delivery{}, false, workErr("create delivery", err)
 	}
 	stored, err := s.GetDelivery(ctx, d.WorkspaceID, d.JobID, d.Effect)
 	return stored, err == nil && tag.RowsAffected() == 1, err
@@ -45,7 +45,7 @@ func (s *WorkStore) GetDelivery(ctx context.Context, ws domain.WorkspaceID, job 
 		`SELECT `+deliveryCols+` FROM deliveries WHERE workspace_id = $1 AND job_id = $2 AND effect = $3`,
 		ws, job, string(effect)))
 	if err != nil {
-		return domain.Delivery{}, mapErr("get delivery", err)
+		return domain.Delivery{}, workErr("get delivery", err)
 	}
 	return d, nil
 }
@@ -55,18 +55,18 @@ func (s *WorkStore) ListDeliveries(ctx context.Context, ws domain.WorkspaceID, j
 	rows, err := s.db.Querier(ctx).Query(ctx, `SELECT `+deliveryCols+` FROM deliveries
 		WHERE workspace_id = $1 AND job_id = $2 ORDER BY created_at, id`, ws, job)
 	if err != nil {
-		return nil, mapErr("list deliveries", err)
+		return nil, workErr("list deliveries", err)
 	}
 	defer rows.Close()
 	var out []domain.Delivery
 	for rows.Next() {
 		d, err := scanDelivery(rows)
 		if err != nil {
-			return nil, mapErr("scan delivery", err)
+			return nil, workErr("scan delivery", err)
 		}
 		out = append(out, d)
 	}
-	return out, mapErr("list deliveries", rows.Err())
+	return out, workErr("list deliveries", rows.Err())
 }
 
 // UpdateDelivery is a fenced compare-and-swap write; it doubles as the
@@ -85,7 +85,7 @@ func (s *WorkStore) UpdateDelivery(ctx context.Context, d domain.Delivery, expec
 		err := q.QueryRow(ctx, `SELECT status, version FROM deliveries WHERE workspace_id = $1 AND id = $2 FOR UPDATE`,
 			d.WorkspaceID, d.ID).Scan(&status, &version)
 		if err != nil {
-			return mapErr("lock delivery", err)
+			return workErr("lock delivery", err)
 		}
 		if version != expectedVersion {
 			return errConflict("version_mismatch", "delivery was modified concurrently")
@@ -97,6 +97,6 @@ func (s *WorkStore) UpdateDelivery(ctx context.Context, d domain.Delivery, expec
 			applied_seq=$7, remote_id=$8, number=$9, url=$10, updated_at=$11 WHERE workspace_id = $1 AND id = $2`,
 			d.WorkspaceID, d.ID, d.Version, d.Target, d.ExpectedRevision, string(d.Status), d.AppliedSeq,
 			d.RemoteID, d.Number, d.URL, d.UpdatedAt.UTC())
-		return mapErr("update delivery", err)
+		return workErr("update delivery", err)
 	})
 }

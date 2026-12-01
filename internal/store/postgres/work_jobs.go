@@ -99,7 +99,7 @@ func insertJobEvents(ctx context.Context, q Querier, j domain.Job, events []doma
 			ev.JobID, ev.Seq, ev.WorkspaceID, ev.OwnerID, string(ev.From), string(ev.To), ev.Reason,
 			ev.ActorUserID, string(ev.GateKind), string(ev.Decision), cancel, ev.At.UTC())
 		if err != nil {
-			return mapErr("insert job event", err)
+			return workErr("insert job event", err)
 		}
 	}
 	return nil
@@ -164,7 +164,7 @@ func (s *WorkStore) CreateJob(ctx context.Context, j domain.Job, events ...domai
 			int64(j.Policy.GateTimeout), j.PlanRevision, js.gate, j.ApprovedPlanRevision, js.approvedPublish,
 			js.cancellation, j.TransientRetries, j.CorrectiveRounds, j.CreatedAt.UTC(), j.UpdatedAt.UTC())
 		if err != nil {
-			return mapErr("create job", err)
+			return workErr("create job", err)
 		}
 		return insertJobEvents(ctx, q, j, events)
 	})
@@ -175,7 +175,7 @@ func (s *WorkStore) GetJob(ctx context.Context, ws domain.WorkspaceID, id domain
 	j, err := scanJob(s.db.Querier(ctx).QueryRow(ctx,
 		`SELECT `+jobCols+` FROM jobs j WHERE j.workspace_id = $1 AND j.id = $2`, ws, id))
 	if err != nil {
-		return domain.Job{}, mapErr("get job", err)
+		return domain.Job{}, workErr("get job", err)
 	}
 	return j, nil
 }
@@ -185,7 +185,7 @@ func (s *WorkStore) JobByRequest(ctx context.Context, ws domain.WorkspaceID, req
 	j, err := scanJob(s.db.Querier(ctx).QueryRow(ctx,
 		`SELECT `+jobCols+` FROM jobs j WHERE j.workspace_id = $1 AND j.request_id = $2`, ws, req))
 	if err != nil {
-		return domain.Job{}, mapErr("job by request", err)
+		return domain.Job{}, workErr("job by request", err)
 	}
 	return j, nil
 }
@@ -203,18 +203,18 @@ func (s *WorkStore) ListJobs(ctx context.Context, ws domain.WorkspaceID, f ports
 		ORDER BY j.created_at DESC, j.id DESC LIMIT $4`,
 		ws, states, f.ProjectID, clampLimit(f.Limit, defaultJobLimit, maxJobLimit))
 	if err != nil {
-		return nil, mapErr("list jobs", err)
+		return nil, workErr("list jobs", err)
 	}
 	defer rows.Close()
 	var out []domain.Job
 	for rows.Next() {
 		j, err := scanJob(rows)
 		if err != nil {
-			return nil, mapErr("scan job", err)
+			return nil, workErr("scan job", err)
 		}
 		out = append(out, j)
 	}
-	return out, mapErr("list jobs", rows.Err())
+	return out, workErr("list jobs", rows.Err())
 }
 
 // UpdateJob stores j if the stored version equals expectedVersion and
@@ -251,7 +251,7 @@ func (s *WorkStore) UpdateJob(ctx context.Context, j domain.Job, expectedVersion
 		err := q.QueryRow(ctx, `SELECT state, version, event_seq FROM jobs
 			WHERE workspace_id = $1 AND id = $2 FOR UPDATE`, j.WorkspaceID, j.ID).Scan(&state, &version, &seq)
 		if err != nil {
-			return mapErr("lock job", err)
+			return workErr("lock job", err)
 		}
 		if version != expectedVersion {
 			return errConflict("version_mismatch", "job was modified concurrently")
@@ -268,7 +268,7 @@ func (s *WorkStore) UpdateJob(ctx context.Context, j domain.Job, expectedVersion
 			j.ApprovedPlanRevision, js.approvedPublish, js.cancellation, j.TransientRetries,
 			j.CorrectiveRounds, j.UpdatedAt.UTC())
 		if err != nil {
-			return mapErr("update job", err)
+			return workErr("update job", err)
 		}
 		return insertJobEvents(ctx, q, j, events)
 	})
@@ -279,18 +279,18 @@ func (s *WorkStore) ListJobEvents(ctx context.Context, ws domain.WorkspaceID, id
 	rows, err := s.db.Querier(ctx).Query(ctx, `SELECT `+jobEventCols+` FROM job_events
 		WHERE workspace_id = $1 AND job_id = $2 AND seq > $3 ORDER BY seq`, ws, id, afterSeq)
 	if err != nil {
-		return nil, mapErr("list job events", err)
+		return nil, workErr("list job events", err)
 	}
 	defer rows.Close()
 	var out []domain.JobEvent
 	for rows.Next() {
 		ev, err := scanJobEvent(rows)
 		if err != nil {
-			return nil, mapErr("scan job event", err)
+			return nil, workErr("scan job event", err)
 		}
 		out = append(out, ev)
 	}
-	return out, mapErr("list job events", rows.Err())
+	return out, workErr("list job events", rows.Err())
 }
 
 // NonterminalJobForIssue returns the nonterminal GitHub-sourced job for an
@@ -303,7 +303,7 @@ func (s *WorkStore) NonterminalJobForIssue(ctx context.Context, ws domain.Worksp
 		  AND j.state NOT IN ('completed', 'rejected', 'failed', 'cancelled')
 		ORDER BY j.created_at DESC, j.id DESC LIMIT 1`, ws, repositoryID, issueNumber))
 	if err != nil {
-		return domain.Job{}, mapErr("nonterminal job for issue", err)
+		return domain.Job{}, workErr("nonterminal job for issue", err)
 	}
 	return j, nil
 }

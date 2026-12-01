@@ -64,7 +64,7 @@ func (s *WorkStore) CreateRequest(ctx context.Context, r domain.Request) (domain
 		r.ID, r.WorkspaceID, r.OwnerID, r.PrincipalID, r.ProjectID, string(r.Source.Source), r.Source.Key,
 		r.Source.EventID, r.Source.URL, r.Text, issueRepo, issueID, issueNum, issueURL, snap, r.ReceivedAt.UTC())
 	if err != nil {
-		return domain.Request{}, false, mapErr("create request", err)
+		return domain.Request{}, false, workErr("create request", err)
 	}
 	if tag.RowsAffected() == 1 {
 		stored, err := s.GetRequest(ctx, r.WorkspaceID, r.ID)
@@ -82,7 +82,7 @@ func (s *WorkStore) GetRequest(ctx context.Context, ws domain.WorkspaceID, id do
 	r, err := scanRequest(s.db.Querier(ctx).QueryRow(ctx,
 		`SELECT `+requestCols+` FROM requests WHERE workspace_id = $1 AND id = $2`, ws, id))
 	if err != nil {
-		return domain.Request{}, mapErr("get request", err)
+		return domain.Request{}, workErr("get request", err)
 	}
 	return r, nil
 }
@@ -93,7 +93,7 @@ func (s *WorkStore) RequestBySource(ctx context.Context, ws domain.WorkspaceID, 
 		`SELECT `+requestCols+` FROM requests WHERE workspace_id = $1 AND source = $2 AND source_key = $3`,
 		ws, string(source), key))
 	if err != nil {
-		return domain.Request{}, mapErr("request by source", err)
+		return domain.Request{}, workErr("request by source", err)
 	}
 	return r, nil
 }
