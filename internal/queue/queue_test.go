@@ -101,18 +101,105 @@ func TestEnqueueJoinsCallerTransaction(t *testing.T) {
 	}
 }
 
-func TestEnqueueUniqueKeyDeduplicatesPendingWakeups(t *testing.T) {
+func TestEnqueueUniqueKeyDeduplicatesPendingWakeupsByKeyAlone(t *testing.T) {
 	ctx := context.Background()
 	db, q := newQueue(t, nil)
 
 	w := wakeupFixture()
 	w.UniqueKey = "job-advance-1"
 	w.RunAt = time.Now().Add(time.Hour)
-	if err := q.Enqueue(ctx, w, w); err != nil {
+	other := w
+	other.Kind = ports.WakeJobAdvance
+	other.OwnerID = domain.UserID{}
+	if err := q.Enqueue(ctx, w, w, other); err != nil {
 		t.Fatalf("enqueue: %v", err)
 	}
 	if n := countJobs(t, db); n != 1 {
 		t.Fatalf("unique wake-ups inserted %d jobs, want 1", n)
+	}
+	if err := q.Enqueue(ctx, other); err != nil {
+		t.Fatalf("enqueue again: %v", err)
+	}
+	if n := countJobs(t, db); n != 1 {
+		t.Fatalf("pending key inserted a duplicate: %d jobs, want 1", n)
+	}
+}
+
+func TestEnqueueUniqueKeyAllowsFollowUpAfterCompletion(t *testing.T) {
+	ctx := context.Background()
+	h := &recordHandler{got: make(chan ports.Wakeup, 4)}
+	db, q := newQueue(t, h)
+	if err := q.Start(ctx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	t.Cleanup(func() { _ = q.Stop(context.Background()) })
+
+	w := wakeupFixture()
+	w.UniqueKey = "notify-1"
+	if err := q.Enqueue(ctx, w); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	<-h.got
+	waitForState(t, db, "completed", 1)
+
+	if err := q.Enqueue(ctx, w); err != nil {
+		t.Fatalf("follow-up enqueue: %v", err)
+	}
+	<-h.got
+	waitForState(t, db, "completed", 2)
+}
+
+func TestEnqueueRejectsChatTurnMissingIDs(t *testing.T) {
+	ctx := context.Background()
+	db, q := newQueue(t, nil)
+
+	w := wakeupFixture()
+	w.Kind = ports.WakeChatTurn
+	w.OwnerID = domain.UserID{}
+	if err := q.Enqueue(ctx, w); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("chat turn without owner: err = %v, want invalid", err)
+	}
+	if n := countJobs(t, db); n != 0 {
+		t.Fatalf("invalid chat turn inserted %d jobs", n)
+	}
+}
+
+func TestStartIgnoresCallerCancellation(t *testing.T) {
+	h := &recordHandler{got: make(chan ports.Wakeup, 1)}
+	db, q := newQueue(t, h)
+	startCtx, cancel := context.WithCancel(context.Background())
+	if err := q.Start(startCtx); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	t.Cleanup(func() { _ = q.Stop(context.Background()) })
+	cancel()
+
+	if err := q.Enqueue(context.Background(), wakeupFixture()); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	select {
+	case <-h.got:
+	case <-time.After(20 * time.Second):
+		t.Fatalf("queue stopped after start context was cancelled (jobs in table: %d)", countJobs(t, db))
+	}
+}
+
+func waitForState(t *testing.T, db *postgres.DB, state string, want int) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		var n int
+		if err := db.Pool().QueryRow(context.Background(),
+			`SELECT count(*) FROM river_job WHERE state = $1::river_job_state`, state).Scan(&n); err != nil {
+			t.Fatalf("count %s jobs: %v", state, err)
+		}
+		if n == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s jobs = %d, want %d", state, n, want)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 

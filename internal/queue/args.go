@@ -17,7 +17,8 @@ type wakeupArgs struct {
 	WorkspaceID string `json:"workspace_id"`
 	OwnerID     string `json:"owner_id,omitempty"`
 	TargetID    string `json:"target_id"`
-	UniqueKey   string `json:"unique_key,omitempty"`
+	// UniqueKey is matched against pending jobs by Enqueue.
+	UniqueKey string `json:"unique_key,omitempty"`
 }
 
 // kindTag names the wake-up kind carried by a River job kind.
@@ -46,7 +47,11 @@ func (kindArgs[K]) InsertOpts() river.InsertOpts {
 // wakeup converts the job args back into a wake-up for the handler.
 func (a kindArgs[K]) wakeup() (ports.Wakeup, error) {
 	var k K
-	return a.toWakeup(k.wakeupKind())
+	w, err := a.toWakeup(k.wakeupKind())
+	if err != nil {
+		return ports.Wakeup{}, err
+	}
+	return w, validate(w)
 }
 
 func (a wakeupArgs) toWakeup(kind ports.WakeupKind) (ports.Wakeup, error) {
@@ -106,6 +111,16 @@ var allKinds = []ports.WakeupKind{
 	ports.WakeDeliveryReconcile,
 	ports.WakeNotify,
 	ports.WakeChatTurn,
+}
+
+// validate rejects wake-ups that cannot be delivered safely. A chat turn's
+// target is readable only within its owner, so it must name all three.
+func validate(w ports.Wakeup) error {
+	if w.Kind == ports.WakeChatTurn && (w.WorkspaceID.IsZero() || w.OwnerID.IsZero() || w.TargetID == "") {
+		return domain.Permanent(domain.KindInvalid, "chat_turn_ids_missing",
+			"chat turn wake-up requires workspace, owner, and target", nil)
+	}
+	return nil
 }
 
 // newArgs builds the River job args for a wake-up.

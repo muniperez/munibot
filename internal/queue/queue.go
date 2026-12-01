@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -31,6 +32,14 @@ const DefaultConcurrency = 4
 // orchestrator's periodic scan rather than lost.
 const DefaultMaxAttempts = 10
 
+// DefaultShutdownTimeout is how long Stop waits for in-flight handlers before
+// cancelling them.
+const DefaultShutdownTimeout = 30 * time.Second
+
+// stopGrace is extra time Stop allows past the shutdown timeout for River to
+// finish cancelling handlers.
+const stopGrace = 5 * time.Second
+
 // Handler processes one wake-up. It must reload the referenced record and
 // treat stale or duplicate wake-ups as no-ops. Errors marked non-retryable
 // with [domain.Permanent] are not retried; other errors are retried with
@@ -50,6 +59,9 @@ type Options struct {
 	// MaxAttempts is the River attempt limit per job. Zero uses
 	// [DefaultMaxAttempts].
 	MaxAttempts int
+	// ShutdownTimeout is how long Stop waits for running handlers before
+	// cancelling their contexts. Zero uses [DefaultShutdownTimeout].
+	ShutdownTimeout time.Duration
 	// Logger receives River's logs. Nil uses slog.Default.
 	Logger *slog.Logger
 }
@@ -59,6 +71,8 @@ type Queue struct {
 	db     *postgres.DB
 	client *river.Client[pgx.Tx]
 	hasWrk bool
+	// shutdownTimeout bounds Stop before River cancels running handlers.
+	shutdownTimeout time.Duration
 }
 
 var _ ports.Queue = (*Queue)(nil)
@@ -85,14 +99,19 @@ func New(db *postgres.DB, opts Options) (*Queue, error) {
 	if maxAttempts == 0 {
 		maxAttempts = DefaultMaxAttempts
 	}
+	shutdownTimeout := opts.ShutdownTimeout
+	if shutdownTimeout == 0 {
+		shutdownTimeout = DefaultShutdownTimeout
+	}
 	cfg := &river.Config{
-		MaxAttempts: maxAttempts,
-		Logger:      opts.Logger,
+		MaxAttempts:     maxAttempts,
+		Logger:          opts.Logger,
+		SoftStopTimeout: shutdownTimeout,
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	q := &Queue{db: db, hasWrk: opts.Handler != nil}
+	q := &Queue{db: db, hasWrk: opts.Handler != nil, shutdownTimeout: shutdownTimeout}
 	if opts.Handler != nil {
 		workers := river.NewWorkers()
 		river.AddWorker(workers, &wakeupWorker[advanceArgs]{handler: opts.Handler})
@@ -118,55 +137,78 @@ func New(db *postgres.DB, opts Options) (*Queue, error) {
 	return q, nil
 }
 
-// Enqueue implements [ports.Queue]. Called inside [postgres.DB.WithTx], the
-// jobs are inserted in that transaction and commit or roll back with it.
+// Enqueue implements [ports.Queue]. The jobs are inserted in one transaction:
+// the caller's if one is ambient, otherwise a new one. A non-empty UniqueKey
+// is skipped when a pending job with that key exists. Running and completed
+// jobs do not block a follow-up.
 func (q *Queue) Enqueue(ctx context.Context, ws ...ports.Wakeup) error {
 	if len(ws) == 0 {
 		return nil
 	}
-	params := make([]river.InsertManyParams, 0, len(ws))
-	// River's batch insert cannot upsert the same unique job twice in one
-	// statement, so keep the first wake-up for each unique key.
-	seen := make(map[uniqueKey]bool, len(ws))
-	for _, w := range ws {
-		if w.UniqueKey != "" {
-			k := uniqueKey{w.Kind, w.WorkspaceID, w.OwnerID, w.TargetID, w.UniqueKey}
-			if seen[k] {
-				continue
+	return q.db.WithTx(ctx, func(ctx context.Context) error {
+		tx, ok := q.db.Querier(ctx).(pgx.Tx)
+		if !ok {
+			return errors.New("enqueue wake-ups: no transaction")
+		}
+		params := make([]river.InsertManyParams, 0, len(ws))
+		seen := make(map[string]bool, len(ws))
+		for _, w := range ws {
+			p, err := insertParams(w)
+			if err != nil {
+				return err
 			}
-			seen[k] = true
+			if w.UniqueKey != "" {
+				if seen[w.UniqueKey] {
+					continue
+				}
+				seen[w.UniqueKey] = true
+				pending, err := hasPendingKey(ctx, tx, w.UniqueKey)
+				if err != nil {
+					return err
+				}
+				if pending {
+					continue
+				}
+			}
+			params = append(params, p)
 		}
-		p, err := insertParams(w)
-		if err != nil {
-			return err
+		if len(params) == 0 {
+			return nil
 		}
-		params = append(params, p)
-	}
-	if tx, ok := q.db.Querier(ctx).(pgx.Tx); ok {
 		if _, err := q.client.InsertManyTx(ctx, tx, params); err != nil {
 			return fmt.Errorf("enqueue wake-ups: %w", err)
 		}
 		return nil
-	}
-	if _, err := q.client.InsertMany(ctx, params); err != nil {
-		return fmt.Errorf("enqueue wake-ups: %w", err)
-	}
-	return nil
+	})
 }
 
-// uniqueKey identifies wake-ups that River deduplicates while pending.
-type uniqueKey struct {
-	kind      ports.WakeupKind
-	workspace domain.WorkspaceID
-	owner     domain.UserID
-	target    string
-	key       string
+// hasPendingKey reports whether a pending job carries key. It takes a
+// transaction-scoped advisory lock on the key so concurrent enqueues of the
+// same key serialize and cannot both insert.
+func hasPendingKey(ctx context.Context, tx pgx.Tx, key string) (bool, error) {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, uniqueLockPrefix+key); err != nil {
+		return false, fmt.Errorf("lock wake-up key: %w", err)
+	}
+	var pending bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM river_job
+			WHERE args->>'unique_key' = $1
+			  AND state IN ('available', 'pending', 'retryable', 'scheduled'))`, key).Scan(&pending); err != nil {
+		return false, fmt.Errorf("check pending wake-up key: %w", err)
+	}
+	return pending, nil
 }
 
-// insertParams converts a wake-up into River insert parameters. A non-empty
-// UniqueKey deduplicates pending jobs with identical args; RunAt delays
+// uniqueLockPrefix namespaces advisory lock keys for wake-up unique keys.
+const uniqueLockPrefix = "munibot:wakeup-unique:"
+
+// insertParams converts a wake-up into River insert parameters. RunAt delays
 // delivery.
 func insertParams(w ports.Wakeup) (river.InsertManyParams, error) {
+	if err := validate(w); err != nil {
+		return river.InsertManyParams{}, err
+	}
 	args, err := newArgs(w)
 	if err != nil {
 		return river.InsertManyParams{}, err
@@ -175,27 +217,34 @@ func insertParams(w ports.Wakeup) (river.InsertManyParams, error) {
 	if !w.RunAt.IsZero() {
 		opts.ScheduledAt = w.RunAt
 	}
-	if w.UniqueKey != "" {
-		opts.UniqueOpts = river.UniqueOpts{ByArgs: true}
-	}
 	return river.InsertManyParams{Args: args, InsertOpts: opts}, nil
 }
 
 // Start begins processing wake-ups. It fails if the Queue was built without a
-// Handler.
+// Handler. Cancelling ctx does not stop the queue; call Stop instead, so an
+// early caller cancellation cannot interrupt running handlers.
 func (q *Queue) Start(ctx context.Context) error {
 	if !q.hasWrk {
 		return errors.New("start queue: no handler configured")
 	}
-	if err := q.client.Start(ctx); err != nil {
+	if err := q.client.Start(context.WithoutCancel(ctx)); err != nil {
 		return fmt.Errorf("start river: %w", err)
 	}
 	return nil
 }
 
-// Stop waits for in-flight wake-ups to finish, up to ctx's deadline.
+// Stop stops fetching and waits for running handlers. River cancels their
+// contexts after the shutdown timeout. If ctx ends first, Stop cancels them
+// immediately and returns the error.
 func (q *Queue) Stop(ctx context.Context) error {
-	if err := q.client.Stop(ctx); err != nil {
+	stopCtx, cancel := context.WithTimeout(ctx, q.shutdownTimeout+stopGrace)
+	defer cancel()
+	if err := q.client.Stop(stopCtx); err != nil {
+		hardCtx, hardCancel := context.WithTimeout(context.WithoutCancel(ctx), stopGrace)
+		defer hardCancel()
+		if hardErr := q.client.StopAndCancel(hardCtx); hardErr != nil {
+			return fmt.Errorf("stop river: %w", errors.Join(err, hardErr))
+		}
 		return fmt.Errorf("stop river: %w", err)
 	}
 	return nil
