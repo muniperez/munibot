@@ -117,9 +117,9 @@ sandbox:
   image: ghcr.io/example-org/munibot-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000
   # Restricted egress for planner, implementer and reviewer sandboxes; required
   # with routes. The network is created with `docker network create --internal`
-  # and its only route out is your proxy. MuniBot does not enforce
-  # allowed_hosts: configure the proxy to allow only these hosts. Checks get
-  # no network.
+  # and its only route out is your proxy. MuniBot enforces
+  # allowed_hosts: it runs the proxy and configures it to allow only these
+  # hosts. Checks get no network.
   egress:
     network: munibot-egress
     proxy_url: http://munibot-egress-proxy:3128

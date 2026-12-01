@@ -14,7 +14,7 @@ The operator reviews a concrete plan before any provider or host mutation:
 
 ```text
 munibot seed plan [flags]
-munibot seed apply --approve <digest>
+munibot seed apply RUN_ID --digest DIGEST
 ```
 
 Planning is read-only apart from writing a local plan/journal. Applying is explicit, restartable, and must not silently broaden the plan. The intended endpoint is private HTTPS on the operator's tailnet at `https://munibot.<tailnet>.ts.net`, with no required public application port or custom domain. Tailscale SSH is the maintenance path.
@@ -50,7 +50,7 @@ The operator can cancel a plan without side effects. An incomplete prerequisite 
 
 The CLI displays a digest with the complete plan. The digest is a collision-resistant hash (proposed SHA-256) of a versioned canonical serialization of all effect-bearing plan fields. Canonicalization rules, serialization format, and digest encoding must be fixed and tested before implementation. Ordering and formatting changes that do not alter effects should not change the digest; any change to an effect-bearing input, target, resource, identity, network exposure, secret reference, software version, or action must change it. Secret material is excluded; a non-secret stable reference or keyed fingerprint may bind which credential source is intended without revealing the credential.
 
-`seed apply --approve <digest>` proceeds only when the digest exactly matches the current approved plan in the local journal. It must reject a missing plan, mismatch, malformed digest, unsupported plan version, or a stale plan whose important preconditions have changed. On mismatch/staleness, show the changed fields and require the operator to plan and approve again. Approval binds to this plan and instance, not to an arbitrary later plan; it is recorded with timestamp and the local actor context available. Approval itself is an explicit CLI action, not inferred from having run `plan`.
+`seed apply RUN_ID --digest DIGEST` proceeds only when the digest exactly matches the current approved plan in the local journal. It must reject a missing plan, mismatch, malformed digest, unsupported plan version, or a stale plan whose important preconditions have changed. On mismatch/staleness, show the changed fields and require the operator to plan and approve again. Approval binds to this plan and instance, not to an arbitrary later plan; it is recorded with timestamp and the local actor context available. Approval itself is an explicit CLI action, not inferred from having run `plan`.
 
 The CLI must disclose that local digest approval is not cryptographic proof of a human's identity and does not protect a compromised operator workstation. Never print secrets as part of a plan to make the digest reproducible.
 
@@ -71,7 +71,7 @@ planned/approved → cancelled
 
 Each stage records `started`, `succeeded`, `failed`, or `needs_operator`, its inputs/outputs (redacted), and a checkpoint. Only a completed stage is skipped on resume after reconciliation confirms its postcondition still holds. An uncertain result is reconciled before retry: never assume an API timeout means a create/update did not happen. Retries are bounded/backoff-controlled for transient failures; validation, authorization, and incompatible-state failures stop for operator action.
 
-Resume is explicit and scoped to the same run, for example `munibot seed resume <run-id> --approve <digest>` (exact CLI syntax unresolved). Resume verifies the approved digest, re-reads provider and host state, and continues from the first unsatisfied postcondition. If re-planning changes the desired effects, create a new plan/run and require new approval; do not mutate an approved plan in place.
+Resume is explicit and scoped to the same run, for example `munibot seed resume RUN_ID --digest DIGEST`. Resume verifies the approved digest, re-reads provider and host state, and continues from the first unsatisfied postcondition. If re-planning changes the desired effects, create a new plan/run and require new approval; do not mutate an approved plan in place.
 
 The journal must permit safe recovery after local process interruption, host reboot, network loss, and uncertain provider responses. It must identify orphaned resources created by this run, but may not delete resources it cannot confidently attribute to the run.
 
