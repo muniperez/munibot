@@ -724,7 +724,7 @@ func dockerOptions(cfg *config.Config, wtRoot string, log *slog.Logger) docker.O
 	o := docker.Options{
 		WorktreeRoot: wtRoot, AccountCredentials: accountCredentials(cfg.Workers), Logger: log,
 		Egress: docker.Egress{Network: cfg.Sandbox.Egress.Network, ProxyURL: cfg.Sandbox.Egress.ProxyURL,
-			AllowedHosts: slices.Clone(cfg.Sandbox.Egress.AllowedHosts)},
+			AllowedHosts: slices.Clone(cfg.Sandbox.Egress.AllowedHosts), DenyCIDRs: slices.Clone(cfg.Sandbox.Egress.DenyCIDRs)},
 	}
 	if uid := os.Getuid(); uid > 0 {
 		o.User = fmt.Sprintf("%d:%d", uid, os.Getgid())

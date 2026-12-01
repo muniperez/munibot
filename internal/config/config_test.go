@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -473,6 +474,44 @@ func TestSandboxEgressRequiredWithRoutes(t *testing.T) {
 	_, err = Load(writeConfig(t, bad))
 	if !errors.As(err, &verr) || len(verr.Issues) != 2 {
 		t.Fatalf("Load = %v, want network and proxy_url issues", err)
+	}
+}
+
+func TestSandboxEgressDenyCIDRs(t *testing.T) {
+	isolateEnv(t)
+	const base = "egress: {network: munibot-egress, proxy_url: \"http://egress-proxy:3128\""
+	ok := strings.Replace(workersYAML, base, base+", deny_cidrs: [203.0.113.0/24, \"2001:db8::/32\"]", 1)
+	cfg, err := Load(writeConfig(t, ok))
+	if err != nil || len(cfg.Sandbox.Egress.DenyCIDRs) != 2 {
+		t.Fatalf("Load = %v, %v; want two deny_cidrs", cfg, err)
+	}
+	bad := strings.Replace(workersYAML, base, base+", deny_cidrs: [203.0.113.0/24, nonsense, 10.0.0.1]", 1)
+	_, err = Load(writeConfig(t, bad))
+	var verr *ValidationError
+	if !errors.As(err, &verr) || len(verr.Issues) != 2 || verr.Issues[0].Path != "sandbox.egress.deny_cidrs[1]" {
+		t.Fatalf("Load = %v, want issues for deny_cidrs[1] and [2]", err)
+	}
+}
+
+func TestSandboxEgressDenyCIDRLimits(t *testing.T) {
+	isolateEnv(t)
+	const base = "egress: {network: munibot-egress, proxy_url: \"http://egress-proxy:3128\""
+	list := func(n int) string {
+		var cs []string
+		for i := range n {
+			cs = append(cs, fmt.Sprintf("\"2001:db8:%x::/48\"", i))
+		}
+		return ", deny_cidrs: [" + strings.Join(cs, ",") + "]"
+	}
+	if _, err := Load(writeConfig(t, strings.Replace(workersYAML, base, base+list(256), 1))); err != nil {
+		t.Fatalf("256 CIDRs: %v", err)
+	}
+	if _, err := Load(writeConfig(t, strings.Replace(workersYAML, base, base+list(257), 1))); err == nil {
+		t.Fatal("257 CIDRs loaded")
+	}
+	mapped := strings.Replace(workersYAML, base, base+", deny_cidrs: [\"::ffff:10.0.0.0/104\"]", 1)
+	if _, err := Load(writeConfig(t, mapped)); err == nil {
+		t.Fatal("IPv4-mapped CIDR loaded")
 	}
 }
 

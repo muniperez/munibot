@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/netip"
 	"net/url"
 	"path/filepath"
 	"regexp"
@@ -259,6 +260,9 @@ func (v *validator) egress(e Egress, required bool) {
 		if len(e.AllowedHosts) > 0 {
 			v.add("sandbox.egress.allowed_hosts", "requires network and proxy_url")
 		}
+		if len(e.DenyCIDRs) > 0 {
+			v.add("sandbox.egress.deny_cidrs", "requires network and proxy_url")
+		}
 		return
 	}
 	if n := strings.ToLower(e.Network); n == "" || unsafeNetworks[n] || strings.Contains(n, ":") {
@@ -273,6 +277,18 @@ func (v *validator) egress(e Egress, required bool) {
 	for i, h := range e.AllowedHosts {
 		if !egressHost.MatchString(h) {
 			v.add(fmt.Sprintf("sandbox.egress.allowed_hosts[%d]", i), "must be a host name, optionally *.-prefixed or with :port")
+		}
+	}
+	if len(e.DenyCIDRs) > 256 {
+		v.add("sandbox.egress.deny_cidrs", "must list at most 256 CIDRs")
+	}
+	for i, c := range e.DenyCIDRs {
+		p, err := netip.ParsePrefix(c)
+		switch {
+		case err != nil:
+			v.add(fmt.Sprintf("sandbox.egress.deny_cidrs[%d]", i), "must be an IPv4 or IPv6 CIDR such as 203.0.113.0/24")
+		case p.Addr().Is4In6():
+			v.add(fmt.Sprintf("sandbox.egress.deny_cidrs[%d]", i), "must not be an IPv4-mapped IPv6 prefix; write the IPv4 CIDR instead")
 		}
 	}
 }

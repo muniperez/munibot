@@ -322,6 +322,37 @@ func TestAllowlistSandboxGetsPrivateEgressNetwork(t *testing.T) {
 	}
 }
 
+func TestEgressProxyDeniesConfiguredCIDRs(t *testing.T) {
+	root := realDir(t)
+	e := newNetEngine()
+	eg := testEgress
+	eg.DenyCIDRs = []string{"203.0.113.7/24", "2001:db8:abcd::/48"}
+	m := newTestManager(t, e, Options{Instance: "i1", WorktreeRoot: root, Egress: eg})
+	if _, err := m.CreateSandbox(context.Background(), allowlistSpec(t, root)); err != nil {
+		t.Fatal(err)
+	}
+	cmd := e.proxyCreates()[0].Config.Cmd
+	i := slices.Index(cmd, "--deny")
+	if i < 0 {
+		t.Fatalf("proxy cmd = %v, want --deny", cmd)
+	}
+	for _, want := range []string{"203.0.113.0/24", "2001:db8:abcd::/48", "172.17.0.1"} {
+		if !slices.Contains(strings.Split(cmd[i+1], ","), want) {
+			t.Errorf("--deny %q lacks %q", cmd[i+1], want)
+		}
+	}
+}
+
+func TestEgressRejectsInvalidDenyCIDR(t *testing.T) {
+	eg := testEgress
+	for _, c := range []string{"not-a-cidr", "::ffff:10.0.0.0/104"} {
+		eg.DenyCIDRs = []string{c}
+		if _, err := NewManager(newNetEngine(), Options{Instance: "i1", Egress: eg}); err == nil {
+			t.Errorf("NewManager accepted deny CIDR %q", c)
+		}
+	}
+}
+
 func TestEgressProxyRecreateReattachesNetworks(t *testing.T) {
 	root := realDir(t)
 	e := newNetEngine()

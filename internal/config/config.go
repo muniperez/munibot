@@ -151,6 +151,9 @@ type Egress struct {
 	// It is recorded on each sandbox but not enforced by MuniBot; entries are
 	// host names, optionally "*." wildcards or ":port".
 	AllowedHosts []string `koanf:"allowed_hosts"`
+	// DenyCIDRs are extra IPv4 or IPv6 prefixes the egress proxy refuses,
+	// for internal networks that use globally routable addresses.
+	DenyCIDRs []string `koanf:"deny_cidrs"`
 }
 
 type Policy struct {
