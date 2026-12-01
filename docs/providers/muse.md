@@ -61,11 +61,12 @@ smoke test and billing/terms review.
 ## Configuration and local verification
 
 Create a worker only with an absolute executable path, a pinned version, and a
-non-secret credential reference. By default the process environment allowlist
-contains only `META_API_KEY`; the value itself is supplied by the operator's
-process/secret mechanism and is never part of worker arguments or requests.
-Stored browser credentials and their filesystem/keychain isolation have not
-been verified.
+non-secret credential reference. The probe's environment allowlist defaults to
+`META_API_KEY`; a session receives only the environment names explicitly
+allowed by its authorized `StartRequest`. The value itself is supplied by the
+operator's process/secret mechanism and is never part of worker arguments or
+requests. Stored browser credentials and their filesystem/keychain isolation
+have not been verified.
 
 The adapter runs its own `muse` sandbox with approvals disabled, but this is
 not a substitute for MuniBot's task sandbox or permission policy. Never expose
