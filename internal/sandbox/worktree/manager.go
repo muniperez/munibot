@@ -99,6 +99,9 @@ type record struct {
 	// Tainted is set when the worker-writable <wt>/.git pointer failed
 	// verification. Host git operations on a tainted worktree fail closed.
 	Tainted bool `json:"tainted,omitempty"`
+	// EvidencePending means the taint was recorded but its evidence has not
+	// been saved yet; the checkout must not be deleted until it is.
+	EvidencePending bool `json:"evidence_pending,omitempty"`
 }
 
 type recordWorktree struct {
@@ -780,11 +783,11 @@ func (m *Manager) gitWT(ctx context.Context, rec record, env []string, args ...s
 // are exactly the canonical pointer to the expected admin dir. On failure it
 // persists the taint and saves evidence under Root/evidence/<id>.
 func (m *Manager) verifyDotGit(rec record) error {
-	if rec.Tainted {
+	if rec.Tainted && !rec.EvidencePending {
 		return taintedErr()
 	}
 	data, reason := m.readDotGit(rec)
-	if reason == "" && m.canonicalDotGit(rec, data) {
+	if !rec.Tainted && reason == "" && m.canonicalDotGit(rec, data) {
 		return nil
 	}
 	if reason == "" {
@@ -848,6 +851,12 @@ func (m *Manager) readDotGit(rec record) (data []byte, reason string) {
 const maxDotGit = 4096
 
 func (m *Manager) recordTaint(rec record, reason string, content []byte) error {
+	// Persist the taint first so a failed evidence write still leaves the
+	// checkout permanently unusable.
+	rec.Tainted, rec.EvidencePending = true, true
+	if err := m.writeRecord(rec); err != nil {
+		return fmt.Errorf("record worktree taint: %w", err)
+	}
 	dir := filepath.Join(m.cfg.Root, "evidence", rec.ID)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return fmt.Errorf("save tamper evidence: %w", err)
@@ -866,7 +875,7 @@ func (m *Manager) recordTaint(rec record, reason string, content []byte) error {
 	if err := os.WriteFile(filepath.Join(dir, "dotgit.json"), b, 0o600); err != nil {
 		return fmt.Errorf("save tamper evidence: %w", err)
 	}
-	rec.Tainted = true
+	rec.EvidencePending = false
 	if err := m.writeRecord(rec); err != nil {
 		return fmt.Errorf("record worktree taint: %w", err)
 	}

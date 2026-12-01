@@ -519,10 +519,9 @@ func TestForceRemoveFreshlyTamperedCheckout(t *testing.T) {
 	if len(calls) == 0 {
 		t.Fatal("expected a mirror-side prune")
 	}
-	for _, c := range calls {
-		if c[0] != mirror || c[1] != "--git-dir="+mirror {
-			t.Fatalf("git ran outside the mirror: %v", c)
-		}
+	want := []string{mirror, "--git-dir=" + mirror, "worktree", "prune"}
+	if len(calls) != 1 || strings.Join(calls[0], "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("git calls = %v, want exactly %v", calls, want)
 	}
 	if _, err := f.m.readRecord(rec.ID); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("record should be gone: %v", err)
@@ -547,7 +546,23 @@ func TestRemoveKeepsRecordAndCheckoutWhenEvidenceFails(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(wt.Path, ".git")); err != nil {
 		t.Fatalf("checkout deleted despite missing evidence: %v", err)
 	}
-	if _, err := f.m.readRecord(rec.ID); err != nil {
-		t.Fatalf("record lost: %v", err)
+	got, err := f.m.readRecord(rec.ID)
+	if err != nil || !got.Tainted || !got.EvidencePending {
+		t.Fatalf("record = %+v, %v; want tainted with evidence pending", got, err)
+	}
+	// Restoring .git must not make the checkout usable again.
+	writeFile(t, filepath.Join(wt.Path, ".git"), "gitdir: "+f.m.adminDir(rec)+"\n")
+	if _, err := f.m.PreserveChanges(ctx, wt.Path); err == nil {
+		t.Fatal("checkout reusable after restore while evidence pending")
+	}
+	// Once evidence can be saved, removal proceeds.
+	if err := os.Remove(filepath.Join(f.m.cfg.Root, "evidence")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.RemoveWorktree(ctx, wt.Path, true); err != nil {
+		t.Fatalf("remove after evidence saved: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(f.m.cfg.Root, "evidence", rec.ID, "dotgit.json")); err != nil {
+		t.Fatalf("evidence missing: %v", err)
 	}
 }
