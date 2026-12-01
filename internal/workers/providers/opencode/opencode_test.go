@@ -26,7 +26,11 @@ const (
 )
 
 func TestCapabilitiesProbesVersionAndAuthenticationWithFakes(t *testing.T) {
-	launcher := newCommandLauncher(t, `{"providers":[{"id":"fixture-provider","type":"api","key":"synthetic-secret"}]}`)
+	auth, err := os.ReadFile("testdata/auth-list.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	launcher := newCommandLauncher(t, string(auth))
 	worker := newWorker(t, launcher, []string{testModel}, testVersion)
 
 	caps, err := worker.Capabilities(context.Background())
@@ -64,8 +68,8 @@ func TestCapabilitiesProbesVersionAndAuthenticationWithFakes(t *testing.T) {
 
 	got := launcher.recordedArgs()
 	want := [][]string{
-		{"acp"}, {"--version"}, {"auth", "list", "--format", "json"},
-		{"acp"}, {"--version"}, {"auth", "list", "--format", "json"},
+		{"acp"}, {"--version"}, {"auth", "list"},
+		{"acp"}, {"--version"}, {"auth", "list"},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("launched args = %q, want %q", got, want)
@@ -87,9 +91,9 @@ func TestAuthenticationProbeFailsClosed(t *testing.T) {
 		name string
 		auth string
 	}{
-		{name: "provider not authenticated", auth: `{"providers":[]}`},
-		{name: "malformed response", auth: `not json`},
-		{name: "only another provider", auth: `{"providers":[{"id":"another-provider","type":"api"}]}`},
+		{name: "provider not authenticated", auth: "No authenticated integrations\n"},
+		{name: "malformed response", auth: "not an auth list"},
+		{name: "only another provider", auth: "Another Provider api\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			launcher := newCommandLauncher(t, tc.auth)
@@ -107,7 +111,7 @@ func TestAuthenticationProbeFailsClosed(t *testing.T) {
 }
 
 func TestUnverifiedVersionCannotBeSelected(t *testing.T) {
-	launcher := newCommandLauncher(t, `{"providers":[{"id":"fixture-provider","type":"api"}]}`)
+	launcher := newCommandLauncher(t, "Fixture Provider api\n")
 	worker := newWorker(t, launcher, []string{testModel}, "different-version")
 
 	caps, err := worker.Capabilities(context.Background())
@@ -153,6 +157,26 @@ func TestExplicitModelsAreRequiredAndValidated(t *testing.T) {
 	}
 }
 
+func TestNewRequiresExplicitPerAccountDirectoriesAndEnvironment(t *testing.T) {
+	setAccountEnvironment(t)
+	base := Config{
+		Executable: "/synthetic/opencode", CredentialRef: testCredential, Models: []string{testModel},
+		HomeDir: testHomeDir, XDGDataHome: testDataDir, XDGConfigHome: testConfigDir,
+	}
+	if _, err := New(base); !errors.Is(err, workers.ErrConfigurationInvalid) {
+		t.Fatalf("New() without environment allowlist error = %v, want configuration_invalid", err)
+	}
+	base.EnvAllowlist = []string{"HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"}
+	if _, err := New(base); err != nil {
+		t.Fatalf("New() with isolated account paths error = %v", err)
+	}
+	base.XDGConfigHome = base.XDGDataHome
+	t.Setenv("XDG_CONFIG_HOME", base.XDGDataHome)
+	if _, err := New(base); !errors.Is(err, workers.ErrConfigurationInvalid) {
+		t.Fatalf("New() with reused data/config path error = %v, want configuration_invalid", err)
+	}
+}
+
 func TestConfigureModelRequiresPositiveACPConfirmation(t *testing.T) {
 	conn := &modelConfigFake{
 		response: acpsdk.SetSessionConfigOptionResponse{ConfigOptions: []acpsdk.SessionConfigOption{{
@@ -189,17 +213,21 @@ func TestMalformedAndOversizedVersionResponsesFailSafely(t *testing.T) {
 }
 
 func TestAuthParserOnlyAcceptsStructuredProviderIdentifiers(t *testing.T) {
+	auth, err := os.ReadFile("testdata/auth-list.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasConfiguredProviderAuth(auth, []string{"fixture-provider"}) {
+		t.Fatal("did not find provider in the plain-text auth-list fixture")
+	}
+	if hasConfiguredProviderAuth([]byte("Fixture Provider unknown\n"), []string{"fixture-provider"}) {
+		t.Fatal("accepted an unrecognized credential type")
+	}
 	if hasConfiguredProviderAuth([]byte(`{"provider":"fixture-provider"}`), []string{"fixture-provider"}) {
-		t.Fatal("accepted a provider label outside an auth-list record")
+		t.Fatal("accepted JSON instead of the plain-text auth-list format")
 	}
-	if hasConfiguredProviderAuth([]byte(`{"providers":{"fixture-provider":false}}`), []string{"fixture-provider"}) {
-		t.Fatal("accepted a false authentication state")
-	}
-	if !hasConfiguredProviderAuth([]byte(`{"providers":[{"id":"fixture-provider","type":"api","key":"ignored"}]}`), []string{"fixture-provider"}) {
-		t.Fatal("did not find authenticated provider in a JSON auth-list fixture")
-	}
-	if hasConfiguredProviderAuth([]byte(`{"providers":[{"id":"fixture-provider"}]} trailing`), []string{"fixture-provider"}) {
-		t.Fatal("accepted trailing non-JSON data")
+	if !hasConfiguredProviderAuth([]byte("\x1b[90mFixture Provider\x1b[0m \x1b[90mapi\x1b[0m\n"), []string{"fixture-provider"}) {
+		t.Fatal("did not parse ANSI-styled CLI output")
 	}
 }
 
@@ -213,10 +241,14 @@ func TestSmokeOpenCode(t *testing.T) {
 	version := os.Getenv("MUNIBOT_OPENCODE_VERSION")
 	testedRange := os.Getenv("MUNIBOT_OPENCODE_TESTED_RANGE")
 	verifiedAt, err := time.Parse(time.RFC3339, os.Getenv("MUNIBOT_OPENCODE_VERIFIED_AT"))
-	if executable == "" || model == "" || credentialRef == "" || version == "" || testedRange == "" || err != nil {
-		t.Fatal("smoke requires MUNIBOT_OPENCODE_EXECUTABLE, MODEL, CREDENTIAL_REF, VERSION, TESTED_RANGE and RFC3339 VERIFIED_AT")
+	homeDir := os.Getenv("MUNIBOT_OPENCODE_HOME")
+	dataHome := os.Getenv("MUNIBOT_OPENCODE_XDG_DATA_HOME")
+	configHome := os.Getenv("MUNIBOT_OPENCODE_XDG_CONFIG_HOME")
+	if executable == "" || model == "" || credentialRef == "" || version == "" || testedRange == "" ||
+		homeDir == "" || dataHome == "" || configHome == "" || err != nil {
+		t.Fatal("smoke requires executable, model, credential ref, version, tested range, RFC3339 verification date, and account-isolated HOME/XDG directories")
 	}
-	var env []string
+	env := []string{"HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"}
 	for _, name := range strings.Split(os.Getenv("MUNIBOT_OPENCODE_ENV_ALLOWLIST"), ",") {
 		if name = strings.TrimSpace(name); name != "" {
 			env = append(env, name)
@@ -224,6 +256,7 @@ func TestSmokeOpenCode(t *testing.T) {
 	}
 	worker, err := New(Config{
 		Executable: executable, CredentialRef: credentialRef, Models: []string{model}, EnvAllowlist: env,
+		HomeDir: homeDir, XDGDataHome: dataHome, XDGConfigHome: configHome,
 		Verification: acp.Verification{CLIVersions: []string{version}, TestedRange: testedRange, At: verifiedAt},
 	})
 	if err != nil {
@@ -245,9 +278,11 @@ func TestSmokeOpenCode(t *testing.T) {
 
 func newWorker(t *testing.T, launcher *commandLauncher, models []string, verifiedVersion string) *acp.Worker {
 	t.Helper()
+	setAccountEnvironment(t)
 	worker, err := New(Config{
 		Executable: "/synthetic/opencode", CredentialRef: testCredential,
-		Launcher: launcher, Models: models,
+		Launcher: launcher, Models: models, EnvAllowlist: []string{"HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"},
+		HomeDir: testHomeDir, XDGDataHome: testDataDir, XDGConfigHome: testConfigDir,
 		Verification: acp.Verification{
 			CLIVersions: []string{verifiedVersion}, TestedRange: verifiedVersion,
 			At: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
@@ -257,6 +292,19 @@ func newWorker(t *testing.T, launcher *commandLauncher, models []string, verifie
 		t.Fatal(err)
 	}
 	return worker
+}
+
+const (
+	testHomeDir   = "/fixture/opencode/account/home"
+	testDataDir   = "/fixture/opencode/account/data"
+	testConfigDir = "/fixture/opencode/account/config"
+)
+
+func setAccountEnvironment(t *testing.T) {
+	t.Helper()
+	t.Setenv("HOME", testHomeDir)
+	t.Setenv("XDG_DATA_HOME", testDataDir)
+	t.Setenv("XDG_CONFIG_HOME", testConfigDir)
 }
 
 type modelConfigFake struct {
@@ -292,7 +340,7 @@ func (l *commandLauncher) Start(ctx context.Context, req workers.LaunchRequest) 
 		return l.peer.Start(ctx, req)
 	case slices.Equal(req.Args, []string{"--version"}):
 		return newFixtureProcess(testVersion+"\n", ""), nil
-	case slices.Equal(req.Args, []string{"auth", "list", "--format", "json"}):
+	case slices.Equal(req.Args, []string{"auth", "list"}):
 		return newFixtureProcess(l.auth, ""), nil
 	default:
 		l.t.Fatalf("unexpected process arguments: %q", req.Args)

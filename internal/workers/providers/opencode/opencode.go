@@ -3,16 +3,17 @@
 package opencode
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	acpsdk "github.com/coder/acp-go-sdk"
 
@@ -36,6 +37,9 @@ type Config struct {
 	CredentialRef workers.CredentialRef
 	Launcher      workers.Launcher
 	EnvAllowlist  []string
+	HomeDir       string
+	XDGDataHome   string
+	XDGConfigHome string
 	Models        []string
 
 	// Verification must describe an exact CLI release that passed live
@@ -63,8 +67,8 @@ func New(cfg Config) (*acp.Worker, error) {
 		return nil, fail(err.Error())
 	}
 	env := slices.Clone(cfg.EnvAllowlist)
-	if len(env) == 0 {
-		env = []string{"HOME"}
+	if err := validateAccountEnvironment(cfg, env); err != nil {
+		return nil, fail(err.Error())
 	}
 	cfg.EnvAllowlist = env
 
@@ -128,7 +132,7 @@ func probe(ctx context.Context, cfg Config, providers []string, input acp.ProbeI
 		return acp.ProbeResult{}, providerError(workers.ErrAuthenticationRejected, "the requested OpenCode account does not match configuration", nil)
 	}
 
-	versionOutput, err := runProbeCommand(ctx, cfg, "--version")
+	versionOutput, _, err := runProbeCommand(ctx, cfg, "--version")
 	if err != nil {
 		return acp.ProbeResult{}, classifyProbeError(err, "OpenCode version probe failed", workers.ErrProviderUnavailable)
 	}
@@ -137,10 +141,12 @@ func probe(ctx context.Context, cfg Config, providers []string, input acp.ProbeI
 		return acp.ProbeResult{}, providerError(workers.ErrOutputProtocolInvalid, "OpenCode returned an invalid version response", nil)
 	}
 
-	authOutput, err := runProbeCommand(ctx, cfg, "auth", "list", "--format", "json")
+	authOutput, authStderr, err := runProbeCommand(ctx, cfg, "auth", "list")
 	if err != nil {
 		return acp.ProbeResult{}, classifyProbeError(err, "OpenCode authentication probe failed", workers.ErrAuthenticationRequired)
 	}
+	authOutput = append(authOutput, '\n')
+	authOutput = append(authOutput, authStderr...)
 	if !hasConfiguredProviderAuth(authOutput, providers) {
 		return acp.ProbeResult{}, providerError(workers.ErrAuthenticationRequired, "OpenCode has no positively verified credentials for every configured model provider", nil)
 	}
@@ -151,7 +157,37 @@ func probe(ctx context.Context, cfg Config, providers []string, input acp.ProbeI
 	}, nil
 }
 
-func runProbeCommand(parent context.Context, cfg Config, args ...string) ([]byte, error) {
+func validateAccountEnvironment(cfg Config, allowlist []string) error {
+	values := []struct {
+		name string
+		path string
+	}{
+		{name: "HOME", path: cfg.HomeDir},
+		{name: "XDG_DATA_HOME", path: cfg.XDGDataHome},
+		{name: "XDG_CONFIG_HOME", path: cfg.XDGConfigHome},
+	}
+	seen := make(map[string]bool, len(values))
+	for _, value := range values {
+		if !filepath.IsAbs(value.path) || strings.TrimSpace(value.path) != value.path {
+			return errors.New("OpenCode requires absolute, explicit HOME, XDG_DATA_HOME, and XDG_CONFIG_HOME paths")
+		}
+		if !slices.Contains(allowlist, value.name) {
+			return errors.New("OpenCode environment allowlist must include HOME, XDG_DATA_HOME, and XDG_CONFIG_HOME")
+		}
+		actual, ok := os.LookupEnv(value.name)
+		if !ok || filepath.Clean(actual) != filepath.Clean(value.path) {
+			return errors.New("configured OpenCode account paths must match the daemon environment")
+		}
+		clean := filepath.Clean(value.path)
+		if seen[clean] {
+			return errors.New("OpenCode account paths must be distinct")
+		}
+		seen[clean] = true
+	}
+	return nil
+}
+
+func runProbeCommand(parent context.Context, cfg Config, args ...string) ([]byte, []byte, error) {
 	ctx, cancel := context.WithTimeout(parent, probeTimeout)
 	defer cancel()
 	launcher := cfg.Launcher
@@ -167,7 +203,7 @@ func runProbeCommand(parent context.Context, cfg Config, args ...string) ([]byte
 		EnvAllowlist: cfg.EnvAllowlist,
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	stdout, stderr := proc.Stdout(), proc.Stderr()
 	_ = proc.Stdin().Close()
@@ -184,25 +220,26 @@ func runProbeCommand(parent context.Context, cfg Config, args ...string) ([]byte
 		return ch
 	}
 	outCh, errCh := read(stdout), read(stderr)
-	var out []byte
+	var out, errOut []byte
 	for remaining := 2; remaining > 0; remaining-- {
 		select {
 		case result := <-outCh:
 			if result.err != nil || len(result.data) > maxProbeOutput {
 				stopProbeProcess(proc, stdout, stderr)
-				return nil, errors.New("probe output was unreadable or exceeded its limit")
+				return nil, nil, errors.New("probe output was unreadable or exceeded its limit")
 			}
 			out = result.data
 			outCh = nil
 		case result := <-errCh:
 			if result.err != nil || len(result.data) > maxProbeOutput {
 				stopProbeProcess(proc, stdout, stderr)
-				return nil, errors.New("probe output was unreadable or exceeded its limit")
+				return nil, nil, errors.New("probe output was unreadable or exceeded its limit")
 			}
+			errOut = result.data
 			errCh = nil
 		case <-ctx.Done():
 			stopProbeProcess(proc, stdout, stderr)
-			return nil, ctx.Err()
+			return nil, nil, ctx.Err()
 		}
 	}
 	wait := make(chan error, 1)
@@ -210,7 +247,7 @@ func runProbeCommand(parent context.Context, cfg Config, args ...string) ([]byte
 	select {
 	case err := <-wait:
 		if err != nil {
-			return nil, errors.New("probe command exited unsuccessfully")
+			return nil, nil, errors.New("probe command exited unsuccessfully")
 		}
 	case <-ctx.Done():
 		_ = proc.Kill()
@@ -222,9 +259,9 @@ func runProbeCommand(parent context.Context, cfg Config, args ...string) ([]byte
 		case <-wait:
 		case <-timer.C:
 		}
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	}
-	return out, nil
+	return out, errOut, nil
 }
 
 func stopProbeProcess(proc workers.Process, stdout, stderr io.Closer) {
@@ -257,52 +294,36 @@ func parseVersion(out []byte) (string, bool) {
 	return version, true
 }
 
-// hasConfiguredProviderAuth reads only provider identifiers from the CLI's
-// auth-list JSON. It never retains or returns credential values.
+// hasConfiguredProviderAuth accepts the plain-text rows printed by
+// `opencode auth list`; it never retains or returns credential values.
 func hasConfiguredProviderAuth(raw []byte, providers []string) bool {
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	var value any
-	if decoder.Decode(&value) != nil {
+	if !utf8.Valid(raw) {
 		return false
 	}
-	var trailing any
-	if decoder.Decode(&trailing) != io.EOF {
+	text, ok := stripANSI(string(raw))
+	if !ok {
 		return false
 	}
 	found := make(map[string]bool, len(providers))
-	wanted := make(map[string]bool, len(providers))
-	for _, provider := range providers {
-		wanted[provider] = true
-	}
-	var visit func(any, string, bool)
-	visit = func(node any, key string, inAuthList bool) {
-		switch item := node.(type) {
-		case map[string]any:
-			for childKey, child := range item {
-				if wanted[childKey] && authenticatedEntry(child) {
-					found[childKey] = true
-				}
-				if inAuthList && (childKey == "id" || childKey == "provider" || childKey == "providerId" || childKey == "providerID") {
-					if id, ok := child.(string); ok && wanted[id] {
-						found[id] = true
-					}
-				}
-				list := inAuthList || childKey == "providers" || childKey == "credentials" || childKey == "auth"
-				visit(child, childKey, list)
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		line = strings.TrimSpace(line)
+		line = strings.TrimLeft(line, "│┃◇◆●• ")
+		fields := strings.Fields(line)
+		for i := 1; i < len(fields); i++ {
+			name := normalizeProviderName(strings.Join(fields[:i], " "))
+			source := fields[i]
+			if !validAuthSource(source) {
+				continue
 			}
-		case []any:
-			for _, child := range item {
-				visit(child, key, true)
-			}
-		case string:
-			if inAuthList && key == "" && wanted[item] {
-				found[item] = true
+			for _, provider := range providers {
+				if name == normalizeProviderName(provider) {
+					found[provider] = true
+				}
 			}
 		}
 	}
-	visit(value, "", false)
-	for provider := range wanted {
+	for _, provider := range providers {
 		if !found[provider] {
 			return false
 		}
@@ -310,19 +331,57 @@ func hasConfiguredProviderAuth(raw []byte, providers []string) bool {
 	return true
 }
 
-func authenticatedEntry(value any) bool {
-	switch item := value.(type) {
-	case map[string]any:
-		return len(item) > 0
-	case []any:
-		return len(item) > 0
-	case string:
-		return strings.TrimSpace(item) != ""
-	case bool:
-		return item
-	default:
+func stripANSI(text string) (string, bool) {
+	var out strings.Builder
+	for i := 0; i < len(text); {
+		if text[i] == 0x1b {
+			if i+2 >= len(text) || text[i+1] != '[' {
+				return "", false
+			}
+			j := i + 2
+			for j < len(text) && ((text[j] >= '0' && text[j] <= '9') || text[j] == ';') {
+				j++
+			}
+			if j >= len(text) || text[j] != 'm' {
+				return "", false
+			}
+			i = j + 1
+			continue
+		}
+		if text[i] < 0x20 && text[i] != '\n' && text[i] != '\r' && text[i] != '\t' {
+			return "", false
+		}
+		out.WriteByte(text[i])
+		i++
+	}
+	return out.String(), true
+}
+
+func normalizeProviderName(name string) string {
+	var normalized strings.Builder
+	for _, r := range strings.ToLower(name) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			normalized.WriteRune(r)
+		}
+	}
+	return normalized.String()
+}
+
+func validAuthSource(source string) bool {
+	switch source {
+	case "api", "oauth", "wellknown":
+		return true
+	}
+	if source == "" || source[0] < 'A' || source[0] > 'Z' {
 		return false
 	}
+	for i := 1; i < len(source); i++ {
+		if (source[i] < 'A' || source[i] > 'Z') &&
+			(source[i] < '0' || source[i] > '9') && source[i] != '_' {
+			return false
+		}
+	}
+	return true
 }
 
 type modelConfigurator interface {
