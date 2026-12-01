@@ -254,7 +254,7 @@ func TestAuditOnUnavailableAndEmptyAction(t *testing.T) {
 	if len(evs) != 2 {
 		t.Fatalf("want 2 events, got %+v", evs)
 	}
-	if evs[0].Action != auth.AuditInvalidRequest || evs[0].ReasonCode != auth.ReasonInvalidRequest {
+	if evs[0].Action != auth.AuditInvalidRequest || evs[0].ReasonCode != auth.ReasonUnknownAction {
 		t.Errorf("empty action event: %+v", evs[0])
 	}
 	if evs[1].ReasonCode != auth.ReasonUnavailable || evs[1].Decision != domain.DecisionDeny {
