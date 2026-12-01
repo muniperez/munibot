@@ -64,6 +64,9 @@ exec with stdio attached (no shell, no TTY). Build the engine with
   name as an alias. Before the sandbox starts, the manager verifies the
   network and the proxy's attachments, then runs a short-lived probe
   container on the sandbox network that must resolve the alias and connect.
+  A probe left by a crash or failed removal (labeled `io.munibot.egress-probe`)
+  is removed by `ReclaimLeftovers`, which recovery calls on every pass, and
+  before orphaned egress networks are pruned.
   The proxy runs as `65534:65534` with a read-only root, all capabilities
   dropped, and memory/PID/CPU limits. It is labeled `io.munibot.egress-proxy`
   (not `io.munibot.managed`), so reconciliation never lists or removes it,
@@ -92,7 +95,9 @@ exec with stdio attached (no shell, no TTY). Build the engine with
   empty allowlist denies all egress.
 - `io.munibot.*` labels (instance, workspace, job, subtask, run) used by
   `ListSandboxes` for orphan reconciliation. Lifecycle calls refuse
-  containers that lack this instance's labels.
+  containers that lack this instance's labels. A chat turn's sandbox has no
+  job: it carries `io.munibot.owner-kind=chat` and a run label, mounts no
+  repository, and gets a private tmpfs as its working directory.
 
 ## Mount sources
 

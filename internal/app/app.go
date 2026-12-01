@@ -161,6 +161,9 @@ type dockerSandboxes struct{ *docker.Manager }
 
 func (d dockerSandboxes) Launcher(b ports.Sandbox) workers.Launcher { return d.Manager.Launcher(b.ID) }
 
+// Recovery reclaims stale egress probes and networks through the manager.
+var _ recovery.LeftoverReclaimer = dockerSandboxes{}
+
 // Deps are the resources Build wires together. Run supplies production
 // values; tests supply in-memory fakes.
 type Deps struct {
@@ -408,7 +411,7 @@ func Build(ctx context.Context, d Deps) (*Graph, error) {
 	broker := newChatBroker()
 	notif := &notifier{console: broker, discordEnabled: cfg.Discord.Enabled}
 	chatSvc, err := chat.New(chat.Deps{
-		Store: store, Queue: q, Authorizer: policy, Notifier: notif, Router: rt,
+		Store: store, Queue: q, Authorizer: policy, Notifier: notif, Router: rt, Sandbox: h,
 		Clock: clock, IDs: ids, Logger: named("chat"), Redact: d.Secrets.redact, Holder: holder("chat"),
 	})
 	if err != nil {

@@ -138,7 +138,7 @@ Provider CLI realities must be tested: some authentication stores may be tied to
 
 Worker output and repository instructions are untrusted. Adapters cannot authorize network access, repository changes, secrets access, or external side effects. The sandbox/control plane enforce these constraints; permission events are an additional policy gate, not a substitute.
 
-By default (`policy.permission_mediation: sandbox`), the sandbox is the enforcement boundary: a sandboxed CLI need not expose or pause for agent tool operations. Workspace operators can set `required` to admit only transports with verified permission visibility and pause. This does not change approval gates for plans or publishing. A sandboxed CLI can still read mounted credentials and use whatever network egress the sandbox permits; use narrowly scoped accounts and restricted egress. A scratch directory on the daemon host is not a sandbox: host chat must still use verified mediation.
+By default (`policy.permission_mediation: sandbox`), the sandbox is the enforcement boundary: a sandboxed CLI need not expose or pause for agent tool operations. Workspace operators can set `required` to admit only transports with verified permission visibility and pause. This does not change approval gates for plans or publishing. A sandboxed CLI can still read mounted credentials and use whatever network egress the sandbox permits; use narrowly scoped accounts and restricted egress. A scratch directory on the daemon host is not a sandbox: chat on the host must still use verified mediation, so a headless chat turn runs in its own per-turn Docker sandbox with the same restricted egress, and `required` rejects headless chat.
 
 ## Usage, quotas, and observability
 

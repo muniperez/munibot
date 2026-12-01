@@ -65,6 +65,14 @@ type Sandboxes interface {
 	ListSandboxes(ctx context.Context) ([]ports.Sandbox, error)
 }
 
+// LeftoverReclaimer is optionally implemented by Sandboxes to remove
+// unattributed helper resources of the sandbox manager, such as stale
+// egress readiness probes and the networks they pin. Each pass calls it
+// after attributed sandboxes are reconciled.
+type LeftoverReclaimer interface {
+	ReclaimLeftovers(ctx context.Context) error
+}
+
 // Worktrees lists and removes attributed worktrees, including pending
 // checkouts whose creation intent was recorded.
 type Worktrees interface {
@@ -274,6 +282,11 @@ func (r *Recoverer) Pass(ctx context.Context, startup bool) (Report, error) {
 		errs = append(errs, fmt.Errorf("list sandboxes: %w", err))
 	} else {
 		errs = append(errs, p.sandboxes(ctx, boxes))
+		if rc, ok := r.Sandboxes.(LeftoverReclaimer); ok {
+			if err := rc.ReclaimLeftovers(ctx); err != nil {
+				errs = append(errs, fmt.Errorf("reclaim sandbox leftovers: %w", err))
+			}
+		}
 		// Re-list: sandboxes removed above no longer pin their worktrees.
 		if boxes, err := r.Sandboxes.ListSandboxes(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("list sandboxes: %w", err))

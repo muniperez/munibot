@@ -236,7 +236,7 @@ func (s *service) execute(ctx context.Context, msg domain.ChatMessage, lease dom
 		}
 	}()
 
-	res, fail := s.session(ctx, target, msg, runID, prompt)
+	res, fail := s.session(ctx, target, msg, run, prompt)
 
 	if res.uncertain {
 		// Keep the run non-terminal so recovery finds it, and keep the slot.
@@ -309,7 +309,13 @@ func (s *service) heartbeat(ctx context.Context, cancel context.CancelFunc, leas
 }
 
 // session starts the worker and drains its events through the terminal one.
-func (s *service) session(ctx context.Context, t Target, msg domain.ChatMessage, runID domain.RunID, prompt string) (sessionResult, failure) {
+//
+// A route bound to an isolated launcher (Target.Sandboxed) runs as is. An
+// ACP route runs on the host only with permission mediation. Any other
+// (headless) route runs in a per-turn sandbox, unless the workspace policy
+// requires mediation, which a headless CLI cannot provide.
+func (s *service) session(ctx context.Context, t Target, msg domain.ChatMessage, run domain.Run, prompt string) (res sessionResult, fail failure) {
+	runID := run.ID
 	req := t.Request
 	req.WorkspaceID = workers.WorkspaceID(msg.WorkspaceID.String())
 	req.TaskID = workers.TaskID(msg.ID.String())
@@ -319,19 +325,50 @@ func (s *service) session(ctx context.Context, t Target, msg domain.ChatMessage,
 	req.AcceptanceCriteria = nil
 	req.Policy.Role = workers.RoleManager
 	req.Policy.ApprovalMode = workers.ApprovalNone
-	if !t.Sandboxed {
-		if req.Transport != workers.ACP {
-			return sessionResult{run: domain.RunFailed}, failure{
-				category: string(workers.ErrCapabilityUnsupported), public: "headless chat requires a Docker sandbox",
-			}
-		}
-		req.Policy.RequirePermissionMediation = true
-	}
 	if req.Limits.SessionTimeout <= 0 {
 		req.Limits.SessionTimeout = s.TurnTimeout
 	}
+	var start func(context.Context, workers.StartRequest) (workers.Session, error)
+	if t.Worker != nil {
+		start = t.Worker.Start
+	}
+	switch {
+	case t.Sandboxed:
+	case req.Transport == workers.ACP:
+		req.Policy.RequirePermissionMediation = true
+	case req.Policy.RequirePermissionMediation:
+		return sessionResult{run: domain.RunFailed}, failure{
+			category: string(workers.ErrCapabilityUnsupported), public: "the workspace policy requires permission mediation, which headless chat cannot provide",
+		}
+	case s.Sandbox == nil:
+		return sessionResult{run: domain.RunFailed}, failure{
+			category: string(workers.ErrCapabilityUnsupported), public: "headless chat requires a Docker sandbox",
+		}
+	default:
+		start = func(ctx context.Context, req workers.StartRequest) (workers.Session, error) {
+			return s.Sandbox.StartChat(ctx, run, req)
+		}
+		// The sandbox is released after the session closes, whatever the
+		// outcome. A confirmed release proves every process of the session
+		// is gone, which settles any cleanup uncertainty the adapter
+		// reported; the session's own outcome and failure are kept. An
+		// unconfirmed release keeps the run for recovery.
+		defer func() {
+			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.SandboxCleanupTimeout)
+			defer cancel()
+			if err := s.Sandbox.ReleaseChat(cctx, run); err != nil {
+				res.uncertain = true
+				s.Logger.Warn("release chat sandbox", "run_id", runID, "error", err)
+				return
+			}
+			res.uncertain = false
+		}()
+	}
 
-	sess, err := t.Worker.Start(ctx, req)
+	if start == nil {
+		return sessionResult{run: domain.RunFailed}, failure{category: string(workers.ErrCapabilityUnsupported), public: "no worker is available for chat"}
+	}
+	sess, err := start(ctx, req)
 	if err != nil {
 		return sessionResult{run: domain.RunFailed}, classify(err)
 	}

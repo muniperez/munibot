@@ -443,3 +443,35 @@ func TestWorkStore(t *testing.T) {
 		}
 	})
 }
+
+// A jobless chat run is finished under its owner's conversation lease
+// (orchestrator/chat); a lease for another owner or a stale token is
+// refused.
+func TestChatRunUpdateAcceptsConversationFence(t *testing.T) {
+	e := newWorkEnv(t)
+	r := domain.Run{ID: genID[domain.RunID](), Ownership: e.own, Kind: domain.RunChat, Attempt: 1, Version: 1,
+		Selected: domain.WorkerRoute{Provider: "fake"}, Status: domain.RunRunning, StartedAt: e.now}
+	e.must(e.s.CreateRun(e.ctx, r))
+	fin := r
+	fin.Status, fin.Version, fin.FinishedAt = domain.RunSucceeded, 2, e.now
+
+	other := e.lease(domain.LeaseKey{WorkspaceID: e.own.WorkspaceID, Kind: "chat", ID: genID[domain.UserID]().String()}, 1, time.Minute)
+	e.wantKind(e.s.UpdateRun(e.ctx, fin, 1, other), domain.ErrConflict, "")
+	chat := e.lease(domain.LeaseKey{WorkspaceID: e.own.WorkspaceID, Kind: "chat", ID: e.own.OwnerID.String()}, 3, time.Minute)
+	stale := chat
+	stale.Token--
+	e.wantKind(e.s.UpdateRun(e.ctx, fin, 1, stale), domain.ErrConflict, "")
+	e.must(e.s.UpdateRun(e.ctx, fin, 1, chat))
+	if got, err := e.s.GetRun(e.ctx, e.own.WorkspaceID, r.ID); err != nil || got.Status != domain.RunSucceeded {
+		t.Fatalf("run = %+v %v", got, err)
+	}
+
+	// A job's run is not writable under a conversation lease.
+	p := e.project(7)
+	j := e.job(p, e.request(p, "chat-fence", 1))
+	wr := domain.Run{ID: genID[domain.RunID](), Ownership: e.own, JobID: j.ID, Kind: domain.RunPlanner, Attempt: 1, Version: 1, Status: domain.RunRunning}
+	e.must(e.s.CreateRun(e.ctx, wr))
+	wfin := wr
+	wfin.Status, wfin.Version = domain.RunFailed, 2
+	e.wantKind(e.s.UpdateRun(e.ctx, wfin, 1, chat), domain.ErrConflict, "")
+}

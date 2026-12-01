@@ -154,6 +154,8 @@ type Hosts struct {
 	// launches tracks in-process sandbox creations per job, so
 	// ConfirmStopped never confirms while one could still appear.
 	launches map[jobKey]*launchCount
+	// chatLaunches counts in-process chat sandbox creations per chat run.
+	chatLaunches map[domain.RunID]int
 }
 
 type jobKey struct {
@@ -245,7 +247,7 @@ func New(d Dependencies, o Options) (*Hosts, error) {
 	if o.LeaseTTL < 0 || o.StopGrace < 0 || o.CapacityRetry < 0 || o.CleanupTimeout < 0 || o.LaunchTimeout < 0 {
 		return nil, invalid("host durations cannot be negative")
 	}
-	return &Hosts{d: d, o: o, boot: d.Clock.Now(), launches: map[jobKey]*launchCount{}}, nil
+	return &Hosts{d: d, o: o, boot: d.Clock.Now(), launches: map[jobKey]*launchCount{}, chatLaunches: map[domain.RunID]int{}}, nil
 }
 
 func precondition(code, msg string) error {

@@ -436,6 +436,61 @@ func TestChatRunNeedsHostStopConfirmation(t *testing.T) {
 	}
 }
 
+func TestOrphanedChatSandboxIsReclaimed(t *testing.T) {
+	f := setup(t)
+	f.deps.Sessions = stopper{}
+	chatBox := func(run domain.RunID) ports.ResourceOwner {
+		return ports.ResourceOwner{WorkspaceID: f.owner.WorkspaceID, RunID: run}
+	}
+	// An open chat run whose turn crashed: its sandbox is stopped and the run
+	// abandoned, then the sandbox is removed without evidence retention.
+	open := domain.Run{ID: ports.NewID[domain.RunID](f.ids), Ownership: f.owner, Kind: domain.RunChat, Attempt: 1, Version: 1, Status: domain.RunRunning}
+	must(t, f.store.CreateRun(f.ctx, open))
+	f.reserve(open.ID)
+	f.boxes.add("open", chatBox(open.ID))
+	// A chat sandbox whose run record does not exist is an orphan.
+	f.boxes.add("unrecorded", chatBox(ports.NewID[domain.RunID](f.ids)))
+
+	rep := f.pass(true)
+	if rep.RunsAbandoned != 1 || !f.slotFree() {
+		t.Fatalf("report: %+v", rep)
+	}
+	if got := f.boxes.removed; !slices.Contains(got, "open") || !slices.Contains(got, "unrecorded") || len(f.boxes.boxes) != 0 {
+		t.Fatalf("removed = %v, left = %v", got, f.boxes.boxes)
+	}
+}
+
+type reclaimingSandboxes struct {
+	*fakeSandboxes
+	calls int
+}
+
+func (r *reclaimingSandboxes) ReclaimLeftovers(context.Context) error { r.calls++; return nil }
+
+func TestPassReclaimsSandboxLeftovers(t *testing.T) {
+	f := setup(t)
+	rs := &reclaimingSandboxes{fakeSandboxes: f.boxes}
+	f.deps.Sandboxes = rs
+	f.pass(false)
+	if rs.calls != 1 {
+		t.Fatalf("ReclaimLeftovers calls = %d", rs.calls)
+	}
+}
+
+func TestLiveChatSandboxIsKept(t *testing.T) {
+	f := setup(t)
+	f.deps.Sessions = stopper{}
+	run := domain.Run{ID: ports.NewID[domain.RunID](f.ids), Ownership: f.owner, Kind: domain.RunChat, Attempt: 1, Version: 1, Status: domain.RunRunning}
+	must(t, f.store.CreateRun(f.ctx, run))
+	_, err := f.store.AcquireLease(f.ctx, domain.LeaseKey{WorkspaceID: f.owner.WorkspaceID, Kind: "chat", ID: f.owner.OwnerID.String()},
+		f.owner.OwnerID, "daemon", time.Minute)
+	must(t, err)
+	f.boxes.add("live", ports.ResourceOwner{WorkspaceID: f.owner.WorkspaceID, RunID: run.ID})
+	if rep := f.pass(true); rep.RunsActive != 1 || len(f.boxes.removed) != 0 || !f.boxes.running["live"] {
+		t.Fatalf("report: %+v, removed %v", rep, f.boxes.removed)
+	}
+}
+
 func TestChatRunWithLiveTurnIsActive(t *testing.T) {
 	f := setup(t)
 	f.deps.Sessions = stopper{}

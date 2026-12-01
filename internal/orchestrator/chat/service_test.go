@@ -587,3 +587,150 @@ func TestSecretsAreRedactedBeforePersistence(t *testing.T) {
 		}
 	}
 }
+
+// fakeSandbox stands in for the hosts' chat sandbox.
+type fakeSandbox struct {
+	worker     workers.Worker
+	started    []domain.Run
+	reqs       []workers.StartRequest
+	released   []domain.RunID
+	releaseErr error
+}
+
+func (s *fakeSandbox) StartChat(ctx context.Context, run domain.Run, req workers.StartRequest) (workers.Session, error) {
+	s.started, s.reqs = append(s.started, run), append(s.reqs, req)
+	return s.worker.Start(ctx, req)
+}
+
+func (s *fakeSandbox) ReleaseChat(_ context.Context, run domain.Run) error {
+	s.released = append(s.released, run.ID)
+	return s.releaseErr
+}
+
+// headless routes the fixture's chat to a headless provider that is not
+// bound to an isolated launcher, served through a fake sandbox host.
+func (f *fixture) headless(script []workers.Event, requireMediation bool) *fakeSandbox {
+	f.t.Helper()
+	sb := &fakeSandbox{worker: fake.New(fake.Options{Script: script})}
+	f.router.target.Sandboxed = false
+	f.router.target.Worker = nil // a host launch would panic
+	f.router.target.Request.Policy.RequirePermissionMediation = requireMediation
+	svc, err := chat.New(chat.Deps{
+		Store: f.store, Queue: f.store, Authorizer: f.authz, Notifier: f.notifier,
+		Router: f.router, Sandbox: sb, Clock: portstest.NewClock(t0), IDs: f.ids, LeaseHeartbeat: time.Hour,
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.svc = svc
+	return sb
+}
+
+func TestHeadlessChatRunsInSandboxUnderDefaultPolicy(t *testing.T) {
+	f := newFixture(t, nil)
+	sb := f.headless(reply("from the sandbox"), false)
+	if _, err := f.svc.Submit(f.ctx, f.submission("m1", "hello")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.drain(); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.notifier.Chats) != 1 || f.notifier.Chats[0].Message.Content != "from the sandbox" {
+		t.Fatalf("replies = %+v", f.notifier.Chats)
+	}
+	if len(sb.started) != 1 || len(sb.released) != 1 || sb.released[0] != sb.started[0].ID {
+		t.Fatalf("started %d, released %v", len(sb.started), sb.released)
+	}
+	run := sb.started[0]
+	if run.Kind != domain.RunChat || !run.JobID.IsZero() || run.Selected != f.router.target.Route {
+		t.Fatalf("sandboxed run = %+v", run)
+	}
+	if sb.reqs[0].Policy.RequirePermissionMediation || sb.reqs[0].Policy.Role != workers.RoleManager {
+		t.Fatalf("sandboxed request policy = %+v", sb.reqs[0].Policy)
+	}
+	stored, err := f.store.GetRun(f.ctx, f.ws, run.ID)
+	if err != nil || stored.Status != domain.RunSucceeded {
+		t.Fatalf("run = %+v, %v", stored, err)
+	}
+	ok, err := f.store.ReserveSlot(f.ctx, ports.SlotRequest{
+		Pool: ports.PoolChat, WorkspaceID: f.ws, Provider: "fake", AccountRef: "acct", Holder: ports.NewID[domain.RunID](f.ids),
+	}, ports.SlotLimits{Global: 1, Workspace: 1, Provider: 1, Account: 1})
+	if err != nil || !ok {
+		t.Fatalf("chat slot not released: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestHeadlessChatRejectedWhenMediationRequired(t *testing.T) {
+	f := newFixture(t, nil)
+	sb := f.headless(reply("must not run"), true)
+	if _, err := f.svc.Submit(f.ctx, f.submission("m1", "hello")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.drain(); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.notifier.Chats) != 1 || f.notifier.Chats[0].Message.Status != domain.ChatFailed {
+		t.Fatalf("replies = %+v, want one failed turn", f.notifier.Chats)
+	}
+	if len(sb.started) != 0 {
+		t.Fatal("required mediation must not launch a headless sandbox")
+	}
+}
+
+func TestUnconfirmedChatSandboxReleaseHoldsRun(t *testing.T) {
+	f := newFixture(t, nil)
+	sb := f.headless(reply("answered"), false)
+	sb.releaseErr = errors.New("docker unavailable")
+	if _, err := f.svc.Submit(f.ctx, f.submission("m1", "hello")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.drain(); err != nil {
+		t.Fatal(err)
+	}
+	if f.notifier.Chats[0].Message.Status != domain.ChatFailed {
+		t.Fatal("turn with unconfirmed cleanup should fail visibly")
+	}
+	runs, _ := f.store.Recovery().ScanActiveRuns(f.ctx, domain.RunID{}, 10)
+	if len(runs) != 1 || runs[0].ID != sb.started[0].ID {
+		t.Fatalf("run must stay open for recovery: %+v", runs)
+	}
+}
+
+func TestConfirmedChatSandboxReleaseSettlesCleanupUncertainty(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		outcome workers.Outcome
+		run     domain.RunStatus
+		chat    domain.ChatStatus
+	}{
+		{"success", workers.OutcomeSuccess, domain.RunSucceeded, domain.ChatCompleted},
+		{"worker failure kept", workers.OutcomeFailed, domain.RunFailed, domain.ChatFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, nil)
+			sb := f.headless([]workers.Event{
+				{Kind: workers.EventAssistantMessage, Text: "answer"},
+				{Kind: workers.EventSessionFinished, Result: &workers.SessionResult{Outcome: tc.outcome, CleanupUncertain: true}},
+			}, false)
+			if _, err := f.svc.Submit(f.ctx, f.submission("m1", "hello")); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.drain(); err != nil {
+				t.Fatal(err)
+			}
+			if got := f.notifier.Chats[0].Message.Status; got != tc.chat {
+				t.Fatalf("chat status = %v, want %v", got, tc.chat)
+			}
+			run, err := f.store.GetRun(f.ctx, f.ws, sb.started[0].ID)
+			if err != nil || run.Status != tc.run {
+				t.Fatalf("run = %+v, %v", run, err)
+			}
+			ok, err := f.store.ReserveSlot(f.ctx, ports.SlotRequest{
+				Pool: ports.PoolChat, WorkspaceID: f.ws, Provider: "fake", AccountRef: "acct", Holder: ports.NewID[domain.RunID](f.ids),
+			}, ports.SlotLimits{Global: 1, Workspace: 1, Provider: 1, Account: 1})
+			if err != nil || !ok {
+				t.Fatalf("chat slot held after confirmed release: ok=%v err=%v", ok, err)
+			}
+		})
+	}
+}
