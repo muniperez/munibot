@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -102,8 +103,9 @@ func (p *localProcess) Kill() error {
 	// processes that have not detached into a new group or session.
 	err := syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
 	// Darwin reports EPERM instead of ESRCH when every process left in the
-	// group is an unreaped zombie, which means there is nothing to kill.
-	if err != nil && !errors.Is(err, syscall.ESRCH) && !errors.Is(err, syscall.EPERM) {
+	// group is an unreaped zombie, which means there is nothing to kill. On
+	// other systems EPERM can mean a live member we cannot signal.
+	if err != nil && !errors.Is(err, syscall.ESRCH) && !(runtime.GOOS == "darwin" && errors.Is(err, syscall.EPERM)) {
 		return &Error{Kind: ErrSessionFailed, Diagnostic: "terminate local CLI process group", Cause: err}
 	}
 	return nil
