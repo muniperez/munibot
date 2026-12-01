@@ -56,21 +56,113 @@ func proxyImageMissing(image string) error {
 }
 
 // CheckEgress verifies that allowlist sandboxes can be served: the proxy
-// image is present and the outbound network exists. It is a no-op when
-// egress is not configured. Call it at startup to fail fast.
+// image is present and the outbound network exists, and an existing proxy
+// container is brought up to the configured policy (see
+// reconcileExistingProxy). It is a no-op when egress is not configured. Call
+// it at startup to fail fast.
 func (m *Manager) CheckEgress(ctx context.Context) error {
 	e := m.opts.Egress
 	if e.Network == "" {
 		return nil
 	}
+	err := m.checkEgress(ctx)
+	if err != nil {
+		// The policy could not be validated or applied: fail closed rather
+		// than leave surviving sandboxes on a possibly stale proxy.
+		if rerr := m.removeOwnedProxy(ctx); rerr != nil {
+			err = errors.Join(err, rerr)
+		}
+	}
+	return err
+}
+
+func (m *Manager) checkEgress(ctx context.Context) error {
+	e := m.opts.Egress
 	if _, err := m.engine.ImageInspect(ctx, e.ProxyImage); err != nil {
 		if cerrdefs.IsNotFound(err) {
 			return proxyImageMissing(e.ProxyImage)
 		}
 		return engineErr("inspect egress proxy image", err)
 	}
-	_, err := m.proxyDeny(ctx)
-	return err
+	if _, err := m.proxyDeny(ctx); err != nil {
+		return err
+	}
+	return m.reconcileExistingProxy(ctx)
+}
+
+// removeOwnedProxy force-removes this instance's proxy, if it has one, with a
+// bounded context that survives cancellation of ctx. If Docker rejects the
+// removal it stops the proxy and, failing that, disconnects it from every
+// sandbox network. It returns an error unless the proxy no longer serves
+// sandboxes.
+func (m *Manager) removeOwnedProxy(ctx context.Context) error {
+	cctx, cancel := cleanupContext(ctx)
+	defer cancel()
+	if err := m.lockProxy(cctx); err != nil {
+		return err
+	}
+	defer m.unlockProxy()
+	res, err := m.engine.ContainerInspect(cctx, m.egressProxyName(), client.ContainerInspectOptions{})
+	if err != nil || res.Container.Config == nil || res.Container.Config.Labels[LabelEgressProxy] != m.opts.Instance {
+		return nil
+	}
+	id := res.Container.ID
+	_, rmErr := m.engine.ContainerRemove(cctx, id, client.ContainerRemoveOptions{Force: true})
+	if rmErr == nil || cerrdefs.IsNotFound(rmErr) {
+		m.opts.Logger.Warn("removed egress proxy whose policy could not be applied")
+		return nil
+	}
+	m.opts.Logger.Warn("remove egress proxy", "error", rmErr)
+	// A fresh context: the removal attempt may have used up cctx.
+	fctx, fcancel := cleanupContext(ctx)
+	defer fcancel()
+	_, stopErr := m.engine.ContainerStop(fctx, id, client.ContainerStopOptions{})
+	if stopErr == nil || cerrdefs.IsNotModified(stopErr) {
+		return nil
+	}
+	m.opts.Logger.Warn("stop egress proxy", "error", stopErr)
+	nets, listErr := m.egressNetworks(fctx)
+	if listErr != nil {
+		return fmt.Errorf("fail closed: stale egress proxy could not be removed or stopped, and its networks could not be listed: %w",
+			errors.Join(rmErr, stopErr, listErr))
+	}
+	errs := []error{rmErr, stopErr}
+	for _, n := range nets {
+		if _, err := m.engine.NetworkDisconnect(fctx, n.Name, client.NetworkDisconnectOptions{Container: id, Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
+			errs = append(errs, err)
+		}
+	}
+	if len(errs) > 2 {
+		return fmt.Errorf("fail closed: stale egress proxy could not be removed, stopped, or detached: %w", errors.Join(errs...))
+	}
+	return nil
+}
+
+// reconcileExistingProxy replaces this instance's proxy when it is stopped or
+// its policy hash no longer matches the configuration, then reattaches the
+// replacement to the live sandbox networks. A current proxy is left alone
+// (create-time reconciliation repairs its attachments) and a missing proxy is
+// left for the next allowlist sandbox.
+func (m *Manager) reconcileExistingProxy(ctx context.Context) error {
+	if err := m.lockProxy(ctx); err != nil {
+		return err
+	}
+	defer m.unlockProxy()
+	before, err := m.engine.ContainerInspect(ctx, m.egressProxyName(), client.ContainerInspectOptions{})
+	if err != nil {
+		if cerrdefs.IsNotFound(err) {
+			return nil
+		}
+		return engineErr("inspect egress proxy", err)
+	}
+	proxyID, _, err := m.ensureEgressProxyLocked(ctx)
+	if err != nil {
+		return err
+	}
+	if proxyID != before.Container.ID {
+		m.reconcileProxyLocked(ctx, proxyID, "")
+	}
+	return nil
 }
 
 // interfaceAddrs returns the addresses of this host's network interfaces.
@@ -402,7 +494,11 @@ func (m *Manager) ensureEgressProxyLocked(ctx context.Context) (string, string, 
 		if labels[LabelEgressConfig] == hash && res.Container.State != nil && res.Container.State.Running {
 			return res.Container.ID, img.ID, nil
 		}
-		if _, err := m.engine.ContainerRemove(ctx, res.Container.ID, client.ContainerRemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
+		// Bounded but not tied to ctx, so cancellation cannot leave the
+		// stale proxy running and attached.
+		cctx, cancel := cleanupContext(ctx)
+		defer cancel()
+		if _, err := m.engine.ContainerRemove(cctx, res.Container.ID, client.ContainerRemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
 			return "", "", engineErr("remove stale egress proxy", err)
 		}
 	case !cerrdefs.IsNotFound(err):

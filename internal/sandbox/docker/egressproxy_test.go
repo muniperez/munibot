@@ -30,6 +30,9 @@ type netEngine struct {
 	imageMissing bool
 	probeExit    int
 	noAlias      bool
+	removeErr    error // fail proxy ContainerRemove
+	stopErr      error // fail proxy ContainerStop
+	stops        int
 	connectErrs  int                                   // fail this many upcoming NetworkConnect calls
 	containers   map[string]*container.InspectResponse // by name
 	networks     map[string]*network.Inspect
@@ -193,9 +196,25 @@ func (e *netEngine) ContainerInspect(_ context.Context, id string, _ client.Cont
 	return client.ContainerInspectResult{Container: *c}, nil
 }
 
+func (e *netEngine) ContainerStop(_ context.Context, id string, _ client.ContainerStopOptions) (client.ContainerStopResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.stopErr != nil {
+		return client.ContainerStopResult{}, e.stopErr
+	}
+	if c := e.find(id); c != nil {
+		e.stops++
+		c.State = &container.State{Status: container.StateExited}
+	}
+	return client.ContainerStopResult{}, nil
+}
+
 func (e *netEngine) ContainerRemove(_ context.Context, id string, _ client.ContainerRemoveOptions) (client.ContainerRemoveResult, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.removeErr != nil {
+		return client.ContainerRemoveResult{}, e.removeErr
+	}
 	for name, c := range e.containers {
 		if c.ID == id || name == id {
 			if c.Config.Labels[LabelEgressProxy] != "" {
@@ -386,6 +405,112 @@ func TestEgressProxyRecreateReattachesNetworks(t *testing.T) {
 	ps := e.proxyCreates()
 	if len(ps) != 3 || !slices.Contains(ps[2].Config.Cmd, "api.example.com") || slices.Contains(ps[2].Config.Cmd, "api.example.com,*.example.org") {
 		t.Fatalf("changed: creates=%d cmd=%v", len(ps), ps[len(ps)-1].Config.Cmd)
+	}
+}
+
+func TestCheckEgressReplacesStaleProxyAndReattaches(t *testing.T) {
+	root := realDir(t)
+	e := newNetEngine()
+	m := newTestManager(t, e, Options{Instance: "i1", WorktreeRoot: root, Egress: testEgress})
+	ctx := context.Background()
+	if err := m.CheckEgress(ctx); err != nil || len(e.proxyCreates()) != 0 {
+		t.Fatalf("no proxy: err=%v creates=%d", err, len(e.proxyCreates()))
+	}
+	sb, err := m.CreateSandbox(ctx, allowlistSpec(t, root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := e.find(sb.ID).Config.Labels[LabelEgressNetwork]
+
+	// Same policy: a no-op, even with an attachment missing.
+	delete(e.proxy().NetworkSettings.Networks, live)
+	if err := m.CheckEgress(ctx); err != nil || len(e.proxyCreates()) != 1 || e.proxy().NetworkSettings.Networks[live] != nil {
+		t.Fatalf("current: err=%v creates=%d", err, len(e.proxyCreates()))
+	}
+
+	// Restart with a changed allowlist: the running proxy is replaced.
+	changed := testEgress
+	changed.AllowedHosts = []string{"api.example.com"}
+	m2 := newTestManager(t, e, Options{Instance: "i1", WorktreeRoot: root, Egress: changed})
+	if err := m2.CheckEgress(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ps := e.proxyCreates()
+	if len(ps) != 2 || e.proxyRemoved != 1 || slices.Contains(ps[1].Config.Cmd, "api.example.com,*.example.org") {
+		t.Fatalf("stale: creates=%d removed=%d", len(ps), e.proxyRemoved)
+	}
+	if ep := e.proxy().NetworkSettings.Networks[live]; ep == nil || !slices.Contains(ep.Aliases, "egress-proxy") {
+		t.Fatalf("replacement not reattached to %q", live)
+	}
+}
+
+func TestCheckEgressStoppedProxyReplacedAndReattachFailureTolerated(t *testing.T) {
+	attachBackoff = time.Millisecond
+	root := realDir(t)
+	e := newNetEngine()
+	m := newTestManager(t, e, Options{Instance: "i1", WorktreeRoot: root, Egress: testEgress})
+	ctx := context.Background()
+	sb, err := m.CreateSandbox(ctx, allowlistSpec(t, root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := e.find(sb.ID).Config.Labels[LabelEgressNetwork]
+	e.proxy().State = &container.State{Status: container.StateExited}
+	e.connectErrs = attachAttempts
+	if err := m.CheckEgress(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.proxyCreates()) != 2 || e.proxy().NetworkSettings.Networks[live] != nil {
+		t.Fatalf("creates=%d attached=%v", len(e.proxyCreates()), e.proxy().NetworkSettings.Networks[live] != nil)
+	}
+}
+
+func TestCheckEgressFailureRemovesOwnedProxy(t *testing.T) {
+	root := realDir(t)
+	e := newNetEngine()
+	m := newTestManager(t, e, Options{Instance: "i1", WorktreeRoot: root, Egress: testEgress})
+	ctx := context.Background()
+	if _, err := m.CreateSandbox(ctx, allowlistSpec(t, root)); err != nil {
+		t.Fatal(err)
+	}
+	e.imageMissing = true
+	if err := m.CheckEgress(ctx); !errors.Is(err, domain.ErrFailedPrecondition) {
+		t.Fatalf("err = %v", err)
+	}
+	if e.proxy() != nil {
+		t.Fatal("stale proxy still present after failed policy check")
+	}
+}
+
+func TestCheckEgressRejectedRemoveStopsOrDetachesProxy(t *testing.T) {
+	root := realDir(t)
+	for name, stopFails := range map[string]bool{"stop": false, "detach": true} {
+		t.Run(name, func(t *testing.T) {
+			e := newNetEngine()
+			m := newTestManager(t, e, Options{Instance: "i1", WorktreeRoot: root, Egress: testEgress})
+			ctx := context.Background()
+			sb, err := m.CreateSandbox(ctx, allowlistSpec(t, root))
+			if err != nil {
+				t.Fatal(err)
+			}
+			live := e.find(sb.ID).Config.Labels[LabelEgressNetwork]
+			e.imageMissing = true
+			e.removeErr = errors.New("removal in progress")
+			if stopFails {
+				e.stopErr = errors.New("stop rejected")
+			}
+			err = m.CheckEgress(ctx)
+			if !errors.Is(err, domain.ErrFailedPrecondition) {
+				t.Fatalf("err = %v, want the policy failure", err)
+			}
+			if stopFails {
+				if e.proxy().NetworkSettings.Networks[live] != nil {
+					t.Fatal("proxy still attached to a sandbox network")
+				}
+			} else if e.stops != 1 || e.proxy().State.Running {
+				t.Fatalf("stops=%d state=%v", e.stops, e.proxy().State)
+			}
+		})
 	}
 }
 
