@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/url"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/muniperez/munibot/internal/domain"
 	"github.com/muniperez/munibot/internal/ports"
@@ -92,6 +94,9 @@ type record struct {
 	// Creating is set before `git worktree add` and cleared once it succeeds,
 	// so a crash in between leaves an attributed record to reconcile.
 	Creating bool `json:"creating,omitempty"`
+	// Tainted is set when the worker-writable <wt>/.git pointer failed
+	// verification. Host git operations on a tainted worktree fail closed.
+	Tainted bool `json:"tainted,omitempty"`
 }
 
 type recordWorktree struct {
@@ -317,7 +322,7 @@ func (m *Manager) RemoveWorktree(ctx context.Context, path string, force bool) e
 	defer l.Unlock()
 
 	mirror := m.mirrorPath(rec.Repository)
-	if _, serr := os.Stat(rec.Worktree.Path); serr == nil && !force {
+	if _, serr := os.Lstat(rec.Worktree.Path); serr == nil && !force {
 		snap, err := m.snapshot(ctx, rec)
 		if err != nil {
 			return err
@@ -327,8 +332,14 @@ func (m *Manager) RemoveWorktree(ctx context.Context, path string, force bool) e
 				"worktree has unpreserved changes", nil)
 		}
 	}
-	if _, err := os.Stat(rec.Worktree.Path); err == nil {
-		if _, err := m.git(ctx, mirror, nil, "worktree", "remove", "--force", rec.Worktree.Path); err != nil {
+	if _, err := os.Lstat(rec.Worktree.Path); err == nil {
+		if rec.Tainted || m.checkDotGit(rec) != "" {
+			// Never let git follow the tampered pointer; delete the checkout
+			// directly and let prune drop the admin dir.
+			if err := os.RemoveAll(rec.Worktree.Path); err != nil {
+				return fmt.Errorf("remove tainted worktree: %w", err)
+			}
+		} else if _, err := m.git(ctx, mirror, nil, "worktree", "remove", "--force", rec.Worktree.Path); err != nil {
 			return fmt.Errorf("remove worktree: %w", err)
 		}
 	}
@@ -449,8 +460,7 @@ func (s snapshot) hash() string {
 // changes (index to working tree) as separate patches. It works on a copy of
 // the index so the worktree is left untouched.
 func (m *Manager) snapshot(ctx context.Context, rec record) (snapshot, error) {
-	wt := rec.Worktree.Path
-	if _, err := os.Stat(wt); err != nil {
+	if _, err := os.Lstat(rec.Worktree.Path); err != nil {
 		return snapshot{}, nil
 	}
 	dir, err := os.MkdirTemp(m.cfg.Root, ".snapshot-*")
@@ -459,7 +469,7 @@ func (m *Manager) snapshot(ctx context.Context, rec record) (snapshot, error) {
 	}
 	defer os.RemoveAll(dir)
 
-	idx, err := m.git(ctx, wt, nil, "rev-parse", "--path-format=absolute", "--git-path", "index")
+	idx, err := m.gitWT(ctx, rec, nil, "rev-parse", "--path-format=absolute", "--git-path", "index")
 	if err != nil {
 		return snapshot{}, err
 	}
@@ -474,23 +484,23 @@ func (m *Manager) snapshot(ctx context.Context, rec record) (snapshot, error) {
 	env := []string{"GIT_INDEX_FILE=" + tmpIdx}
 	diff := []string{"diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv"}
 
-	indexTree, err := m.git(ctx, wt, env, "write-tree")
+	indexTree, err := m.gitWT(ctx, rec, env, "write-tree")
 	if err != nil {
 		return snapshot{}, err
 	}
 	indexTree = strings.TrimSpace(indexTree)
-	staged, err := m.git(ctx, wt, env, append(diff, "HEAD", indexTree)...)
+	staged, err := m.gitWT(ctx, rec, env, append(diff, "HEAD", indexTree)...)
 	if err != nil {
 		return snapshot{}, err
 	}
-	if _, err := m.git(ctx, wt, env, "add", "-A", "--", "."); err != nil {
+	if _, err := m.gitWT(ctx, rec, env, "add", "-A", "--", "."); err != nil {
 		return snapshot{}, err
 	}
-	fullTree, err := m.git(ctx, wt, env, "write-tree")
+	fullTree, err := m.gitWT(ctx, rec, env, "write-tree")
 	if err != nil {
 		return snapshot{}, err
 	}
-	unstaged, err := m.git(ctx, wt, env, append(diff, indexTree, strings.TrimSpace(fullTree))...)
+	unstaged, err := m.gitWT(ctx, rec, env, append(diff, indexTree, strings.TrimSpace(fullTree))...)
 	if err != nil {
 		return snapshot{}, err
 	}
@@ -553,7 +563,8 @@ func (m *Manager) toWorktree(ctx context.Context, rec record) (ports.Worktree, e
 		return ports.Worktree{}, fmt.Errorf("worktree record %s: %w", rec.ID, err)
 	}
 	head := rec.StartSHA
-	if sha, err := m.revParse(ctx, rec.Worktree.Path, "HEAD"); err == nil {
+	// HEAD comes from the host-owned admin dir, never from <wt>/.git.
+	if sha, err := m.revParse(ctx, m.adminDir(rec), "HEAD"); err == nil {
 		head = sha
 	}
 	return ports.Worktree{Owner: owner, Path: rec.Worktree.Path, Branch: rec.Worktree.Branch, HeadSHA: head}, nil
@@ -685,7 +696,7 @@ func (m *Manager) git(ctx context.Context, dir string, env []string, args ...str
 	cmd := exec.CommandContext(ctx, m.cfg.GitPath, append(hardening, args...)...)
 	cmd.Dir = dir
 	cmd.Env = m.gitEnv()
-	if strings.HasSuffix(dir, ".git") {
+	if strings.HasSuffix(dir, ".git") || strings.Contains(dir, string(filepath.Separator)+"worktrees"+string(filepath.Separator)) {
 		// Explicit GIT_DIR keeps bare mirrors usable when safe.bareRepository=explicit.
 		cmd.Env = append(cmd.Env, "GIT_DIR="+dir)
 	}
@@ -696,6 +707,101 @@ func (m *Manager) git(ctx context.Context, dir string, env []string, args ...str
 		return "", &gitError{args: args, stderr: stderr.String(), err: err}
 	}
 	return stdout.String(), nil
+}
+
+// adminDir is the host-owned git admin dir of a linked worktree.
+func (m *Manager) adminDir(rec record) string {
+	return filepath.Join(m.mirrorPath(rec.Repository), "worktrees", rec.ID)
+}
+
+// gitWT runs git against a managed worktree using explicit --git-dir and
+// --work-tree derived from manager state. The worker-writable <wt>/.git
+// pointer is verified first and never consulted by git.
+func (m *Manager) gitWT(ctx context.Context, rec record, env []string, args ...string) (string, error) {
+	if err := m.verifyDotGit(rec); err != nil {
+		return "", err
+	}
+	full := append([]string{"--git-dir=" + m.adminDir(rec), "--work-tree=" + rec.Worktree.Path}, args...)
+	return m.git(ctx, rec.Worktree.Path, env, full...)
+}
+
+// verifyDotGit fails closed unless <wt>/.git is a regular file naming exactly
+// the expected admin dir. On failure it marks the worktree tainted and saves
+// evidence under Root/evidence/<id>.
+func (m *Manager) verifyDotGit(rec record) error {
+	if rec.Tainted {
+		return taintedErr()
+	}
+	reason := m.checkDotGit(rec)
+	if reason == "" {
+		return nil
+	}
+	m.recordTaint(rec, reason)
+	return taintedErr()
+}
+
+func taintedErr() error {
+	return domain.Permanent(domain.KindPermissionDenied, "worktree_tainted",
+		"worktree .git pointer was tampered with; host git operations refused", nil)
+}
+
+func (m *Manager) checkDotGit(rec record) string {
+	dotGit := filepath.Join(rec.Worktree.Path, ".git")
+	info, err := os.Lstat(dotGit)
+	if err != nil {
+		return "cannot stat .git: " + err.Error()
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Sprintf(".git is not a regular file (mode %s)", info.Mode())
+	}
+	f, err := os.OpenFile(dotGit, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return "cannot open .git: " + err.Error()
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, 4096))
+	if err != nil {
+		return "cannot read .git: " + err.Error()
+	}
+	want := "gitdir: " + m.adminDir(rec)
+	got := strings.TrimRight(string(b), "\r\n")
+	if got == want {
+		return ""
+	}
+	// Git may record the symlink-resolved path (e.g. /private/var on macOS).
+	if p, ok := strings.CutPrefix(got, "gitdir: "); ok && filepath.IsAbs(p) {
+		g, gerr := filepath.EvalSymlinks(p)
+		w, werr := filepath.EvalSymlinks(m.adminDir(rec))
+		if gerr == nil && werr == nil && g == w {
+			return ""
+		}
+	}
+	return ".git content does not match expected gitdir"
+}
+
+func (m *Manager) recordTaint(rec record, reason string) {
+	dir := filepath.Join(m.cfg.Root, "evidence", rec.ID)
+	if err := os.MkdirAll(dir, 0o750); err == nil {
+		ev := map[string]string{"reason": reason, "expected_gitdir": m.adminDir(rec)}
+		dotGit := filepath.Join(rec.Worktree.Path, ".git")
+		if t, err := os.Readlink(dotGit); err == nil {
+			ev["symlink_target"] = t
+		} else if info, err := os.Lstat(dotGit); err == nil && info.Mode().IsRegular() {
+			if f, err := os.Open(dotGit); err == nil {
+				b, _ := io.ReadAll(io.LimitReader(f, 4096))
+				f.Close()
+				ev["content"] = string(b)
+			}
+		}
+		if b, err := json.MarshalIndent(ev, "", "  "); err == nil {
+			_ = os.WriteFile(filepath.Join(dir, "dotgit.json"), b, 0o600)
+		}
+	}
+	rec.Tainted = true
+	if err := m.writeRecord(rec); err != nil {
+		m.log.Error("persist worktree taint", "id", rec.ID, "err", err)
+	}
+	m.log.Warn("worktree tainted", "id", rec.ID, "reason", reason)
 }
 
 // redactErr strips token material from a git error.
