@@ -35,6 +35,11 @@ func runFakeCLI(args []string) int {
 		return 0
 	}
 
+	if scenario == "hang" {
+		// A descendant holds the inherited pipes without speaking the protocol.
+		time.Sleep(time.Minute)
+		return 0
+	}
 	in := bufio.NewReader(os.Stdin)
 	prompt, _ := in.ReadString('\n')
 	if strings.TrimSpace(prompt) != fakePrompt && scenario != contracttest.InvalidStartup {
@@ -92,8 +97,6 @@ func runFakeCLI(args []string) int {
 		emit(map[string]any{"type": "result", "outcome": "failed", "error": map[string]any{"kind": "session_failed", "code": "token=" + contracttest.SecretMarker}})
 	case contracttest.InvalidStartup:
 		fmt.Println("this is not json")
-	case "hang":
-		time.Sleep(time.Minute)
 	case "exit_quota":
 		fmt.Fprintln(os.Stderr, "error: usage limit reached for synthetic plan")
 		return 3

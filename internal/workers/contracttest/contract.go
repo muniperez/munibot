@@ -85,7 +85,7 @@ func Run(t *testing.T, newFixture Factory) {
 		{Permission, permission(workers.PermissionDeny)},
 		{ExpiredPermission, expiredPermission},
 		{Cancellation, cancellation},
-		{SessionDeadline, terminalError(workers.ErrCancelled)},
+		{SessionDeadline, sessionDeadline},
 		{Resume, resume},
 		{Signals, signals},
 		{OutputLimit, terminalError(workers.ErrSessionFailed, workers.ErrOutputProtocolInvalid)},
@@ -140,6 +140,34 @@ func startupError(kinds ...workers.ErrorKind) func(*testing.T, context.Context, 
 	return func(t *testing.T, ctx context.Context, f Fixture) {
 		s, err := f.Worker.Start(ctx, f.Request)
 		assertStartupError(t, s, err, kinds...)
+	}
+}
+
+// sessionDeadline needs the deadline to expire while the session runs. Under
+// load the fixture's short deadline can expire before startup completes, which
+// fails Start itself and never exercises a running session. Such an attempt is
+// retried with a doubled budget until startup wins the race.
+func sessionDeadline(t *testing.T, ctx context.Context, f Fixture) {
+	t.Helper()
+	req := f.Request
+	for {
+		s, err := f.Worker.Start(ctx, req)
+		if err == nil {
+			checkClose(t, s)
+			events := drain(t, ctx, s, workers.EventSessionStarted, nil)
+			assertTerminalError(t, events[len(events)-1].Result, workers.ErrCancelled)
+			return
+		}
+		if !errors.Is(err, workers.ErrCancelled) || ctx.Err() != nil {
+			t.Fatalf("start session: %v", err)
+		}
+		if req.Limits.SessionTimeout > 0 {
+			req.Limits.SessionTimeout *= 2
+		}
+		if !req.Limits.Deadline.IsZero() {
+			req.Limits.Deadline = time.Now().Add(2 * time.Until(req.Limits.Deadline).Abs())
+		}
+		t.Logf("deadline expired during startup (%v); retrying with a longer one", err)
 	}
 }
 
