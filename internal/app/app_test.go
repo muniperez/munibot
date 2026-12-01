@@ -313,6 +313,10 @@ func (missingProxyEngine) ImageInspect(context.Context, string, ...client.ImageI
 	return client.ImageInspectResult{}, cerrdefs.ErrNotFound
 }
 
+func (missingProxyEngine) ContainerInspect(context.Context, string, client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
+	return client.ContainerInspectResult{}, cerrdefs.ErrNotFound
+}
+
 func TestBuildFailsWithoutEgressProxyImage(t *testing.T) {
 	cfg := baseConfig(t)
 	cfg.Sandbox.Egress = config.Egress{Network: "munibot-egress", ProxyURL: "http://egress-proxy:3128"}

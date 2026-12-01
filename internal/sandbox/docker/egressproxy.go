@@ -65,6 +65,17 @@ func (m *Manager) CheckEgress(ctx context.Context) error {
 	if e.Network == "" {
 		return nil
 	}
+	err := m.checkEgress(ctx)
+	if err != nil {
+		// The policy could not be validated or applied: fail closed rather
+		// than leave surviving sandboxes on a possibly stale proxy.
+		m.removeOwnedProxy(ctx)
+	}
+	return err
+}
+
+func (m *Manager) checkEgress(ctx context.Context) error {
+	e := m.opts.Egress
 	if _, err := m.engine.ImageInspect(ctx, e.ProxyImage); err != nil {
 		if cerrdefs.IsNotFound(err) {
 			return proxyImageMissing(e.ProxyImage)
@@ -77,16 +88,39 @@ func (m *Manager) CheckEgress(ctx context.Context) error {
 	return m.reconcileExistingProxy(ctx)
 }
 
+// removeOwnedProxy force-removes this instance's proxy, if it has one, with a
+// bounded context that survives cancellation of ctx.
+func (m *Manager) removeOwnedProxy(ctx context.Context) {
+	cctx, cancel := cleanupContext(ctx)
+	defer cancel()
+	if err := m.lockProxy(cctx); err != nil {
+		m.opts.Logger.Warn("remove egress proxy", "error", err)
+		return
+	}
+	defer m.unlockProxy()
+	res, err := m.engine.ContainerInspect(cctx, m.egressProxyName(), client.ContainerInspectOptions{})
+	if err != nil || res.Container.Config == nil || res.Container.Config.Labels[LabelEgressProxy] != m.opts.Instance {
+		return
+	}
+	if _, err := m.engine.ContainerRemove(cctx, res.Container.ID, client.ContainerRemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
+		m.opts.Logger.Warn("remove egress proxy", "error", err)
+		return
+	}
+	m.opts.Logger.Warn("removed egress proxy whose policy could not be applied")
+}
+
 // reconcileExistingProxy replaces this instance's proxy when it is stopped or
-// its policy hash no longer matches the configuration, then reattaches it to
-// the live sandbox networks, so sandboxes that survived a restart never keep
-// a stale policy. A missing proxy is left for the next allowlist sandbox.
+// its policy hash no longer matches the configuration, then reattaches the
+// replacement to the live sandbox networks. A current proxy is left alone
+// (create-time reconciliation repairs its attachments) and a missing proxy is
+// left for the next allowlist sandbox.
 func (m *Manager) reconcileExistingProxy(ctx context.Context) error {
 	if err := m.lockProxy(ctx); err != nil {
 		return err
 	}
 	defer m.unlockProxy()
-	if _, err := m.engine.ContainerInspect(ctx, m.egressProxyName(), client.ContainerInspectOptions{}); err != nil {
+	before, err := m.engine.ContainerInspect(ctx, m.egressProxyName(), client.ContainerInspectOptions{})
+	if err != nil {
 		if cerrdefs.IsNotFound(err) {
 			return nil
 		}
@@ -96,7 +130,9 @@ func (m *Manager) reconcileExistingProxy(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	m.reconcileProxyLocked(ctx, proxyID, "")
+	if proxyID != before.Container.ID {
+		m.reconcileProxyLocked(ctx, proxyID, "")
+	}
 	return nil
 }
 
@@ -429,7 +465,11 @@ func (m *Manager) ensureEgressProxyLocked(ctx context.Context) (string, string, 
 		if labels[LabelEgressConfig] == hash && res.Container.State != nil && res.Container.State.Running {
 			return res.Container.ID, img.ID, nil
 		}
-		if _, err := m.engine.ContainerRemove(ctx, res.Container.ID, client.ContainerRemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
+		// Bounded but not tied to ctx, so cancellation cannot leave the
+		// stale proxy running and attached.
+		cctx, cancel := cleanupContext(ctx)
+		defer cancel()
+		if _, err := m.engine.ContainerRemove(cctx, res.Container.ID, client.ContainerRemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
 			return "", "", engineErr("remove stale egress proxy", err)
 		}
 	case !cerrdefs.IsNotFound(err):

@@ -403,8 +403,9 @@ func TestCheckEgressReplacesStaleProxyAndReattaches(t *testing.T) {
 	}
 	live := e.find(sb.ID).Config.Labels[LabelEgressNetwork]
 
-	// Same policy: untouched.
-	if err := m.CheckEgress(ctx); err != nil || len(e.proxyCreates()) != 1 {
+	// Same policy: a no-op, even with an attachment missing.
+	delete(e.proxy().NetworkSettings.Networks, live)
+	if err := m.CheckEgress(ctx); err != nil || len(e.proxyCreates()) != 1 || e.proxy().NetworkSettings.Networks[live] != nil {
 		t.Fatalf("current: err=%v creates=%d", err, len(e.proxyCreates()))
 	}
 
@@ -421,6 +422,44 @@ func TestCheckEgressReplacesStaleProxyAndReattaches(t *testing.T) {
 	}
 	if ep := e.proxy().NetworkSettings.Networks[live]; ep == nil || !slices.Contains(ep.Aliases, "egress-proxy") {
 		t.Fatalf("replacement not reattached to %q", live)
+	}
+}
+
+func TestCheckEgressStoppedProxyReplacedAndReattachFailureTolerated(t *testing.T) {
+	attachBackoff = time.Millisecond
+	root := realDir(t)
+	e := newNetEngine()
+	m := newTestManager(t, e, Options{Instance: "i1", WorktreeRoot: root, Egress: testEgress})
+	ctx := context.Background()
+	sb, err := m.CreateSandbox(ctx, allowlistSpec(t, root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := e.find(sb.ID).Config.Labels[LabelEgressNetwork]
+	e.proxy().State = &container.State{Status: container.StateExited}
+	e.connectErrs = attachAttempts
+	if err := m.CheckEgress(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.proxyCreates()) != 2 || e.proxy().NetworkSettings.Networks[live] != nil {
+		t.Fatalf("creates=%d attached=%v", len(e.proxyCreates()), e.proxy().NetworkSettings.Networks[live] != nil)
+	}
+}
+
+func TestCheckEgressFailureRemovesOwnedProxy(t *testing.T) {
+	root := realDir(t)
+	e := newNetEngine()
+	m := newTestManager(t, e, Options{Instance: "i1", WorktreeRoot: root, Egress: testEgress})
+	ctx := context.Background()
+	if _, err := m.CreateSandbox(ctx, allowlistSpec(t, root)); err != nil {
+		t.Fatal(err)
+	}
+	e.imageMissing = true
+	if err := m.CheckEgress(ctx); !errors.Is(err, domain.ErrFailedPrecondition) {
+		t.Fatalf("err = %v", err)
+	}
+	if e.proxy() != nil {
+		t.Fatal("stale proxy still present after failed policy check")
 	}
 }
 
