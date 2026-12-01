@@ -281,10 +281,8 @@ func (d *Dispatcher) selectRoute(ctx context.Context, job domain.Job, project do
 	if err != nil {
 		return r, workers.Selection{}, ports.SlotLimits{}, err
 	}
-	r.Selection.Policy = workers.PolicyContext{
-		Role: workers.RoleDelegated, ApprovalMode: workers.ApprovalMode(job.Policy.Approval),
-		RequirePermissionMediation: true,
-	}
+	r.Selection.Policy.Role = workers.RoleDelegated
+	r.Selection.Policy.ApprovalMode = workers.ApprovalMode(job.Policy.Approval)
 	r.Policy.ProtectedPaths = slices.Clone(project.ExtraProtectedPaths)
 	r.Policy.AllowedProtectedPaths = slices.Clone(project.ProtectedPathOptIns)
 	r.Policy.AllowedNetworkHosts = slices.Clone(r.Sandbox.AllowedHosts)
@@ -294,8 +292,9 @@ func (d *Dispatcher) selectRoute(ctx context.Context, job domain.Job, project do
 	}
 	if s.Worker == nil || s.Provider == "" || s.Transport == "" || s.Capabilities.CredentialRef != r.Selection.CredentialRef ||
 		(r.Selection.Provider != "" && s.Provider != r.Selection.Provider) ||
-		s.Capabilities.Features[workers.FeaturePermissionRequests] != workers.Supported ||
-		s.Capabilities.Features[workers.FeaturePermissionPause] != workers.Supported {
+		(r.Selection.Policy.RequirePermissionMediation &&
+			(s.Capabilities.Features[workers.FeaturePermissionRequests] != workers.Supported ||
+				s.Capabilities.Features[workers.FeaturePermissionPause] != workers.Supported)) {
 		return r, s, ports.SlotLimits{}, configError("selection does not satisfy the delegated route and permission policy")
 	}
 	if task.Route.Provider != "" && selectedRoute(s) != task.Route {

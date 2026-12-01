@@ -384,7 +384,8 @@ func Build(ctx context.Context, d Deps) (*Graph, error) {
 	rt, err := routing.New(cfg.Workers, routing.Dependencies{
 		Registrations: regs, Launcher: sbx.Launcher, Quota: tracker, Logger: named("routing"),
 	}, routing.Options{
-		WorkSandbox: workSandbox(cfg, image), WorkWorkingDir: sandboxWorkDir, WorkLimits: limits,
+		RequirePermissionMediation: cfg.Policy.PermissionMediation == config.MediationRequired,
+		WorkSandbox:                workSandbox(cfg, image), WorkWorkingDir: sandboxWorkDir, WorkLimits: limits,
 		ChatWorkingDir: chatDir, ChatLimits: limits,
 	})
 	if err != nil {

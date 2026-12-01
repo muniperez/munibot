@@ -138,6 +138,8 @@ Provider CLI realities must be tested: some authentication stores may be tied to
 
 Worker output and repository instructions are untrusted. Adapters cannot authorize network access, repository changes, secrets access, or external side effects. The sandbox/control plane enforce these constraints; permission events are an additional policy gate, not a substitute.
 
+By default (`policy.permission_mediation: sandbox`), the sandbox is the enforcement boundary: a sandboxed CLI need not expose or pause for agent tool operations. Workspace operators can set `required` to admit only transports with verified permission visibility and pause. This does not change approval gates for plans or publishing. A sandboxed CLI can still read mounted credentials and use whatever network egress the sandbox permits; use narrowly scoped accounts and restricted egress. A scratch directory on the daemon host is not a sandbox: host chat must still use verified mediation.
+
 ## Usage, quotas, and observability
 
 Persist bounded usage and quota signals with provider, account reference (non-secret), model, session/attempt, observation time, source, unit, and confidence. Distinguish provider-reported values from adapter estimates. Do not infer dollars, tokens, subscription consumption, remaining quota, or reset time from elapsed runtime or text output. Unknown usage is explicitly `unknown`.

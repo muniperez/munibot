@@ -7,11 +7,13 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/muniperez/munibot/internal/workers"
+	"github.com/muniperez/munibot/internal/workers/acp"
 	"github.com/muniperez/munibot/internal/workers/acp/acptest"
 )
 
@@ -31,10 +33,10 @@ func (l *versionLauncher) Start(ctx context.Context, req workers.LaunchRequest) 
 	l.mu.Lock()
 	l.raw = append(l.raw, req)
 	l.mu.Unlock()
-	// Unwrap `env HOME=... COPILOT_HOME=... <exe> args...`.
-	if req.Executable == envBinary && len(req.Args) >= 3 {
-		req.Executable = req.Args[2]
-		req.Args = req.Args[3:]
+	// Unwrap the isolated env command.
+	if req.Executable == envBinary && len(req.Args) >= 4 {
+		req.Executable = req.Args[3]
+		req.Args = req.Args[4:]
 	}
 	if len(req.Args) == 1 && req.Args[0] == "version" {
 		l.mu.Lock()
@@ -198,7 +200,7 @@ func TestLaunchesAreIsolatedFromHostHomeAndTokens(t *testing.T) {
 	}
 	for _, r := range l.raw {
 		if r.Executable != envBinary || r.Args[0] != "HOME=/synthetic/accounts/a1" ||
-			r.Args[1] != "COPILOT_HOME=/synthetic/accounts/a1/.copilot" || r.Args[2] != "/synthetic/copilot" {
+			r.Args[1] != "COPILOT_HOME=/synthetic/accounts/a1/.copilot" || r.Args[3] != "/synthetic/copilot" {
 			t.Errorf("launch not isolated: %+v", r)
 		}
 		for _, name := range r.EnvAllowlist {
@@ -211,6 +213,46 @@ func TestLaunchesAreIsolatedFromHostHomeAndTokens(t *testing.T) {
 	}
 }
 
+func TestPromptVerifierUsesIsolatedCopilotAccount(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		reply         string
+		authenticated bool
+	}{
+		{"signed in", `echo 'MUNIBOT_AUTH_OK'`, true},
+		{"signed out", `echo 'Run copilot login'`, false},
+		{"failed command cannot authenticate", `echo 'MUNIBOT_AUTH_OK'; exit 1`, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			home := t.TempDir()
+			exe := filepath.Join(home, "copilot")
+			t.Setenv("GH_TOKEN", "synthetic-daemon-token")
+			t.Setenv("GITHUB_TOKEN", "synthetic-daemon-token")
+			t.Setenv("COPILOT_GITHUB_TOKEN", "synthetic-daemon-token")
+			script := `#!/bin/sh
+if [ "$1" = version ]; then echo 'GitHub Copilot CLI 1.0.117'; exit; fi
+[ "$PWD" -ef "$HOME" ] && [ "$COPILOT_HOME" = "$HOME/.copilot" ] || exit 2
+[ -z "$GH_TOKEN$GITHUB_TOKEN$COPILOT_GITHUB_TOKEN" ] || exit 3
+[ "$4" = '--deny-tool=*' ] && [ "$5" = '--silent' ] && [ "$6" = '--prompt' ] || exit 4
+` + tt.reply + "\n"
+			if err := os.WriteFile(exe, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := ACPConfig(Config{Executable: exe, Home: home, CredentialRef: testRef, ProbeDir: home, VerifyWithPrompt: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := cfg.Probe(t.Context(), acp.ProbeInput{CredentialRef: testRef, WorkingDir: home})
+			if tt.authenticated {
+				if err != nil || res.Authentication != workers.Supported || res.CredentialRef != testRef {
+					t.Fatalf("verification = %+v, %v", res, err)
+				}
+			} else if !errors.Is(err, workers.ErrAuthenticationRequired) {
+				t.Fatalf("unverified account: %+v, %v", res, err)
+			}
+		})
+	}
+}
 func TestPassTokenIsOptInAndHomeIsRequired(t *testing.T) {
 	c, err := ACPConfig(Config{Executable: "/x/copilot", Home: "/a/home", PassToken: true})
 	if err != nil || strings.Join(c.EnvAllowlist, ",") != "PATH,COPILOT_GITHUB_TOKEN" {

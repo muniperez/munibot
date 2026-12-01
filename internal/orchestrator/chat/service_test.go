@@ -66,7 +66,7 @@ func newFixture(t *testing.T, script []workers.Event) *fixture {
 func (f *fixture) useScript(script []workers.Event, limits ports.SlotLimits) {
 	w := fake.New(fake.Options{Script: script})
 	f.router = &router{target: chat.Target{
-		Worker: w,
+		Worker: w, Sandboxed: true,
 		Request: workers.StartRequest{
 			Provider: fake.Provider, Transport: fake.Headless, WorkingDir: f.t.TempDir(),
 		},
@@ -129,6 +129,21 @@ func TestTurnCompletesAndRepliesOnlyToPrivateRoute(t *testing.T) {
 	run, err := f.store.GetRun(f.ctx, f.ws, hist[1].RunID)
 	if err != nil || run.Kind != domain.RunChat || run.Status != domain.RunSucceeded || !run.JobID.IsZero() {
 		t.Fatalf("run = %+v, %v", run, err)
+	}
+}
+
+func TestHostChatDoesNotLaunchHeadlessWorker(t *testing.T) {
+	f := newFixture(t, reply("must not run"))
+	f.router.target.Sandboxed = false
+	f.router.target.Worker = nil // unexpected Start would panic
+	if _, err := f.svc.Submit(f.ctx, f.submission("m1", "hello")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.drain(); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.notifier.Chats) != 1 || f.notifier.Chats[0].Message.Status != domain.ChatFailed {
+		t.Fatalf("replies = %+v, want one failed turn", f.notifier.Chats)
 	}
 }
 

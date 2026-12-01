@@ -130,6 +130,10 @@ sandbox:
 # PRs only and never merges.
 policy:
   default: none
+  # sandbox: Docker is the boundary; a sandboxed CLI need not pause for approval.
+  # required: only transports with verified per-operation mediation are selected.
+  # Daemon-host chat requires mediation regardless of this setting.
+  permission_mediation: sandbox
 
 projects:
   - name: example-app

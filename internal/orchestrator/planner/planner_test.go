@@ -98,6 +98,7 @@ func quietPlanner(w workers.Worker) *Planner {
 func TestPlanAcceptsValidAnswer(t *testing.T) {
 	in := testInput(t)
 	in.Job.PlanRevision = 2
+	in.Route.RequirePermissionMediation = true
 	in.PriorAttempts = 3
 	plan := mustJSON(t, doc(task("api", []string{"internal/api/"}), task("docs", []string{"docs/api.md"}, "api")))
 	w := newSequence(answer(plan))

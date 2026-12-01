@@ -154,7 +154,8 @@ type Egress struct {
 }
 
 type Policy struct {
-	Default string `koanf:"default"`
+	Default             string `koanf:"default"`
+	PermissionMediation string `koanf:"permission_mediation"`
 }
 
 type Project struct {
@@ -170,6 +171,9 @@ const (
 	PolicyNone           = "none"
 	PolicyPlan           = "plan"
 	PolicyPlanAndPublish = "plan_and_publish"
+
+	MediationSandbox  = "sandbox"
+	MediationRequired = "required"
 )
 
 // defaults are applied before the file and environment are loaded. The pool
@@ -186,6 +190,7 @@ var defaults = map[string]any{
 	"workers.capacity.chat.account":   1,
 	"sandbox.session_timeout":         "1h",
 	"policy.default":                  PolicyNone,
+	"policy.permission_mediation":     MediationSandbox,
 
 	"workers.routes.reviewer_distinct_provider": true,
 }

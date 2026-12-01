@@ -86,6 +86,11 @@ func (c *Config) Validate() error {
 	v.egress(c.Sandbox.Egress, c.Workers.Routes.Configured())
 
 	v.policyMode("policy.default", c.Policy.Default)
+	switch c.Policy.PermissionMediation {
+	case "", MediationSandbox, MediationRequired:
+	default:
+		v.add("policy.permission_mediation", "must be %q or %q", MediationSandbox, MediationRequired)
+	}
 	v.projects(c.Projects)
 
 	return v.err()

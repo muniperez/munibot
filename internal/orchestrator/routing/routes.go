@@ -17,8 +17,8 @@ import (
 	"github.com/muniperez/munibot/internal/workers"
 )
 
-func workerPolicy(role string, approval domain.ApprovalPolicy) workers.PolicyContext {
-	p := workers.PolicyContext{Role: workers.RoleManager, ApprovalMode: workers.ApprovalMode(approval), RequirePermissionMediation: true}
+func (s *Service) workerPolicy(role string, approval domain.ApprovalPolicy) workers.PolicyContext {
+	p := workers.PolicyContext{Role: workers.RoleManager, ApprovalMode: workers.ApprovalMode(approval), RequirePermissionMediation: s.opts.RequirePermissionMediation}
 	if role == config.RoleImplementer {
 		p.Role = workers.RoleDelegated
 	}
@@ -57,7 +57,7 @@ func (s *Service) WorkLimits(route domain.WorkerRoute) (ports.SlotLimits, error)
 // Resolve ignores untrusted plan hints: v1 route configuration has no opt-in
 // for honoring a plan suggestion over the configured primary.
 func (s *Service) Resolve(ctx context.Context, job domain.Job, project domain.Project, _ domain.Subtask, pin domain.WorkerRoute) (dispatch.Route, error) {
-	p := workerPolicy(config.RoleImplementer, job.Policy.Approval)
+	p := s.workerPolicy(config.RoleImplementer, job.Policy.Approval)
 	var sel workers.Selection
 	var err error
 	if pin != (domain.WorkerRoute{}) {
@@ -118,7 +118,10 @@ func (s *Service) Route(ctx context.Context, job domain.Job, project domain.Proj
 		return planner.Route{}, err
 	}
 	s.record(ctx, job, config.RolePlanner, sel)
-	return planner.Route{Provider: sel.Provider, Transport: sel.Transport, Model: sel.Model, CredentialRef: sel.Capabilities.CredentialRef}, nil
+	return planner.Route{
+		Provider: sel.Provider, Transport: sel.Transport, Model: sel.Model, CredentialRef: sel.Capabilities.CredentialRef,
+		RequirePermissionMediation: s.opts.RequirePermissionMediation,
+	}, nil
 }
 
 func (s *Service) record(ctx context.Context, job domain.Job, role string, sel workers.Selection) {
@@ -148,7 +151,7 @@ func (s *Service) work(ctx context.Context, job domain.Job, project, role string
 	if len(cs) == 0 {
 		return workers.Selection{}, quota.Decision{}, missing(role)
 	}
-	p := workerPolicy(role, job.Policy.Approval)
+	p := s.workerPolicy(role, job.Policy.Approval)
 	if role == config.RoleReviewer && s.cfg.Routes.ReviewerDistinctProvider && len(used) != 0 {
 		for _, c := range cs {
 			if slices.Contains(used, providerID(c.Provider)) {
@@ -260,7 +263,7 @@ func (s *Service) ChatTarget(ctx context.Context, ws domain.WorkspaceID) (chat.T
 	if s.opts.ChatWorkingDir == "" {
 		return chat.Target{}, bad("chat requires an isolated scratch working directory")
 	}
-	p := workerPolicy(config.RoleChat, domain.PolicyNone)
+	p := s.workerPolicy(config.RoleChat, domain.PolicyNone)
 	sel, err := s.nativeCandidate(ctx, cs[0], p)
 	if err != nil {
 		return chat.Target{}, err
@@ -315,7 +318,7 @@ func (r reviewer) Review(ctx context.Context, in validate.ReviewInput) (validate
 		return validate.ReviewOutput{}, &pipeline.Hold{Until: d.EligibleAt}
 	}
 	r.s.record(ctx, in.Job, config.RoleReviewer, sel)
-	p := workerPolicy(config.RoleReviewer, in.Job.Policy.Approval)
+	p := r.s.workerPolicy(config.RoleReviewer, in.Job.Policy.Approval)
 	impl := validate.RouteReviewer{
 		Registry: fixedSelection{sel}, Host: r.host, Limits: r.s.opts.WorkLimits,
 		Primary: request(sel.Provider, sel.Model, sel.Capabilities.CredentialRef, sel.Transport, p),
@@ -337,7 +340,7 @@ func (s *Service) SelectModel(ctx context.Context, job domain.Job, project domai
 	if model == "" {
 		return workers.Selection{}, bad("an explicitly requested model is required")
 	}
-	p := workerPolicy(role, job.Policy.Approval)
+	p := s.workerPolicy(role, job.Policy.Approval)
 	var chosen config.Candidate
 	for _, c := range s.cfg.Routes.For(project.Name, role) {
 		if c.Model == model {

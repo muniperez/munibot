@@ -317,7 +317,16 @@ func (s *service) session(ctx context.Context, t Target, msg domain.ChatMessage,
 	req.Prompt = prompt
 	req.RepositoryScope = nil
 	req.AcceptanceCriteria = nil
-	req.Policy = workers.PolicyContext{Role: workers.RoleManager, ApprovalMode: workers.ApprovalNone, RequirePermissionMediation: true}
+	req.Policy.Role = workers.RoleManager
+	req.Policy.ApprovalMode = workers.ApprovalNone
+	if !t.Sandboxed {
+		if req.Transport != workers.ACP {
+			return sessionResult{run: domain.RunFailed}, failure{
+				category: string(workers.ErrCapabilityUnsupported), public: "headless chat requires a Docker sandbox",
+			}
+		}
+		req.Policy.RequirePermissionMediation = true
+	}
 	if req.Limits.SessionTimeout <= 0 {
 		req.Limits.SessionTimeout = s.TurnTimeout
 	}

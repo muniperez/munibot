@@ -27,10 +27,11 @@ const MaxAttempts = 2
 
 // Route is the already-selected manager route for the planning session.
 type Route struct {
-	Provider      workers.ProviderID
-	Transport     workers.Transport
-	Model         string
-	CredentialRef workers.CredentialRef
+	Provider                   workers.ProviderID
+	Transport                  workers.Transport
+	Model                      string
+	CredentialRef              workers.CredentialRef
+	RequirePermissionMediation bool
 }
 
 // Input is everything one planning cycle needs. The caller has authorized
@@ -238,7 +239,7 @@ func (p *Planner) runSession(ctx context.Context, in Input, attempt int, prompt 
 		Policy: workers.PolicyContext{
 			Role:                       workers.RoleManager,
 			ApprovalMode:               approval,
-			RequirePermissionMediation: true,
+			RequirePermissionMediation: in.Route.RequirePermissionMediation,
 		},
 	}
 	sess, err := p.Worker.Start(ctx, req)
