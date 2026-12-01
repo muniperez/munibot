@@ -147,8 +147,9 @@ type Egress struct {
 	// ProxyURL is the allowlisting proxy (http or https, no credentials),
 	// exported to sandboxes as HTTP(S)_PROXY.
 	ProxyURL string `koanf:"proxy_url"`
-	// AllowedHosts documents the hosts the proxy permits (recorded on each
-	// sandbox); entries are host names, optionally "*." wildcards or ":port".
+	// AllowedHosts documents the hosts the operator's proxy should permit.
+	// It is recorded on each sandbox but not enforced by MuniBot; entries are
+	// host names, optionally "*." wildcards or ":port".
 	AllowedHosts []string `koanf:"allowed_hosts"`
 }
 

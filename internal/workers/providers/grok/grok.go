@@ -38,7 +38,10 @@ type Config struct {
 	// probes and sessions. It defaults to empty because the credential
 	// variable name is not documented.
 	EnvAllowlist []string
-	Logger       *slog.Logger
+	// Models lists the operator-configured models this account may run,
+	// reported as non-authoritative capabilities.
+	Models []workers.ModelCapability
+	Logger *slog.Logger
 }
 
 // New configures a Grok headless worker.
@@ -58,7 +61,13 @@ func New(cfg Config) (*headless.Worker, error) {
 		ProbeDir:      cfg.ProbeDir,
 		EnvAllowlist:  append([]string(nil), cfg.EnvAllowlist...),
 		ProbeArgs:     []string{"auth", "status", "--json"},
-		ParseProbe:    parseProbe,
+		ParseProbe: func(o headless.ProbeOutput) (headless.ProbeResult, error) {
+			res, err := parseProbe(o)
+			if err == nil {
+				res.Models = append([]workers.ModelCapability(nil), cfg.Models...)
+			}
+			return res, err
+		},
 		AcceptVersion: func(version string) bool { return version == cfg.CLIVersion },
 		BuildCommand:  buildCommand,
 		NewParser:     func() headless.Parser { return headless.NewJSONLParser(mapStreamLine) },

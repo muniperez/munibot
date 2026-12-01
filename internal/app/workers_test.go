@@ -12,6 +12,7 @@ import (
 	"github.com/muniperez/munibot/internal/config"
 	"github.com/muniperez/munibot/internal/ports"
 	"github.com/muniperez/munibot/internal/workers"
+	"github.com/muniperez/munibot/internal/workers/providers/claude"
 )
 
 func TestAccountWorkersCarryAttestedVerification(t *testing.T) {
@@ -54,24 +55,43 @@ func TestAccountWorkersCarryAttestedVerification(t *testing.T) {
 	}
 }
 
-// recordLauncher records the last launch request.
-type recordLauncher struct{ req workers.LaunchRequest }
-
-func (l *recordLauncher) Start(_ context.Context, req workers.LaunchRequest) (workers.Process, error) {
-	l.req = req
-	return nil, io.EOF
-}
-
-func TestEnvLauncherSetsAccountHome(t *testing.T) {
-	rec := &recordLauncher{}
-	l := envLauncher{next: rec, executable: "/opt/codex", env: map[string]string{"CODEX_HOME": "/run/creds/codex"}}
-	_, _ = l.Start(context.Background(), workers.LaunchRequest{Executable: "/opt/codex", Args: []string{"exec"}, EnvAllowlist: []string{"CODEX_HOME", "PATH"}})
-	if rec.req.Executable != envCommand || !slices.Equal(rec.req.Args, []string{"CODEX_HOME=/run/creds/codex", "/opt/codex", "exec"}) ||
-		!slices.Equal(rec.req.EnvAllowlist, []string{"PATH"}) {
-		t.Fatalf("request = %+v", rec.req)
+// A configured route's model selects a real Claude Code registration: the
+// account's route models are its capabilities.
+func TestRouteModelSelectsClaudeRegistration(t *testing.T) {
+	home := t.TempDir()
+	exe := filepath.Join(t.TempDir(), "claude")
+	script := "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '2.1.0 (Claude Code)'; else echo '{\"loggedIn\":true,\"authMethod\":\"oauth\",\"configDirectory\":\"'\"$CLAUDE_CONFIG_DIR\"'\"}'; fi\n"
+	if err := os.WriteFile(exe, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := l.Start(context.Background(), workers.LaunchRequest{Executable: "/bin/sh"}); err == nil {
-		t.Fatal("other executable launched")
+	c := config.Candidate{Provider: "claude", Transport: string(claude.Transport), Model: "claude-sonnet-4-5", Account: "c"}
+	cfg := config.Workers{
+		Enabled:  []string{"claude"},
+		Accounts: []config.Account{{ID: "c", Provider: "claude", Version: "2.1.0", Executable: exe, HomeDir: home, Concurrency: 1}},
+		Attestations: []config.Attestation{{
+			Provider: "claude", Version: "2.1.0", Account: "c", Transport: string(claude.Transport), VerifiedAt: "2026-02-03", Claims: []string{"auth"},
+		}},
+		Capacity: config.Capacity{Work: config.Pool{Global: 1, Workspace: 1, Provider: 1, Account: 1}, Chat: config.Pool{Global: 1, Workspace: 1, Provider: 1, Account: 1}},
+		Routes:   config.Routes{Default: config.RoleRoutes{Planner: []config.Candidate{c}}},
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	regs, wired := buildRegistrations(cfg, log)
+	if len(regs) != 1 || !slices.Equal(wired, []string{"claude"}) {
+		t.Fatalf("registrations = %d, wired %v", len(regs), wired)
+	}
+	// Routing currently requires permission mediation for every role, which
+	// headless adapters cannot provide, so select through the registry
+	// routing builds per candidate, with the candidate's model and account.
+	reg, err := workers.NewRegistry(workers.Registration{Transport: regs[0].Transport, Worker: regs[0].Probe})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sel, err := reg.Select(context.Background(), workers.SelectionRequest{
+		Provider: workers.ProviderClaudeCode, Model: c.Model, Headless: claude.Transport, CredentialRef: "c",
+		Policy: workers.PolicyContext{Role: workers.RoleManager},
+	})
+	if err != nil || sel.Model != c.Model || sel.Transport != claude.Transport {
+		t.Fatalf("selection = %+v, %v", sel, err)
 	}
 }
 

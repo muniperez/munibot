@@ -71,6 +71,8 @@ type Config struct {
 	Launcher workers.Launcher
 	// SessionIDKey seals native session IDs so references survive restarts.
 	SessionIDKey []byte
+	// Models lists the operator-configured models this account may run.
+	Models []workers.ModelCapability
 	// StartupTimeout, CancelGrace and PermissionTimeout override the ACP
 	// adapter defaults when positive.
 	StartupTimeout    time.Duration
@@ -116,6 +118,7 @@ func New(cfg Config) (*acp.Worker, error) {
 		Verification:  cfg.Verification,
 		Probe:         probe(cfg),
 		SessionIDKey:  cfg.SessionIDKey,
+		Models:        cfg.Models,
 		Features: map[workers.Feature]workers.Support{
 			// Mediation is unverified on the pinned build, so policy requiring
 			// it fails closed rather than trusting ACP's generic support.

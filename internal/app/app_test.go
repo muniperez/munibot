@@ -66,6 +66,9 @@ func baseConfig(t *testing.T) *config.Config {
 				Work: config.Pool{Global: 1, Workspace: 1, Provider: 1, Account: 1},
 				Chat: config.Pool{Global: 1, Workspace: 1, Provider: 1, Account: 1},
 			},
+			// Accounts advertise their route models; an unrouted account is
+			// not registered.
+			Routes: config.Routes{Default: config.RoleRoutes{Planner: []config.Candidate{{Provider: "codex", Transport: "codex-exec", Model: "gpt-5.5", Account: "codex-main"}}}},
 		},
 		Sandbox: config.Sandbox{Root: t.TempDir(), SessionTimeout: time.Hour},
 		Policy:  config.Policy{Default: config.PolicyNone},

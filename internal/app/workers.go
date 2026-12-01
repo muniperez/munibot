@@ -1,7 +1,6 @@
 package app
 
 import (
-	"context"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -32,9 +31,6 @@ const (
 	sandboxHome = "/home/worker"
 	// sandboxWorkDir is the docker manager's default checkout mount.
 	sandboxWorkDir = "/workspace"
-	// envCommand sets per-account variables for a provider CLI without
-	// taking them from the daemon's environment.
-	envCommand = "/usr/bin/env"
 )
 
 // providerSpec describes one provider CLI: its binary name, login args and
@@ -95,13 +91,18 @@ func buildRegistrations(cfg config.Workers, log *slog.Logger) ([]routing.Registr
 			l.Warn("worker account not available: no attestation for its adapter transport", slog.String("transport", string(providerSpecs[a.Provider].transport)))
 			continue
 		}
-		host := accountWorker{Account: a, executable: a.Executable, home: a.HomeDir, verifiedAt: verifiedAt}
+		models := routeModels(cfg, a)
+		if len(models) == 0 {
+			l.Warn("worker account not available: no route uses it")
+			continue
+		}
+		host := accountWorker{Account: a, executable: a.Executable, home: a.HomeDir, verifiedAt: verifiedAt, models: models}
 		probe, err := host.build(nil, l)
 		if err != nil {
 			l.Warn("worker account not available", slog.Any("error", err))
 			continue
 		}
-		box := accountWorker{Account: a, executable: filepath.Join(sandboxCLIDir, providerSpecs[a.Provider].bin), home: a.CredentialMount, probeDir: sandboxWorkDir, verifiedAt: verifiedAt}
+		box := accountWorker{Account: a, executable: filepath.Join(sandboxCLIDir, providerSpecs[a.Provider].bin), home: a.CredentialMount, probeDir: sandboxWorkDir, verifiedAt: verifiedAt, models: models}
 		if box.home == "" {
 			box.home = sandboxHome
 		}
@@ -125,6 +126,10 @@ type accountWorker struct {
 	// verifiedAt is the attestation time for the account's version and
 	// adapter transport; adapters that carry verification metadata get it.
 	verifiedAt time.Time
+	// models are the route models configured for this account; adapters
+	// report them as non-authoritative capabilities so routing can select
+	// the registration.
+	models []workers.ModelCapability
 }
 
 func (a accountWorker) build(launch workers.Launcher, log *slog.Logger) (workers.Worker, error) {
@@ -133,27 +138,48 @@ func (a accountWorker) build(launch workers.Launcher, log *slog.Logger) (workers
 	case "claude":
 		return asWorker(claude.New(claude.Config{
 			Executable: a.executable, CLIVersions: nonEmpty(a.Version), CredentialRef: ref, ConfigDir: a.home, Launcher: launch, ProbeDir: a.probeDir,
-			Verification: claude.Verification{At: a.verifiedAt, TestedRange: a.Version}, Logger: log,
+			Verification: claude.Verification{At: a.verifiedAt, TestedRange: a.Version}, Models: a.models, Logger: log,
 		}))
 	case "codex":
-		// CODEX_HOME is the account's home, never the daemon's variable.
 		return asWorker(codex.New(codex.Config{
-			Executable: a.executable, CLIVersion: a.Version, CredentialRef: ref, ProbeDir: a.probeDir, Logger: log,
-			Launcher: envLauncher{next: orLocal(launch), executable: a.executable, env: map[string]string{"CODEX_HOME": a.home}},
+			Executable: a.executable, CLIVersion: a.Version, CredentialRef: ref, Home: a.home, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log,
 		}))
 	case "copilot":
-		return asWorker(copilot.New(copilot.Config{Executable: a.executable, CredentialRef: ref, Home: a.home, Launcher: launch, ProbeDir: a.probeDir, Logger: log}))
+		return asWorker(copilot.New(copilot.Config{Executable: a.executable, CredentialRef: ref, Home: a.home, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log}))
 	case "gemini":
 		return asWorker(gemini.New(gemini.Config{
-			Executable: a.executable, CredentialRef: ref, ProviderHome: a.home, Launcher: launch, ProbeDir: a.probeDir, Logger: log,
+			Executable: a.executable, CredentialRef: ref, ProviderHome: a.home, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log,
 			Verification: acp.Verification{CLIVersions: nonEmpty(a.Version), TestedRange: a.Version, At: a.verifiedAt},
 		}))
 	case "grok":
-		return asWorker(grok.New(grok.Config{Executable: a.executable, CLIVersion: a.Version, CredentialRef: ref, Launcher: launch, ProbeDir: a.probeDir, Logger: log}))
+		return asWorker(grok.New(grok.Config{Executable: a.executable, CLIVersion: a.Version, CredentialRef: ref, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log}))
 	case "muse":
-		return asWorker(muse.New(muse.Config{Executable: a.executable, CLIVersion: a.Version, CredentialRef: ref, Launcher: launch, ProbeDir: a.probeDir, Logger: log}))
+		return asWorker(muse.New(muse.Config{Executable: a.executable, CLIVersion: a.Version, CredentialRef: ref, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log}))
 	}
 	return nil, fmt.Errorf("provider %q is not supported by munibot serve", a.Provider)
+}
+
+// routeModels returns the distinct models that default and project routes
+// request from the account over its adapter transport.
+func routeModels(cfg config.Workers, a config.Account) []workers.ModelCapability {
+	t := string(providerSpecs[a.Provider].transport)
+	sets := []config.RoleRoutes{cfg.Routes.Default}
+	for _, k := range slices.Sorted(maps.Keys(cfg.Routes.Projects)) {
+		sets = append(sets, cfg.Routes.Projects[k])
+	}
+	var ids []string
+	for _, r := range sets {
+		for _, c := range slices.Concat(r.Planner, r.Implementer, r.Reviewer, r.Chat) {
+			if c.Account == a.ID && c.Provider == a.Provider && c.Transport == t && c.Model != "" && !slices.Contains(ids, c.Model) {
+				ids = append(ids, c.Model)
+			}
+		}
+	}
+	out := make([]workers.ModelCapability, len(ids))
+	for i, id := range ids {
+		out[i] = workers.ModelCapability{ID: id}
+	}
+	return out
 }
 
 // attestedAt returns when the account's version was attested for the
@@ -180,36 +206,6 @@ func checkServeAccounts(cfg config.Workers) error {
 		}
 	}
 	return nil
-}
-
-// envLauncher runs the pinned CLI through env(1) with per-account variables,
-// so their values come from configuration rather than the daemon's
-// environment. The variables are removed from the request's allowlist.
-type envLauncher struct {
-	next       workers.Launcher
-	executable string
-	env        map[string]string
-}
-
-func (l envLauncher) Start(ctx context.Context, req workers.LaunchRequest) (workers.Process, error) {
-	if req.Executable != l.executable {
-		return nil, &workers.Error{Kind: workers.ErrConfigurationInvalid, Diagnostic: "launch executable is not the pinned provider CLI"}
-	}
-	args := []string{}
-	for _, k := range slices.Sorted(maps.Keys(l.env)) {
-		args = append(args, k+"="+l.env[k])
-	}
-	req.EnvAllowlist = slices.DeleteFunc(slices.Clone(req.EnvAllowlist), func(n string) bool { _, ok := l.env[n]; return ok })
-	req.Args = append(append(args, l.executable), req.Args...)
-	req.Executable = envCommand
-	return l.next.Start(ctx, req)
-}
-
-func orLocal(l workers.Launcher) workers.Launcher {
-	if l == nil {
-		return workers.LocalLauncher{}
-	}
-	return l
 }
 
 // accountCredentials maps every enabled account to its sandbox credential

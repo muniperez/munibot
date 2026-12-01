@@ -32,8 +32,9 @@ const (
 	LabelRun       = "io.munibot.run"
 	LabelProvider  = "io.munibot.provider"
 	LabelNetwork   = "io.munibot.network"
-	// LabelAllowedHosts lists the requested egress hosts, comma separated,
-	// for the operator's egress proxy. Docker itself does not enforce it.
+	// LabelAllowedHosts lists the requested egress hosts, comma separated.
+	// It is a record only: neither Docker nor MuniBot enforces it, and the
+	// operator's proxy must be configured separately to apply it.
 	LabelAllowedHosts = "io.munibot.allowed-hosts"
 	// LabelGit names a writable sandbox's per-sandbox Git metadata, whose
 	// task-branch commits are imported into the mirror on stop.
@@ -60,10 +61,10 @@ type AccountCredential struct {
 }
 
 // Egress configures NetworkAllowlist sandboxes. Docker cannot filter by
-// host name, so the allowlist is enforced by the operator's egress
-// infrastructure. Network must name a pre-created Docker network created
-// with --internal (no route out) whose only reachable egress is the
-// allowlisting proxy at ProxyURL. Both are required, and the network is
+// host name and MuniBot does not enforce the allowlist; only the operator's
+// proxy, configured outside MuniBot, can. Network must name a pre-created
+// Docker network created with --internal (no route out) whose only
+// reachable egress is the proxy at ProxyURL. Both are required, and the network is
 // verified to be internal before each allowlist sandbox is created; without
 // them allowlist requests fail closed.
 type Egress struct {

@@ -47,10 +47,12 @@ exec with stdio attached (no shell, no TTY). Build the engine with
   `Options.Egress.Network` and `Options.Egress.ProxyURL` are configured.
   The network must be operator-created with `docker network create
   --internal` (verified on every allowlist create; `host`, `bridge`,
-  `container:*` and similar modes are rejected), and its only reachable
-  egress must be the allowlisting proxy. Docker cannot filter by host name,
-  so the proxy enforces `AllowedHosts` (exposed as the
-  `io.munibot.allowed-hosts` label; `HTTP(S)_PROXY` points at the proxy).
+  `container:*` and similar modes are rejected), and `HTTP(S)_PROXY` points
+  at `ProxyURL`. **The host allowlist is not enforced by this package or
+  MuniBot yet.** `AllowedHosts` is only recorded as the
+  `io.munibot.allowed-hosts` label. Docker cannot filter by host name, and
+  MuniBot does not run, configure, or check the proxy. Restricting egress to
+  the allowed hosts requires the operator to run and configure that proxy.
 - `io.munibot.*` labels (instance, workspace, job, subtask, run) used by
   `ListSandboxes` for orphan reconciliation. Lifecycle calls refuse
   containers that lack this instance's labels.

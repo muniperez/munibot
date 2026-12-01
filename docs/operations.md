@@ -66,7 +66,7 @@ workers:
 This fragment is valid together with the required `database`, `tailscale.state_dir`, `sandbox.root`, `sandbox.image`, and `sandbox.egress` settings; see [`example/munibot.yaml`](../example/munibot.yaml) for a full file.
 
 - **Accounts.** `id` is a unique lowercase identifier; `home_dir` values must be isolated: no account's home may equal, contain, or sit inside another's, also after resolving symlinks; `credential_mount` is an absolute, clean, non-root path. The provider must appear in `workers.enabled`.
-- **How accounts run.** `munibot serve` probes each account's host CLI (`executable`, or the provider binary on `PATH`) with `HOME=home_dir`; an account whose CLI is missing is skipped with a warning. Task sessions run the pinned CLI from the worker image (`/opt/worker-clis/node_modules/.bin`). With `credential_mount`, the account's `home_dir` is mounted read-only at that path and used as the session home; without it, the session home is an empty `/home/worker`. The console login terminal runs the provider login with `HOME=home_dir`, so keep all `home_dir` values under one parent directory (for example `/var/lib/munibot/providers`). Codex runs with `CODEX_HOME` set to the account home (`home_dir` on the host, `credential_mount` in sandboxes), never inherited from the daemon. Gemini checks its home on the daemon host, so set its `credential_mount` equal to its `home_dir`. Sandboxes run as the daemon's own uid:gid, so the daemon user can keep account homes at `0700`.
+- **How accounts run.** `munibot serve` probes each account's host CLI (`executable`, or the provider binary on `PATH`) with `HOME=home_dir`; an account whose CLI is missing is skipped with a warning. Task sessions run the pinned CLI from the worker image (`/opt/worker-clis/node_modules/.bin`). With `credential_mount`, the account's `home_dir` is mounted read-only at that path and used as the session home; without it, the session home is an empty `/home/worker`. The console login terminal runs the provider login with `HOME=home_dir`, so keep all `home_dir` values under one parent directory (for example `/var/lib/munibot/providers`). Each account advertises the models its routes name (Claude, Codex, Copilot, Gemini, Grok and Muse), so routing can match them; an account no route uses is skipped. Codex runs with `CODEX_HOME` set to the account home (`home_dir` on the host, `credential_mount` in sandboxes), never inherited from the daemon. Gemini checks its home on the daemon host, so set its `credential_mount` equal to its `home_dir`. Sandboxes run as the daemon's own uid:gid, so the daemon user can keep account homes at `0700`.
 - **Adapter transports.** An account is wired only when it has an attestation for the transport its adapter registers: `claude-stream-json` (claude), `codex-exec` (codex), `grok-headless` (grok), `muse-exec` (muse), and `acp` (copilot, gemini). Routes use the same transport names. `munibot serve` refuses to start with an enabled `opencode` account: the OpenCode adapter needs the daemon's own `HOME` and XDG directories to be the account's, which per-account sandbox homes cannot satisfy.
 - **Attestations** record that a provider + version + account + transport combination was verified on `verified_at` (RFC 3339 or `YYYY-MM-DD`) for the listed `claims`. Provider, version, and account must match an account entry. `transport` is `acp` or a provider headless-mode name. Duplicates are rejected. Upgrading a pinned CLI means verifying it again and updating the account `version` and its attestation together.
 - **Routes** choose ordered candidates per role (`planner`, `implementer`, `reviewer`, `chat`). If any route is configured, `default` must define planner, implementer, and reviewer. Every candidate must name an existing account of the same provider and an attested combination. Later candidates are explicit, recorded fallbacks, never silent ones.
@@ -76,12 +76,15 @@ This fragment is valid together with the required `database`, `tailscale.state_d
 
 ### Sandbox egress
 
-Planner, implementer, and reviewer sandboxes must reach their provider's API; check sandboxes get no network. Docker cannot filter by host name, so MuniBot attaches these sandboxes to an operator-created **internal** network whose only way out is an allowlisting HTTP(S) proxy, and sets `HTTP(S)_PROXY` to `proxy_url` inside them. MuniBot refuses to start a sandbox unless the network exists and is `--internal`.
+Planner, implementer, and reviewer sandboxes must reach their provider's API; check sandboxes get no network. Docker cannot filter by host name, so MuniBot attaches these sandboxes to an operator-created **internal** network and sets `HTTP(S)_PROXY` to `proxy_url` inside them. MuniBot refuses to start a sandbox unless the network exists and is `--internal`.
+
+> **MuniBot does not enforce the host allowlist yet.** It does not run, configure, or check the proxy. Whatever the proxy on that network permits, sandboxes can reach. You must run the proxy and configure it yourself to allow only your provider hosts. Without that, sandbox egress is unrestricted through the proxy.
 
 ```sh
 docker network create --internal munibot-egress
 # Run a proxy (for example Squid or tinyproxy) attached to munibot-egress and
-# to an outbound network, allowing only the provider API hosts.
+# to an outbound network, and configure it yourself to allow only the
+# provider API hosts. MuniBot does not configure it.
 ```
 
 ```yaml
@@ -92,7 +95,7 @@ sandbox:
     allowed_hosts: [api.anthropic.com, api.openai.com, chatgpt.com]
 ```
 
-`allowed_hosts` (at most 64) is recorded on each sandbox as the `io.munibot.allowed-hosts` label for the proxy; the proxy enforces it.
+`allowed_hosts` (at most 64) is only recorded on each sandbox as the `io.munibot.allowed-hosts` label. It is not enforced by MuniBot, and a proxy does not read it unless you configure one to. Keep your proxy's own allowlist in step with it.
 
 ### Sandbox commits
 

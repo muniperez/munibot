@@ -507,3 +507,57 @@ func (p *fakeProcess) Stdout() io.ReadCloser { return p.stdout }
 func (p *fakeProcess) Stderr() io.ReadCloser { return p.stderr }
 func (p *fakeProcess) Kill() error           { return nil }
 func (p *fakeProcess) Wait() error           { return p.waitErr }
+
+// envUnwrap checks that each launch runs the CLI through env(1) with the
+// account's CODEX_HOME, then hands the plain CLI request to next.
+type envUnwrap struct {
+	t    *testing.T
+	home string
+	next workers.Launcher
+}
+
+func (l envUnwrap) Start(ctx context.Context, req workers.LaunchRequest) (workers.Process, error) {
+	if req.Executable != "/usr/bin/env" || len(req.Args) < 2 || req.Args[0] != "CODEX_HOME="+l.home || req.Args[1] != "/synthetic/codex" ||
+		slices.Contains(req.EnvAllowlist, "CODEX_HOME") {
+		l.t.Errorf("launch = %+v", req)
+	}
+	req.Executable, req.Args = req.Args[1], req.Args[2:]
+	return l.next.Start(ctx, req)
+}
+
+func TestHomeSetsCodexHomeForProbesAndSessions(t *testing.T) {
+	fake := &fakeLauncher{
+		version: "codex-cli " + VerifiedCLIVersion, loginOutput: "Logged in using ChatGPT",
+		sessionOutput: `{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}` + "\n",
+	}
+	worker, err := New(Config{
+		Executable: "/synthetic/codex", CLIVersion: VerifiedCLIVersion, CredentialRef: testCredential,
+		Home: "/accounts/codex-main", Launcher: envUnwrap{t: t, home: "/accounts/codex-main", next: fake},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := worker.Capabilities(context.Background()); err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	dir := t.TempDir()
+	// A session request that does not allowlist CODEX_HOME (serve sends none)
+	// still runs with it.
+	session, err := worker.Start(context.Background(), workers.StartRequest{
+		Provider: workers.ProviderCodex, Transport: Transport, WorkspaceID: "workspace", TaskID: "task", AttemptID: "attempt",
+		WorkingDir: dir, Prompt: "p", CredentialRef: testCredential,
+		Policy: workers.PolicyContext{Role: workers.RoleDelegated, ApprovalMode: workers.ApprovalNone},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	for range session.Events() {
+	}
+	_ = session.Close()
+	if len(fake.requests) < 3 {
+		t.Fatalf("requests = %+v", fake.requests)
+	}
+	if _, err := New(Config{Executable: "/synthetic/codex", CLIVersion: VerifiedCLIVersion, CredentialRef: testCredential, Home: "rel"}); err == nil {
+		t.Fatal("relative home accepted")
+	}
+}

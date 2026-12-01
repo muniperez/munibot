@@ -62,7 +62,10 @@ type Config struct {
 	AllowedTools []string
 	// SessionIDKey (32+ bytes of operator-held key material) enables resume.
 	SessionIDKey []byte
-	Logger       *slog.Logger
+	// Models lists the operator-configured models this account may run.
+	// They are reported as non-authoritative capabilities.
+	Models []workers.ModelCapability
+	Logger *slog.Logger
 }
 
 // Verification is the evidence from a live smoke run of an exact CLI release.
@@ -116,16 +119,29 @@ func New(cfg Config) (workers.Worker, error) {
 		resumeSupport = workers.Unknown
 		resumeNote = "Resume uses `--resume <session_id>` from the CLI's local transcript store; the isolated config directory (CLAUDE_CONFIG_DIR) must persist between attempts. Unverified against a live release."
 	}
+	models := make([]workers.ModelCapability, len(cfg.Models))
+	for i, m := range cfg.Models {
+		if m.ID == "" || strings.HasPrefix(m.ID, "-") {
+			return nil, invalid("Claude Code model name is invalid")
+		}
+		models[i] = workers.ModelCapability{ID: m.ID, Aliases: slices.Clone(m.Aliases)}
+	}
 	w, err := headless.New(headless.Spec{
-		Provider:       workers.ProviderClaudeCode,
-		Transport:      Transport,
-		CredentialRef:  cfg.CredentialRef,
-		Executable:     cfg.Executable,
-		Launcher:       isolatedLauncher{next: launcher, envPath: envPath, configDir: cfg.ConfigDir},
-		ProbeDir:       cfg.ProbeDir,
-		EnvAllowlist:   env,
-		ProbeArgs:      probeArgs,
-		ParseProbe:     func(o headless.ProbeOutput) (headless.ProbeResult, error) { return parseProbe(o, cfg.ConfigDir) },
+		Provider:      workers.ProviderClaudeCode,
+		Transport:     Transport,
+		CredentialRef: cfg.CredentialRef,
+		Executable:    cfg.Executable,
+		Launcher:      isolatedLauncher{next: launcher, envPath: envPath, configDir: cfg.ConfigDir},
+		ProbeDir:      cfg.ProbeDir,
+		EnvAllowlist:  env,
+		ProbeArgs:     probeArgs,
+		ParseProbe: func(o headless.ProbeOutput) (headless.ProbeResult, error) {
+			res, err := parseProbe(o, cfg.ConfigDir)
+			if err == nil {
+				res.Models = models
+			}
+			return res, err
+		},
 		AcceptVersion:  func(v string) bool { return slices.Contains(versions, v) },
 		BuildCommand:   commandBuilder(tools),
 		SupportsResume: resume,

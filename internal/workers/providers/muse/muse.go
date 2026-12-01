@@ -32,8 +32,11 @@ type Config struct {
 	CredentialRef workers.CredentialRef
 	Launcher      workers.Launcher
 	ProbeDir      string
-	EnvAllowlist  []string
-	Logger        *slog.Logger
+	// Models lists the operator-configured models this account may run,
+	// reported as non-authoritative capabilities.
+	Models       []workers.ModelCapability
+	EnvAllowlist []string
+	Logger       *slog.Logger
 }
 
 // New configures a Muse headless worker. Muse's documented command shape is
@@ -59,7 +62,13 @@ func New(cfg Config) (*headless.Worker, error) {
 		ProbeDir:      cfg.ProbeDir,
 		EnvAllowlist:  env,
 		ProbeArgs:     []string{"auth", "status", "--json"},
-		ParseProbe:    parseProbe,
+		ParseProbe: func(o headless.ProbeOutput) (headless.ProbeResult, error) {
+			res, err := parseProbe(o)
+			if err == nil {
+				res.Models = append([]workers.ModelCapability(nil), cfg.Models...)
+			}
+			return res, err
+		},
 		AcceptVersion: func(version string) bool { return version == cfg.CLIVersion },
 		BuildCommand:  buildCommand,
 		NewParser:     func() headless.Parser { return headless.NewJSONLParser(headless.NeutralMapper) },

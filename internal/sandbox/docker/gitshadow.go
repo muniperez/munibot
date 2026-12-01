@@ -152,7 +152,7 @@ func (m *Manager) importGit(ctx context.Context, name string) error {
 		return fmt.Errorf("parse sandbox git manifest: %w: %w", domain.ErrInvalid, err)
 	}
 	g := filepath.Join(dir, "git")
-	sha, err := readShadowRef(g, man.Branch)
+	sha, err := readShadowRef(ctx, g, man.Branch)
 	if err != nil {
 		return err
 	}
@@ -178,7 +178,7 @@ func (m *Manager) importGit(ctx context.Context, name string) error {
 	if _, err := runGit(ctx, "init", "-q", "--bare", "--object-format="+man.Format, imp); err != nil {
 		return err
 	}
-	if err := copyObjects(filepath.Join(g, "objects"), filepath.Join(imp, "objects")); err != nil {
+	if err := copyObjects(ctx, filepath.Join(g, "objects"), filepath.Join(imp, "objects")); err != nil {
 		return err
 	}
 	if err := os.WriteFile(filepath.Join(imp, "objects", "info", "alternates"), []byte(filepath.Join(man.Mirror, "objects")+"\n"), 0o600); err != nil {
@@ -210,9 +210,9 @@ func (m *Manager) importGit(ctx context.Context, name string) error {
 
 // readShadowRef reads refs/heads/<branch> (loose, else packed) from the
 // untrusted sandbox Git dir without following symlinks.
-func readShadowRef(g, branch string) (string, error) {
+func readShadowRef(ctx context.Context, g, branch string) (string, error) {
 	rel := "refs/heads/" + branch
-	if b, err := readNoSymlinks(g, rel); err == nil {
+	if b, err := readNoSymlinks(ctx, g, rel); err == nil {
 		if sha := strings.TrimSpace(string(b)); objectID.MatchString(sha) {
 			return sha, nil
 		}
@@ -220,9 +220,12 @@ func readShadowRef(g, branch string) (string, error) {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return "", err
 	}
-	b, err := readNoSymlinks(g, "packed-refs")
-	if err != nil {
+	b, err := readNoSymlinks(ctx, g, "packed-refs")
+	if errors.Is(err, fs.ErrNotExist) {
 		return "", fmt.Errorf("sandbox task ref is missing: %w", domain.ErrNotFound)
+	}
+	if err != nil {
+		return "", err
 	}
 	sc := bufio.NewScanner(bytes.NewReader(b))
 	for sc.Scan() {
@@ -233,8 +236,12 @@ func readShadowRef(g, branch string) (string, error) {
 	return "", fmt.Errorf("sandbox task ref is missing: %w", domain.ErrNotFound)
 }
 
-// readNoSymlinks reads root/rel, refusing a symlink at any component.
-func readNoSymlinks(root, rel string) ([]byte, error) {
+// maxImportBytes bounds what an import copies out of sandbox Git metadata.
+const maxImportBytes = 4 << 30
+
+// readNoSymlinks reads root/rel, refusing a symlink at any component and
+// anything but a regular file.
+func readNoSymlinks(ctx context.Context, root, rel string) ([]byte, error) {
 	p := root
 	for _, part := range strings.Split(rel, "/") {
 		p = filepath.Join(p, part)
@@ -246,22 +253,60 @@ func readNoSymlinks(root, rel string) ([]byte, error) {
 			return nil, fmt.Errorf("sandbox git path is a symlink: %w", domain.ErrPermissionDenied)
 		}
 	}
-	f, err := os.OpenFile(p, os.O_RDONLY|oNoFollow, 0)
+	f, err := openRegular(p)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	return io.ReadAll(io.LimitReader(f, 1<<20))
+	return io.ReadAll(ctxReader{ctx, io.LimitReader(f, 1<<20)})
+}
+
+// openRegular opens p for reading without following a final symlink or
+// blocking on a FIFO or device the sandbox may have swapped in, then
+// requires the opened file to be regular.
+func openRegular(p string) (*os.File, error) {
+	if info, err := os.Lstat(p); err != nil {
+		return nil, err
+	} else if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("sandbox git path is not a regular file: %w", domain.ErrPermissionDenied)
+	}
+	f, err := os.OpenFile(p, os.O_RDONLY|oNoFollow|oNonBlock, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open sandbox git path: %w: %w", domain.ErrPermissionDenied, err)
+	}
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		f.Close()
+		return nil, fmt.Errorf("sandbox git path is not a regular file: %w", domain.ErrPermissionDenied)
+	}
+	return f, nil
+}
+
+// ctxReader stops a copy once ctx is done.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }
 
 // copyObjects copies loose objects and packs, regular files only, from the
-// untrusted src into dst. Everything else (alternates, symlinks) is skipped.
-func copyObjects(src, dst string) error {
+// untrusted src into dst. Everything else (alternates, symlinks, FIFOs) is
+// skipped or refused, and the copy stops with ctx or at maxImportBytes.
+func copyObjects(ctx context.Context, src, dst string) error {
 	if info, err := os.Lstat(src); err != nil || !info.IsDir() {
 		return fmt.Errorf("sandbox objects dir: %w", domain.ErrInvalid)
 	}
+	budget := int64(maxImportBytes)
 	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		rel, err := filepath.Rel(src, p)
@@ -272,7 +317,7 @@ func copyObjects(src, dst string) error {
 		if d.IsDir() || !d.Type().IsRegular() || (!looseObject.MatchString(rel) && !packFile.MatchString(rel)) {
 			return nil
 		}
-		in, err := os.OpenFile(p, os.O_RDONLY|oNoFollow, 0)
+		in, err := openRegular(p)
 		if err != nil {
 			return err
 		}
@@ -285,7 +330,12 @@ func copyObjects(src, dst string) error {
 		if err != nil {
 			return err
 		}
-		if _, err := io.Copy(f, in); err != nil {
+		n, err := io.Copy(f, ctxReader{ctx, io.LimitReader(in, budget+1)})
+		budget -= n
+		if err == nil && budget < 0 {
+			err = fmt.Errorf("sandbox git objects exceed the import limit: %w", domain.ErrInvalid)
+		}
+		if err != nil {
 			f.Close()
 			return err
 		}

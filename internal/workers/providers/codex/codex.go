@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -42,7 +43,11 @@ type Config struct {
 	EnvAllowlist  []string
 	SessionIDKey  []byte
 	Models        []workers.ModelCapability
-	Logger        *slog.Logger
+	// Home is the account's isolated CODEX_HOME. When set, every probe and
+	// session runs with CODEX_HOME=Home (through env(1)) and the variable is
+	// never taken from the launcher's environment.
+	Home   string
+	Logger *slog.Logger
 }
 
 // New configures a Codex headless worker. The version and authentication probe
@@ -61,10 +66,18 @@ func New(cfg Config) (*headless.Worker, error) {
 		}
 	}
 	env := append([]string(nil), cfg.EnvAllowlist...)
-	if len(env) == 0 {
+	if cfg.Home != "" {
+		if !filepath.IsAbs(cfg.Home) || filepath.Clean(cfg.Home) != cfg.Home || cfg.Home == "/" {
+			return nil, &workers.Error{
+				Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderCodex,
+				Transport: Transport, Diagnostic: "Codex home must be a clean absolute directory dedicated to the account",
+			}
+		}
+		env = slices.DeleteFunc(env, func(n string) bool { return n == "CODEX_HOME" })
+	} else if len(env) == 0 {
 		env = []string{"CODEX_HOME"}
 	}
-	if !slices.Contains(env, "CODEX_HOME") {
+	if cfg.Home == "" && !slices.Contains(env, "CODEX_HOME") {
 		return nil, &workers.Error{
 			Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderCodex,
 			Transport: Transport, Diagnostic: "allowlist CODEX_HOME for an isolated Codex account",
@@ -86,12 +99,15 @@ func New(cfg Config) (*headless.Worker, error) {
 	if launcher == nil {
 		launcher = workers.LocalLauncher{}
 	}
+	if cfg.Home != "" {
+		launcher = homeLauncher{next: launcher, executable: cfg.Executable, home: cfg.Home}
+	}
 	return headless.New(headless.Spec{
 		Provider:      workers.ProviderCodex,
 		Transport:     Transport,
 		CredentialRef: cfg.CredentialRef,
 		Executable:    cfg.Executable,
-		Launcher:      probeLauncher{next: launcher, allowedEnv: env},
+		Launcher:      probeLauncher{next: launcher, allowedEnv: env, home: cfg.Home != ""},
 		ProbeDir:      cfg.ProbeDir,
 		EnvAllowlist:  env,
 		ProbeArgs:     []string{probeArgs},
@@ -210,10 +226,14 @@ func parseProbe(out headless.ProbeOutput) (headless.ProbeResult, error) {
 type probeLauncher struct {
 	next       workers.Launcher
 	allowedEnv []string
+	// home reports that the next launcher sets CODEX_HOME itself.
+	home bool
 }
 
 func (l probeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (workers.Process, error) {
-	if !slices.Contains(req.EnvAllowlist, "CODEX_HOME") {
+	if l.home {
+		req.EnvAllowlist = slices.DeleteFunc(slices.Clone(req.EnvAllowlist), func(n string) bool { return n == "CODEX_HOME" })
+	} else if !slices.Contains(req.EnvAllowlist, "CODEX_HOME") {
 		return nil, &workers.Error{
 			Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderCodex,
 			Transport: Transport, Diagnostic: "Codex process must use an explicitly configured CODEX_HOME",
@@ -452,4 +472,24 @@ func usageItems(usage *struct {
 			Unit: "tokens", Source: workers.SourceProvider,
 		},
 	}}}
+}
+
+// homeLauncher runs the pinned CLI as `env CODEX_HOME=<home> <cli> ...`.
+type homeLauncher struct {
+	next       workers.Launcher
+	executable string
+	home       string
+}
+
+func (l homeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (workers.Process, error) {
+	if req.Executable != l.executable {
+		return nil, &workers.Error{
+			Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderCodex,
+			Transport: Transport, Diagnostic: "launch executable is not the pinned Codex CLI",
+		}
+	}
+	req.EnvAllowlist = slices.DeleteFunc(slices.Clone(req.EnvAllowlist), func(n string) bool { return n == "CODEX_HOME" })
+	req.Args = append([]string{"CODEX_HOME=" + l.home, l.executable}, req.Args...)
+	req.Executable = "/usr/bin/env"
+	return l.next.Start(ctx, req)
 }
