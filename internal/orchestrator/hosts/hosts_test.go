@@ -927,14 +927,23 @@ type memIntents struct {
 func (m *memIntents) RecordLaunch(_ context.Context, in LaunchIntent) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	o := in.Owner
+	if in.ID == uuid.Nil || o.WorkspaceID.IsZero() || (o.JobID.IsZero() && o.RunID.IsZero()) {
+		return errors.New("launch intent incomplete")
+	}
+	if _, dup := m.m[in.ID]; dup {
+		return nil // ON CONFLICT DO NOTHING
+	}
 	m.m[in.ID] = in
 	return nil
 }
 
-func (m *memIntents) SettleLaunch(_ context.Context, _ domain.WorkspaceID, id uuid.UUID) error {
+func (m *memIntents) SettleLaunch(_ context.Context, ws domain.WorkspaceID, id uuid.UUID) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.m, id)
+	if in, ok := m.m[id]; ok && in.Owner.WorkspaceID == ws {
+		delete(m.m, id)
+	}
 	return nil
 }
 

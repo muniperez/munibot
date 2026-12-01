@@ -30,6 +30,7 @@ func (h *Hosts) ConfirmStopped(ctx context.Context, j domain.Job, f domain.Fence
 	if err := h.checkFence(ctx, j, f); err != nil {
 		return false, err
 	}
+	defer h.watch(jobKey{ws: j.WorkspaceID, job: j.ID})()
 	inflight, begun := h.launchState(j.WorkspaceID, j.ID)
 	if inflight > 0 {
 		return false, nil
@@ -45,6 +46,10 @@ func (h *Hosts) ConfirmStopped(ctx context.Context, j domain.Job, f domain.Fence
 	}
 	if err := h.reconcileLaunches(ctx, jobKey{ws: j.WorkspaceID, job: j.ID}, job); err != nil {
 		return false, fmt.Errorf("reconcile launch intents: %w", err)
+	}
+	if inflight, after := h.launchState(j.WorkspaceID, j.ID); inflight > 0 || after != begun {
+		// A creation began and settled while intents were listed.
+		return false, nil
 	}
 	if h.d.Preserver != nil {
 		trees, err := h.d.Worktrees.ListWorktrees(ctx)
@@ -109,6 +114,7 @@ func (s sessionStopper) ConfirmStopped(ctx context.Context, run domain.Run) erro
 	// before the first scan and recheck after the last.
 	track := s.h.d.Intents != nil
 	key := ownerKey(ports.ResourceOwner{WorkspaceID: run.WorkspaceID, JobID: run.JobID, RunID: run.ID})
+	defer s.h.watch(key)()
 	startInflight, begun := s.h.launchStateKey(key)
 	if run.JobID.IsZero() && startInflight > 0 {
 		return errLaunchUnsettled("a chat sandbox creation is in flight")
@@ -124,6 +130,9 @@ func (s sessionStopper) ConfirmStopped(ctx context.Context, run domain.Run) erro
 	}
 	if err := s.h.reconcileLaunches(ctx, key, match); err != nil {
 		return fmt.Errorf("reconcile launch intents: %w", err)
+	}
+	if inflight, after := s.h.launchStateKey(key); track && (inflight > 0 || after != begun) {
+		return errLaunchUnsettled("a sandbox creation raced the intent reconciliation")
 	}
 	return nil
 }

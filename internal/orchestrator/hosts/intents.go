@@ -94,6 +94,7 @@ func (h *Hosts) reconcileLaunches(ctx context.Context, key jobKey, match func(po
 	if h.d.Intents == nil {
 		return nil
 	}
+	defer h.watch(key)()
 	ws := key.ws
 	var intents []LaunchIntent
 	var err error

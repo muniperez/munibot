@@ -103,7 +103,9 @@ func (h *Hosts) ReleaseChat(ctx context.Context, run domain.Run) error {
 	}
 	owner := ChatOwner(run)
 	match := func(o ports.ResourceOwner) bool { return o == owner }
-	if err := h.stopAll(ctx, match); err != nil {
+	// Confirm the stop first: an unsettled launch intent means a sandbox
+	// may still appear, so the run must stay open for recovery.
+	if err := h.Sessions().ConfirmStopped(ctx, run); err != nil {
 		return err
 	}
 	boxes, err := h.attributed(ctx, match)

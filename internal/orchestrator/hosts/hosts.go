@@ -168,6 +168,9 @@ type launchCount struct {
 	// inflight counts creations in progress; begun counts every creation
 	// ever started.
 	inflight, begun int
+	// watchers counts stop scans observing the entry; an idle entry nobody
+	// watches is retired so the registry stays bounded.
+	watchers int
 }
 
 // launching registers a sandbox creation for the job; the returned func
@@ -190,6 +193,34 @@ func (h *Hosts) launchingKey(k jobKey) func() {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		c.inflight--
+		h.retire(k, c)
+	}
+}
+
+// watch keeps the key's registry entry alive, so begun cannot reset under a
+// stop scan, until the returned func is called. Take it before the first
+// launchState snapshot.
+func (h *Hosts) watch(k jobKey) func() {
+	h.mu.Lock()
+	c := h.launches[k]
+	if c == nil {
+		c = &launchCount{}
+		h.launches[k] = c
+	}
+	c.watchers++
+	h.mu.Unlock()
+	return func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		c.watchers--
+		h.retire(k, c)
+	}
+}
+
+// retire drops an idle, unwatched entry. h.mu must be held.
+func (h *Hosts) retire(k jobKey, c *launchCount) {
+	if c.inflight <= 0 && c.watchers <= 0 && h.launches[k] == c {
+		delete(h.launches, k)
 	}
 }
 

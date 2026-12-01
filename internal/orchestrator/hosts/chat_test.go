@@ -151,3 +151,33 @@ func TestStartChatRecordsDurableLaunchIntent(t *testing.T) {
 		t.Fatal("expired intent not settled")
 	}
 }
+
+func TestChatLaunchRegistryStaysBoundedAndReleaseHonorsIntents(t *testing.T) {
+	f := newFixture(t, domain.JobPlanning)
+	intents := &memIntents{m: map[uuid.UUID]LaunchIntent{}}
+	f.h.d.Intents = intents
+	for range 20 {
+		run := f.chatRun()
+		f.must(f.h.Sessions().ConfirmStopped(f.ctx, run))
+		end, err := f.h.beginLaunch(f.ctx, ChatOwner(run))
+		f.must(err)
+		end(true)
+	}
+	if n := len(f.h.launches); n != 0 {
+		t.Fatalf("launch registry kept %d idle entries", n)
+	}
+
+	run := f.chatRun()
+	end, err := f.h.beginLaunch(f.ctx, ChatOwner(run))
+	f.must(err)
+	end(false) // ambiguous create keeps its intent
+	if err := f.h.ReleaseChat(f.ctx, run); domain.CodeOf(err) != "launch_unsettled" {
+		t.Fatalf("ReleaseChat with an unsettled intent = %v, want launch_unsettled", err)
+	}
+	f.clock.Advance(f.h.o.LaunchTimeout + time.Second)
+	f.h.boot = f.h.boot.Add(-2 * f.h.o.LaunchTimeout)
+	f.must(f.h.ReleaseChat(f.ctx, run))
+	if intents.len() != 0 {
+		t.Fatal("expired intent not settled on release")
+	}
+}
