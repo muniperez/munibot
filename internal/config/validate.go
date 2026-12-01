@@ -283,8 +283,12 @@ func (v *validator) egress(e Egress, required bool) {
 		v.add("sandbox.egress.deny_cidrs", "must list at most 256 CIDRs")
 	}
 	for i, c := range e.DenyCIDRs {
-		if _, err := netip.ParsePrefix(c); err != nil {
+		p, err := netip.ParsePrefix(c)
+		switch {
+		case err != nil:
 			v.add(fmt.Sprintf("sandbox.egress.deny_cidrs[%d]", i), "must be an IPv4 or IPv6 CIDR such as 203.0.113.0/24")
+		case p.Addr().Is4In6():
+			v.add(fmt.Sprintf("sandbox.egress.deny_cidrs[%d]", i), "must not be an IPv4-mapped IPv6 prefix; write the IPv4 CIDR instead")
 		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -285,6 +286,28 @@ func TestProxyRefusesNonPublicResolution(t *testing.T) {
 	}
 	if !strings.Contains(p.logs.String(), "refused addresses") {
 		t.Errorf("missing refused-address denial log: %s", p.logs)
+	}
+}
+
+func TestDialerRefusesConfiguredDenyRanges(t *testing.T) {
+	deny := []netip.Prefix{netip.MustParsePrefix("8.8.8.0/24"), netip.MustParsePrefix("2606:4700::/32")}
+	res := fakeResolver{"v4.test": {netip.MustParseAddr("8.8.8.8")}, "v6.test": {netip.MustParseAddr("2606:4700::1111")}}
+	allow, err := ParseAllowlist([]string{"v4.test", "v6.test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for host, ip := range map[string]string{"v4.test": "8.8.8.8", "v6.test": "2606:4700::1111"} {
+		a := netip.MustParseAddr(ip)
+		if !(&dialer{o: Options{}}).permitted(a) {
+			t.Fatalf("%s is refused without a deny range; the test would prove nothing", ip)
+		}
+		d := &dialer{o: Options{Allow: allow, Resolver: res, Deny: deny, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}}
+		if d.permitted(a) {
+			t.Errorf("permitted(%s) with deny %v", ip, deny)
+		}
+		if _, err := d.dial(context.Background(), "tcp", host+":443"); !errors.Is(err, ErrDenied) {
+			t.Errorf("dial %s = %v, want ErrDenied", host, err)
+		}
 	}
 }
 

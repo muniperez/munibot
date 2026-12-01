@@ -345,9 +345,11 @@ func TestEgressProxyDeniesConfiguredCIDRs(t *testing.T) {
 
 func TestEgressRejectsInvalidDenyCIDR(t *testing.T) {
 	eg := testEgress
-	eg.DenyCIDRs = []string{"not-a-cidr"}
-	if _, err := NewManager(newNetEngine(), Options{Instance: "i1", Egress: eg}); err == nil {
-		t.Fatal("New accepted an invalid deny CIDR")
+	for _, c := range []string{"not-a-cidr", "::ffff:10.0.0.0/104"} {
+		eg.DenyCIDRs = []string{c}
+		if _, err := NewManager(newNetEngine(), Options{Instance: "i1", Egress: eg}); err == nil {
+			t.Errorf("NewManager accepted deny CIDR %q", c)
+		}
 	}
 }
 

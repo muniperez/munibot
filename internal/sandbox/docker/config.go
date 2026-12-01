@@ -281,8 +281,12 @@ func (o Options) withDefaults() (Options, resolved, error) {
 			return invalid("egress allowed hosts: %v", err)
 		}
 		for _, c := range o.Egress.DenyCIDRs {
-			if _, err := netip.ParsePrefix(c); err != nil {
+			p, err := netip.ParsePrefix(c)
+			if err != nil {
 				return invalid("egress deny CIDR %q: %v", c, err)
+			}
+			if p.Addr().Is4In6() {
+				return invalid("egress deny CIDR %q is an IPv4-mapped IPv6 prefix; write the IPv4 CIDR instead", c)
 			}
 		}
 		if o.Egress.ProxyImage == "" {
