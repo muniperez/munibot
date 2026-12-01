@@ -41,36 +41,37 @@ func (q *fakeQueue) Stop(context.Context) error  { q.started = false; return nil
 // nopEngine satisfies docker.Engine; Build never calls it.
 type nopEngine struct{ docker.Engine }
 
+// nopStatus satisfies DiscordStatus; Build never calls it.
+type nopStatus struct{ DiscordStatus }
+
 func baseConfig(t *testing.T) *config.Config {
 	t.Helper()
+	bin, homes := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	return &config.Config{
 		Tailscale: config.Tailscale{Hostname: "munibot", StateDir: t.TempDir()},
 		Workers: config.Workers{
 			Enabled:  []string{"claude", "codex"},
 			Versions: map[string]string{"codex": "0.172.0"},
+			Accounts: []config.Account{
+				{ID: "claude-main", Provider: "claude", Executable: filepath.Join(bin, "claude"), Version: "2.1.0", HomeDir: filepath.Join(homes, "claude", "main"), Concurrency: 1},
+				{ID: "codex-main", Provider: "codex", Executable: filepath.Join(bin, "codex"), Version: "0.172.0", HomeDir: filepath.Join(homes, "codex", "main"), Concurrency: 1},
+			},
+			Attestations: []config.Attestation{
+				{Provider: "codex", Version: "0.172.0", Account: "codex-main", Transport: "codex-exec", VerifiedAt: "2026-01-01", Claims: []string{"auth"}},
+			},
 			Capacity: config.Capacity{
 				Work: config.Pool{Global: 1, Workspace: 1, Provider: 1, Account: 1},
 				Chat: config.Pool{Global: 1, Workspace: 1, Provider: 1, Account: 1},
 			},
+			// Accounts advertise their route models; an unrouted account is
+			// not registered.
+			Routes: config.Routes{Default: config.RoleRoutes{Planner: []config.Candidate{{Provider: "codex", Transport: "codex-exec", Model: "gpt-5.5", Account: "codex-main"}}}},
 		},
 		Sandbox: config.Sandbox{Root: t.TempDir(), SessionTimeout: time.Hour},
 		Policy:  config.Policy{Default: config.PolicyNone},
-	}
-}
-
-// fakeCLIs resolves only the named binaries, as executables in a temp dir.
-func fakeCLIs(t *testing.T, names ...string) func(string) (string, error) {
-	dir := t.TempDir()
-	for _, n := range names {
-		if err := os.WriteFile(filepath.Join(dir, n), []byte("#!/bin/sh\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return func(name string) (string, error) {
-		if !slices.Contains(names, name) {
-			return "", errors.New("not found")
-		}
-		return filepath.Join(dir, name), nil
 	}
 }
 
@@ -81,7 +82,7 @@ func build(t *testing.T, cfg *config.Config, mod func(*Deps)) (*Graph, *fakeQueu
 	d := Deps{
 		Config: cfg, StateDir: t.TempDir(), Store: store,
 		NewQueue: func(h queue.Handler) (QueueRunner, error) { fq.handler = h; return fq, nil },
-		Engine:   nopEngine{}, LookPath: fakeCLIs(t, "codex"),
+		Engine:   nopEngine{}, DiscordStatus: nopStatus{},
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Boot: "boot-1",
 	}
 	if mod != nil {
@@ -110,7 +111,7 @@ func TestBuildWiresGraphFromConfig(t *testing.T) {
 	if !slices.Equal(g.Handlers, wantKinds) {
 		t.Errorf("handlers = %v, want %v", g.Handlers, wantKinds)
 	}
-	// claude is enabled but its CLI is missing; only codex is wired.
+	// claude's account CLI is missing; only codex is wired.
 	if !slices.Equal(g.Providers, []string{"codex"}) {
 		t.Errorf("providers = %v", g.Providers)
 	}
@@ -144,7 +145,7 @@ func TestBuildWiresEnabledAdapters(t *testing.T) {
 	cfg := baseConfig(t)
 	cfg.Discord = config.Discord{Enabled: true, BotToken: config.SecretRef{Env: "TEST_DISCORD_TOKEN"}, AllowedChannelIDs: []string{"42"}}
 	cfg.GitHub = config.GitHub{AppID: 1, InstallationID: 2, PrivateKey: config.SecretRef{File: keyFile}}
-	cfg.Workers.Enabled = nil
+	cfg.Workers.Enabled, cfg.Workers.Accounts = nil, nil
 	cfg.Projects = []config.Project{{Name: "p", Repo: "o/r", BaseBranch: "main"}}
 
 	g, _ := build(t, cfg, func(d *Deps) { d.HealthAddr = "127.0.0.1:0" })
@@ -173,7 +174,7 @@ func TestBuildFailsOnMissingEnabledSecret(t *testing.T) {
 	cfg.Discord = config.Discord{Enabled: true, BotToken: config.SecretRef{Env: "TEST_UNSET_DISCORD_TOKEN"}}
 	store := portstest.NewStore(nil)
 	_, err := Build(context.Background(), Deps{
-		Config: cfg, StateDir: t.TempDir(), Store: store, Engine: nopEngine{}, LookPath: fakeCLIs(t),
+		Config: cfg, StateDir: t.TempDir(), Store: store, Engine: nopEngine{},
 		NewQueue: func(queue.Handler) (QueueRunner, error) { return &fakeQueue{Store: store}, nil },
 		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})

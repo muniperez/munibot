@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/muniperez/munibot/internal/workers"
 	"github.com/muniperez/munibot/internal/workers/headless"
@@ -38,7 +39,20 @@ type Config struct {
 	// probes and sessions. It defaults to empty because the credential
 	// variable name is not documented.
 	EnvAllowlist []string
+	// Models lists the operator-configured models this account may run,
+	// reported as non-authoritative capabilities.
+	Models []workers.ModelCapability
+	// Verification records the operator's attestation of a live smoke run of
+	// CLIVersion with this adapter. While zero, the registry will not select
+	// this worker.
+	Verification Verification
 	Logger       *slog.Logger
+}
+
+// Verification is the evidence from a live smoke run of an exact CLI release.
+type Verification struct {
+	At          time.Time
+	TestedRange string
 }
 
 // New configures a Grok headless worker.
@@ -58,7 +72,13 @@ func New(cfg Config) (*headless.Worker, error) {
 		ProbeDir:      cfg.ProbeDir,
 		EnvAllowlist:  append([]string(nil), cfg.EnvAllowlist...),
 		ProbeArgs:     []string{"auth", "status", "--json"},
-		ParseProbe:    parseProbe,
+		ParseProbe: func(o headless.ProbeOutput) (headless.ProbeResult, error) {
+			res, err := parseProbe(o)
+			if err == nil {
+				res.Models = append([]workers.ModelCapability(nil), cfg.Models...)
+			}
+			return res, err
+		},
 		AcceptVersion: func(version string) bool { return version == cfg.CLIVersion },
 		BuildCommand:  buildCommand,
 		NewParser:     func() headless.Parser { return headless.NewJSONLParser(mapStreamLine) },
@@ -85,7 +105,9 @@ func New(cfg Config) (*headless.Worker, error) {
 		AdapterVersion: adapterVersion,
 		// Verification is intentionally empty until a pinned CLI build is
 		// tested. The registry therefore cannot select this provider by default.
-		Logger: cfg.Logger,
+		Logger:      cfg.Logger,
+		TestedRange: cfg.Verification.TestedRange,
+		VerifiedAt:  cfg.Verification.At,
 	})
 }
 

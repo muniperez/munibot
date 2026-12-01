@@ -53,8 +53,9 @@ type Service struct {
 
 func JobBranch(id domain.JobID) string { return "munibot/job/" + id.String() }
 
-func TaskBranch(id domain.JobID, key string) string {
-	return "munibot/task/" + id.String() + "/" + key
+// TaskBranch names a subtask branch: munibot/task/<job-id>/<subtask-id>, matching dispatch.
+func TaskBranch(id domain.JobID, task string) string {
+	return "munibot/task/" + id.String() + "/" + task
 }
 
 func precondition(code, message string) error {

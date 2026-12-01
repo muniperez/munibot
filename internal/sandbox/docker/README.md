@@ -20,14 +20,25 @@ exec with stdio attached (no shell, no TTY). Build the engine with
   unbounded. Effective limits must be within 0.01–512 CPUs, 16 MiB–4 TiB
   memory, and 16–4194304 PIDs.
 - The task worktree bind-mounted read-write at `/workspace` (read-only when
-  `SandboxSpec.ReadOnly`). It is the only writable host path. Bind mounts keep
+  `SandboxSpec.ReadOnly`). It and the sandbox's own Git dir (below) are the
+  only writable host paths. Bind mounts keep
   host ownership, so the worktree must be writable by the sandbox uid/gid.
 - For a linked worktree (`.git` file, as created by `internal/sandbox/worktree`),
   the repository's common Git dir (`<root>/mirrors/<repo>.git`) is mounted
   **read-only** at the same absolute path the `.git` file names, so read-only
-  Git commands (`status`, `diff`, `log`) work. Commits, fetches, and other
-  writes to Git metadata fail; the control plane collects changes from the
-  worktree on the host. The layout is verified first: the gitdir must be
+  Git commands (`status`, `diff`, `log`) work and the mirror is never written
+  from a sandbox. A writable sandbox also gets its own Git dir, mounted
+  read-write at `/munibot/git` (`GIT_DIR`, with `GIT_WORK_TREE=/workspace`):
+  HEAD is the task branch, objects borrow the mirror's through alternates, and
+  the index is copied from the worktree. Commits inside the sandbox write only
+  this directory (`<WorktreeRoot>/sandboxes/<name>/git`, labeled
+  `io.munibot.git`). `StopSandbox` imports the task branch once the container
+  has stopped: it copies only regular loose-object and pack files into a
+  daemon-created repository, fetches from it into the mirror with
+  `fetch.fsckObjects`, and fast-forwards the task branch from the commit it had
+  at creation (compare-and-swap). Other refs, rewritten history, symlinked refs,
+  and the sandbox's Git config are never used. Import is idempotent;
+  `RemoveSandbox` deletes the directory. The layout is verified first: the gitdir must be
   `<common>/worktrees/<name>` inside `Options.WorktreeRoot`, and its
   `gitdir` back-pointer must name this worktree's `.git`. A symlinked `.git`
   or any other layout is refused. `safe.directory=*` is set through the
@@ -36,10 +47,12 @@ exec with stdio attached (no shell, no TTY). Build the engine with
   `Options.Egress.Network` and `Options.Egress.ProxyURL` are configured.
   The network must be operator-created with `docker network create
   --internal` (verified on every allowlist create; `host`, `bridge`,
-  `container:*` and similar modes are rejected), and its only reachable
-  egress must be the allowlisting proxy. Docker cannot filter by host name,
-  so the proxy enforces `AllowedHosts` (exposed as the
-  `io.munibot.allowed-hosts` label; `HTTP(S)_PROXY` points at the proxy).
+  `container:*` and similar modes are rejected), and `HTTP(S)_PROXY` points
+  at `ProxyURL`. **The host allowlist is not enforced by this package or
+  MuniBot yet.** `AllowedHosts` is only recorded as the
+  `io.munibot.allowed-hosts` label. Docker cannot filter by host name, and
+  MuniBot does not run, configure, or check the proxy. Restricting egress to
+  the allowed hosts requires the operator to run and configure that proxy.
 - `io.munibot.*` labels (instance, workspace, job, subtask, run) used by
   `ListSandboxes` for orphan reconciliation. Lifecycle calls refuse
   containers that lack this instance's labels.
@@ -61,6 +74,12 @@ For a provider listed in `Options.Credentials`, the account home
 `<Root>/<CredentialRef>` is mounted read-only at `Target`. A provider without
 an entry cannot run with credentials (`ErrFailedPrecondition`); there is no
 fallback to other accounts or API keys.
+
+`Options.AccountCredentials` instead names each account's own home. Account
+homes and credential roots must not overlap (be equal, nested, or contain one
+another), checked lexically at construction and again after resolving
+symlinks before each bind, so an alias cannot expose another account's
+credentials.
 
 Read-only only prevents modification. Any process in the sandbox, including
 untrusted repository code the agent runs, can read the mounted credentials

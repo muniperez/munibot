@@ -172,7 +172,7 @@ func scopedToPlan(paths []string, plan domain.Plan) bool {
 }
 
 func (s Service) prepare(ctx context.Context, j domain.Job, p domain.Project, t domain.Subtask, artifacts []domain.Artifact) (string, error) {
-	actual, err := s.Refs.ResolveRef(ctx, p.Repository, TaskBranch(j.ID, t.Key))
+	actual, err := s.Refs.ResolveRef(ctx, p.Repository, TaskBranch(j.ID, t.ID.String()))
 	if err != nil {
 		return "", fmt.Errorf("resolve successful task ref: %w", err)
 	}

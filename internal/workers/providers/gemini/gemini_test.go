@@ -324,3 +324,38 @@ func permissionTurn(t *acptest.Turn) (acpsdk.PromptResponse, error) {
 	}
 	return acpsdk.PromptResponse{StopReason: acpsdk.StopReasonCancelled}, nil
 }
+
+func TestSessionModelIsPassedToCLI(t *testing.T) {
+	peer := acptest.New(acptest.Options{AgentVersion: version})
+	c := config(t, peer)
+	c.Models = []workers.ModelCapability{{ID: "gemini-2.5-pro"}}
+	w, err := gemini.New(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := request(t)
+	req.Model = "gemini-2.5-pro"
+	s, err := w.Start(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+	var started bool
+	for _, l := range peer.Launches() {
+		if slices.Equal(l.Args, []string{"HOME=" + providerHome(t), executable, "--approval-mode", "default", "--acp", "--model", "gemini-2.5-pro"}) {
+			started = true
+		}
+	}
+	if !started {
+		t.Fatalf("no session launch with --model: %+v", peer.Launches())
+	}
+
+	req.Model = "gemini-other"
+	if _, err := w.Start(t.Context(), req); err == nil {
+		t.Fatal("unconfigured model started")
+	}
+	c.Models = []workers.ModelCapability{{ID: "--yolo"}}
+	if _, err := gemini.New(c); err == nil {
+		t.Fatal("flag-like model accepted")
+	}
+}

@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,14 +19,6 @@ import (
 	"github.com/muniperez/munibot/internal/github/intake"
 	"github.com/muniperez/munibot/internal/ports"
 )
-
-// mirrorPath mirrors worktree.Manager's bare mirror layout.
-//
-// Upstream gap (#25): worktree.Manager does not export its mirror path, which
-// validate.GitCLI and delivery.Options.RepoDir need.
-func mirrorPath(root string, repo domain.Repository) string {
-	return filepath.Join(root, "mirrors", strconv.FormatInt(repo.ID, 10)+".git")
-}
 
 // readOnlyToken returns a contents:read installation token scoped to repo.
 func readOnlyToken(c *ghclient.Client) func(context.Context, domain.Repository) (string, error) {
@@ -115,13 +105,50 @@ func (l *lazyDelivery) UpdateIssueComment(ctx context.Context, r domain.Reposito
 	return d.UpdateIssueComment(ctx, r, id, body)
 }
 
-func newGitHubDelivery(cfg config.GitHub, key []byte, c *ghclient.Client, worktreeRoot string, log *slog.Logger) *lazyDelivery {
+// GitHubEndpoints overrides GitHub's API and git endpoints (tests and
+// GitHub Enterprise). Zero values use github.com.
+type GitHubEndpoints struct {
+	APIURL    string
+	GitURL    string
+	Transport http.RoundTripper
+	// AllowLocalRemotes permits file-path git remotes (tests only).
+	AllowLocalRemotes bool
+}
+
+// newGitHubDelivery builds delivery for the configured App. The bot identity
+// comes from github.bot_id/bot_login when configured; otherwise it is
+// resolved lazily from the App's slug.
+func newGitHubDelivery(cfg config.GitHub, key []byte, c *ghclient.Client, repoDir func(domain.Repository) (string, error),
+	ep GitHubEndpoints, log *slog.Logger) ports.GitHubDelivery {
+	opts := delivery.Options{
+		ClientFor: func(inst int64) (delivery.Client, error) {
+			if inst != cfg.InstallationID {
+				return nil, domain.Permanent(domain.KindPermissionDenied, "github_installation_unknown", "repository installation is not configured", nil)
+			}
+			return c, nil
+		},
+		RepoDir: repoDir, GitBaseURL: ep.GitURL, BotID: cfg.BotID, BotLogin: cfg.BotLogin, Logger: log,
+	}
+	if opts.BotID != 0 || opts.BotLogin != "" {
+		if d, err := delivery.New(opts); err == nil {
+			return d
+		}
+	}
 	return &lazyDelivery{resolve: func(ctx context.Context) (ports.GitHubDelivery, error) {
-		atr, err := ghinstallation.NewAppsTransport(http.DefaultTransport, cfg.AppID, key)
+		base := ep.Transport
+		if base == nil {
+			base = http.DefaultTransport
+		}
+		atr, err := ghinstallation.NewAppsTransport(base, cfg.AppID, key)
 		if err != nil {
 			return nil, err
 		}
-		gh, err := github.NewClient(github.WithHTTPClient(&http.Client{Transport: atr, Timeout: 30 * time.Second}))
+		urls := github.WithURLs(nil, nil)
+		if ep.APIURL != "" {
+			atr.BaseURL = strings.TrimRight(ep.APIURL, "/")
+			urls = github.WithURLs(&ep.APIURL, nil)
+		}
+		gh, err := github.NewClient(github.WithHTTPClient(&http.Client{Transport: atr, Timeout: 30 * time.Second}), urls)
 		if err != nil {
 			return nil, err
 		}
@@ -132,17 +159,9 @@ func newGitHubDelivery(cfg config.GitHub, key []byte, c *ghclient.Client, worktr
 		if app.GetSlug() == "" {
 			return nil, errors.New("github app has no slug")
 		}
-		return delivery.New(delivery.Options{
-			ClientFor: func(inst int64) (delivery.Client, error) {
-				if inst != cfg.InstallationID {
-					return nil, domain.Permanent(domain.KindPermissionDenied, "github_installation_unknown", "repository installation is not configured", nil)
-				}
-				return c, nil
-			},
-			RepoDir:  func(r domain.Repository) (string, error) { return mirrorPath(worktreeRoot, r), nil },
-			BotLogin: app.GetSlug() + "[bot]",
-			Logger:   log,
-		})
+		o := opts
+		o.BotLogin = app.GetSlug() + "[bot]"
+		return delivery.New(o)
 	}}
 }
 

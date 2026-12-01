@@ -22,7 +22,8 @@ Rules that apply everywhere:
 | `github` | `oauth_client_id` | Public OAuth client ID for GitHub device-flow linking. No client secret is configured. Empty disables GitHub linking. |
 | `workers` | `enabled`, `versions` | Providers: `claude`, `codex`, `copilot`, `gemini`, `grok`, `muse`, `opencode`. Every enabled provider needs a pinned version. |
 | `workers.capacity` | `work` / `chat` pools: `global`, `workspace`, `provider`, `account` | Defaults: work 4/2/4/2, chat 1/1/1/1. Chat slots are never loaned to work. |
-| `sandbox` | `root`, `session_timeout` | `root` absolute; timeout default `1h`. |
+| `sandbox` | `root`, `session_timeout`, `image` | `root` absolute; timeout default `1h`. `image` is the digest-pinned worker image (`name@sha256:...`, built from `deploy/worker-image`); required once any route is configured. |
+| `sandbox.egress` | `network`, `proxy_url`, `allowed_hosts` | Restricted provider egress for planner, implementer, and reviewer sandboxes; required once any route is configured. See [Sandbox egress](#sandbox-egress). |
 | `policy` | `default` | `none` (default), `plan`, or `plan_and_publish`. |
 | `projects[]` | `name`, `repo`, `base_branch`, `allowed_branches`, `policy` | `repo` is `owner/name`. `base_branch` defaults to `main`; `allowed_branches` defaults to the base branch; `policy` overrides `policy.default` for that project. |
 
@@ -33,8 +34,8 @@ projects:
   - {name: example-app, repo: example-org/example-app}
 
 workers:
-  enabled: [claude, codex, opencode]
-  versions: {claude: "1.0.0", codex: "1.0.0", opencode: "1.0.0"}   # pinned CLI versions
+  enabled: [claude, codex]
+  versions: {claude: "1.0.0", codex: "1.0.0"}   # pinned CLI versions
   accounts:            # isolated credentials per provider login
     - id: claude-main
       provider: claude
@@ -45,37 +46,60 @@ workers:
       concurrency: 2                      # defaults to workers.capacity.work.account
     - {id: codex-main, provider: codex, executable: /usr/local/bin/codex, version: "1.0.0",
        home_dir: /var/lib/munibot/providers/codex/main}
-    - {id: opencode-main, provider: opencode, executable: /usr/local/bin/opencode, version: "1.0.0",
-       home_dir: /var/lib/munibot/providers/opencode/main}
   attestations:        # only attested combinations are selectable
-    - {provider: claude, version: "1.0.0", account: claude-main, transport: acp,
+    - {provider: claude, version: "1.0.0", account: claude-main, transport: claude-stream-json,
        verified_at: 2026-01-01, claims: [auth, streaming, cancel]}
-    - {provider: codex, version: "1.0.0", account: codex-main, transport: acp,
-       verified_at: 2026-01-01, claims: [auth, streaming, cancel]}
-    - {provider: opencode, version: "1.0.0", account: opencode-main, transport: acp,
+    - {provider: codex, version: "1.0.0", account: codex-main, transport: codex-exec,
        verified_at: 2026-01-01, claims: [auth, streaming, cancel]}
   routes:
     reviewer_distinct_provider: true
     default:
-      planner:     [{provider: claude, transport: acp, model: model-a, account: claude-main}]
-      implementer: [{provider: claude, transport: acp, model: model-a, account: claude-main}]
-      reviewer:    [{provider: codex,  transport: acp, model: model-b, account: codex-main}]
-      chat:        [{provider: claude, transport: acp, model: model-a, account: claude-main}]
+      planner:     [{provider: claude, transport: claude-stream-json, model: model-a, account: claude-main}]
+      implementer: [{provider: claude, transport: claude-stream-json, model: model-a, account: claude-main}]
+      reviewer:    [{provider: codex,  transport: codex-exec, model: model-b, account: codex-main}]
+      chat:        [{provider: claude, transport: claude-stream-json, model: model-a, account: claude-main}]
     projects:
       example-app:           # must be a configured project name
-        reviewer: [{provider: codex, transport: acp, model: model-c, account: codex-main}]
-    opencode_models:
-      - {requested_model: odd-model, account: opencode-main, transport: acp, model: odd-model}
+        reviewer: [{provider: codex, transport: codex-exec, model: model-c, account: codex-main}]
 ```
 
-This fragment is valid together with the required `database`, `tailscale.state_dir`, and `sandbox.root` settings; see [`example/munibot.yaml`](../example/munibot.yaml) for a full file.
+This fragment is valid together with the required `database`, `tailscale.state_dir`, `sandbox.root`, `sandbox.image`, and `sandbox.egress` settings; see [`example/munibot.yaml`](../example/munibot.yaml) for a full file.
 
-- **Accounts.** `id` is a unique lowercase identifier; `home_dir` values must differ between accounts; `credential_mount` is an absolute, clean, non-root path. The provider must appear in `workers.enabled`.
+- **Accounts.** `id` is a unique lowercase identifier; `home_dir` values must be isolated: no account's home may equal, contain, or sit inside another's, also after resolving symlinks; `credential_mount` is an absolute, clean, non-root path. The provider must appear in `workers.enabled`.
+- **How accounts run.** `munibot serve` probes each account's host CLI (`executable`, or the provider binary on `PATH`) with `HOME=home_dir`; an account whose CLI is missing is skipped with a warning. Task sessions run the pinned CLI from the worker image (`/opt/worker-clis/node_modules/.bin`). With `credential_mount`, the account's `home_dir` is mounted read-only at that path and used as the session home; without it, the session home is an empty `/home/worker`. The console login terminal runs the provider login with `HOME=home_dir`, so keep all `home_dir` values under one parent directory (for example `/var/lib/munibot/providers`). Each account advertises the models its routes name (Claude, Codex, Copilot, Gemini, Grok and Muse), so routing can match them; an account no route uses is skipped. Codex runs with `CODEX_HOME` set to the account home (`home_dir` on the host, `credential_mount` in sandboxes), never inherited from the daemon. Gemini checks its home on the daemon host, so set its `credential_mount` equal to its `home_dir`. Sandboxes run as the daemon's own uid:gid, so the daemon user can keep account homes at `0700`.
+- **Adapter transports.** An account is wired only when it has an attestation for the transport its adapter registers: `claude-stream-json` (claude), `codex-exec` (codex), `grok-headless` (grok), `muse-exec` (muse), and `acp` (copilot, gemini). Routes use the same transport names. `munibot serve` refuses to start with an enabled `opencode` account: the OpenCode adapter needs the daemon's own `HOME` and XDG directories to be the account's, which per-account sandbox homes cannot satisfy.
 - **Attestations** record that a provider + version + account + transport combination was verified on `verified_at` (RFC 3339 or `YYYY-MM-DD`) for the listed `claims`. Provider, version, and account must match an account entry. `transport` is `acp` or a provider headless-mode name. Duplicates are rejected. Upgrading a pinned CLI means verifying it again and updating the account `version` and its attestation together.
 - **Routes** choose ordered candidates per role (`planner`, `implementer`, `reviewer`, `chat`). If any route is configured, `default` must define planner, implementer, and reviewer. Every candidate must name an existing account of the same provider and an attested combination. Later candidates are explicit, recorded fallbacks, never silent ones.
 - **`routes.projects.<name>`** overrides the default candidates for only the roles it defines; other roles fall back to `default`. The key must match a `projects[].name`.
 - **`routes.reviewer_distinct_provider`** (default `true`) prefers a reviewer whose provider differs from the implementer's.
-- **`routes.opencode_models`** is the only way OpenCode is used. OpenCode is never a route candidate or a fallback for a native CLI. Each mapping needs an attested `opencode` account, and `requested_model` must not already be covered by a native route.
+- **`routes.opencode_models`** is the only way OpenCode is used (not yet by `munibot serve`, see above). OpenCode is never a route candidate or a fallback for a native CLI. Each mapping needs an attested `opencode` account, and `requested_model` must not already be covered by a native route.
+
+### Sandbox egress
+
+Planner, implementer, and reviewer sandboxes must reach their provider's API; check sandboxes get no network. Docker cannot filter by host name, so MuniBot attaches these sandboxes to an operator-created **internal** network and sets `HTTP(S)_PROXY` to `proxy_url` inside them. MuniBot refuses to start a sandbox unless the network exists and is `--internal`.
+
+> **MuniBot does not enforce the host allowlist yet.** It does not run, configure, or check the proxy. Whatever the proxy on that network permits, sandboxes can reach. You must run the proxy and configure it yourself to allow only your provider hosts. Without that, sandbox egress is unrestricted through the proxy.
+
+```sh
+docker network create --internal munibot-egress
+# Run a proxy (for example Squid or tinyproxy) attached to munibot-egress and
+# to an outbound network, and configure it yourself to allow only the
+# provider API hosts. MuniBot does not configure it.
+```
+
+```yaml
+sandbox:
+  egress:
+    network: munibot-egress
+    proxy_url: http://munibot-egress-proxy:3128
+    allowed_hosts: [api.anthropic.com, api.openai.com, chatgpt.com]
+```
+
+`allowed_hosts` (at most 64) is only recorded on each sandbox as the `io.munibot.allowed-hosts` label. It is not enforced by MuniBot, and a proxy does not read it unless you configure one to. Keep your proxy's own allowlist in step with it.
+
+### Sandbox commits
+
+Implementer sandboxes commit to their task branch inside the container. Each writable sandbox gets its own Git directory (`GIT_DIR=/munibot/git`, created under `sandbox.root/worktrees/sandboxes/`) whose objects borrow the read-only repository mirror. When the sandbox stops, MuniBot copies only the new objects, verifies them, and fast-forwards the mirror's task branch; it never accepts other refs or a rewritten branch. The per-sandbox directory is deleted with the sandbox.
 
 The console **Settings** page edits instance settings, provider enablement, policy, projects, and write-only secrets with validation and revision checks. Routes, accounts, and attestations are edited in the YAML file. Restart the service after editing the file (`systemctl restart munibot`); `munibot serve` validates the whole file at startup and refuses to run on errors.
 

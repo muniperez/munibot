@@ -32,9 +32,13 @@ const (
 	LabelRun       = "io.munibot.run"
 	LabelProvider  = "io.munibot.provider"
 	LabelNetwork   = "io.munibot.network"
-	// LabelAllowedHosts lists the requested egress hosts, comma separated,
-	// for the operator's egress proxy. Docker itself does not enforce it.
+	// LabelAllowedHosts lists the requested egress hosts, comma separated.
+	// It is a record only: neither Docker nor MuniBot enforces it, and the
+	// operator's proxy must be configured separately to apply it.
 	LabelAllowedHosts = "io.munibot.allowed-hosts"
+	// LabelGit names a writable sandbox's per-sandbox Git metadata, whose
+	// task-branch commits are imported into the mirror on stop.
+	LabelGit = "io.munibot.git"
 )
 
 // CredentialHome locates one provider's isolated per-account credential
@@ -45,11 +49,22 @@ type CredentialHome struct {
 	Target string
 }
 
+// AccountCredential is one provider account's own isolated credential home,
+// for accounts whose homes do not share a per-provider root. Home is the
+// account's host directory; it is resolved when a sandbox is created, so it
+// need not exist (be logged in) at construction. Target is the read-only
+// mount point in the container; empty mounts no credentials for the account.
+type AccountCredential struct {
+	Provider string
+	Home     string
+	Target   string
+}
+
 // Egress configures NetworkAllowlist sandboxes. Docker cannot filter by
-// host name, so the allowlist is enforced by the operator's egress
-// infrastructure. Network must name a pre-created Docker network created
-// with --internal (no route out) whose only reachable egress is the
-// allowlisting proxy at ProxyURL. Both are required, and the network is
+// host name and MuniBot does not enforce the allowlist; only the operator's
+// proxy, configured outside MuniBot, can. Network must name a pre-created
+// Docker network created with --internal (no route out) whose only
+// reachable egress is the proxy at ProxyURL. Both are required, and the network is
 // verified to be internal before each allowlist sandbox is created; without
 // them allowlist requests fail closed.
 type Egress struct {
@@ -85,6 +100,10 @@ type Options struct {
 	// provider without an entry cannot run in a sandbox with credentials.
 	// Each Root must exist.
 	Credentials map[string]CredentialHome
+	// AccountCredentials maps credential references (account IDs) to
+	// per-account homes. An entry for a sandbox's CredentialRef takes
+	// precedence over Credentials; its Provider must match the sandbox's.
+	AccountCredentials map[string]AccountCredential
 	// Egress enables NetworkAllowlist; see Egress.
 	Egress Egress
 	// DefaultLimits replaces zero fields of SandboxSpec.Limits. Default
@@ -193,6 +212,22 @@ func (o Options) withDefaults() (Options, resolved, error) {
 		}
 		r.credRoots[provider] = root
 	}
+	for ref, a := range o.AccountCredentials {
+		if !safeSegment.MatchString(ref) || !safeSegment.MatchString(a.Provider) || !isCleanAbs(a.Home) || a.Home == "/" ||
+			(a.Target != "" && (!isCleanAbs(a.Target) || a.Target == "/")) {
+			return invalid("credential home for account %q needs a provider, a clean absolute home and target", ref)
+		}
+		for other, b := range o.AccountCredentials {
+			if other != ref && overlaps(a.Home, b.Home) {
+				return invalid("credential homes for accounts %q and %q must not overlap", ref, other)
+			}
+		}
+		for provider, home := range o.Credentials {
+			if overlaps(a.Home, home.Root) {
+				return invalid("credential home for account %q overlaps the credential root for provider %q", ref, provider)
+			}
+		}
+	}
 	if o.Egress.Network != "" || o.Egress.ProxyURL != "" {
 		n := o.Egress.Network
 		if n == "" || slices.Contains(unsafeNetworks, strings.ToLower(n)) || strings.Contains(n, ":") {
@@ -293,11 +328,12 @@ func (m *Manager) buildCreate(spec ports.SandboxSpec) (client.ContainerCreateOpt
 		return zero, fmt.Errorf("sandbox worktree: %w", err)
 	}
 	mounts := []mount.Mount{bind(worktree, o.WorkspaceDir, spec.ReadOnly)}
-	gitMounts, err := m.gitMounts(worktree)
+	gitMounts, linked, err := m.gitMounts(worktree)
 	if err != nil {
 		return zero, fmt.Errorf("sandbox worktree git metadata: %w", err)
 	}
 	mounts = append(mounts, gitMounts...)
+	name := "munibot-" + newSuffix()
 
 	labels := map[string]string{
 		LabelManaged:   "true",
@@ -313,7 +349,19 @@ func (m *Manager) buildCreate(spec ports.SandboxSpec) (client.ContainerCreateOpt
 		labels[LabelRun] = spec.Owner.RunID.String()
 	}
 
-	if spec.Provider != "" {
+	if acct, ok := o.AccountCredentials[spec.CredentialRef]; ok && spec.CredentialRef != "" {
+		if spec.Provider != acct.Provider {
+			return zero, fmt.Errorf("credential reference belongs to another provider: %w", domain.ErrPermissionDenied)
+		}
+		if acct.Target != "" {
+			src, err := m.accountHome(acct.Home)
+			if err != nil {
+				return zero, fmt.Errorf("credential home for provider %q: %w", spec.Provider, err)
+			}
+			mounts = append(mounts, bind(src, acct.Target, true))
+		}
+		labels[LabelProvider] = spec.Provider
+	} else if spec.Provider != "" {
 		root, ok := m.res.credRoots[spec.Provider]
 		if !ok {
 			return zero, fmt.Errorf("provider %q has no isolated credential home for sandbox execution: %w", spec.Provider, domain.ErrFailedPrecondition)
@@ -362,6 +410,17 @@ func (m *Manager) buildCreate(spec ports.SandboxSpec) (client.ContainerCreateOpt
 		return zero, fmt.Errorf("unknown network policy %q: %w", spec.Network, domain.ErrInvalid)
 	}
 
+	// Created last, after every other check, so a refused spec leaves none.
+	if linked != nil && !spec.ReadOnly {
+		shadow, err := m.shadowGit(name, *linked)
+		if err != nil {
+			return zero, fmt.Errorf("sandbox git metadata: %w", err)
+		}
+		mounts = append(mounts, bind(shadow, shadowTarget, false))
+		labels[LabelGit] = name
+		env = append(env, "GIT_DIR="+shadowTarget, "GIT_WORK_TREE="+o.WorkspaceDir)
+	}
+
 	memory := limits.MemoryMiB << 20
 	pids := limits.PIDs
 	init := true
@@ -370,7 +429,7 @@ func (m *Manager) buildCreate(spec ports.SandboxSpec) (client.ContainerCreateOpt
 	ug := m.res.ids
 
 	return client.ContainerCreateOptions{
-		Name: "munibot-" + newSuffix(),
+		Name: name,
 		Config: &container.Config{
 			Image:           spec.Image,
 			Entrypoint:      slices.Clone(o.Keepalive),
@@ -441,33 +500,82 @@ func (m *Manager) hostDir(p, root string) (string, error) {
 	return real, nil
 }
 
+// accountHome resolves a per-account credential home at sandbox creation. It
+// must be a real directory outside the worktree root that does not contain
+// the Docker socket.
+func (m *Manager) accountHome(home string) (string, error) {
+	real, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		return "", fmt.Errorf("resolve path: %w", domain.ErrNotFound)
+	}
+	if info, err := os.Stat(real); err != nil || !info.IsDir() || real == string(filepath.Separator) {
+		return "", fmt.Errorf("path is not a directory: %w", domain.ErrInvalid)
+	}
+	if overlaps(real, m.res.worktreeRoot) {
+		return "", fmt.Errorf("credential home overlaps the worktree root: %w", domain.ErrPermissionDenied)
+	}
+	// Homes are checked again after resolving symlinks, so an alias cannot
+	// expose another account's credentials.
+	for _, a := range m.opts.AccountCredentials {
+		if a.Home == home {
+			continue
+		}
+		other, err := filepath.EvalSymlinks(a.Home)
+		if err != nil {
+			other = a.Home
+		}
+		if overlaps(real, other) {
+			return "", fmt.Errorf("credential home overlaps another account's home: %w", domain.ErrPermissionDenied)
+		}
+	}
+	for _, root := range m.res.credRoots {
+		if overlaps(real, root) {
+			return "", fmt.Errorf("credential home overlaps a provider credential root: %w", domain.ErrPermissionDenied)
+		}
+	}
+	for _, sock := range m.socketPaths() {
+		if within(sock, real) {
+			return "", fmt.Errorf("refusing to mount a directory containing the Docker socket: %w", domain.ErrPermissionDenied)
+		}
+	}
+	return real, nil
+}
+
+// linkedGit is a verified linked worktree layout.
+type linkedGit struct {
+	// worktree, gitdir and common are symlink-resolved host paths; commonLit
+	// is the literal common dir path Git computes (and the mount target).
+	worktree, gitdir, common, commonLit string
+}
+
 // gitMounts makes a linked worktree's Git metadata usable in the sandbox.
 // A linked worktree's .git file points at <mirror>/worktrees/<name>, whose
 // commondir names the mirror. The mirror (which contains that admin dir) is
 // mounted read-only at the literal path Git will compute, so read-only Git
-// commands work; commits and other writes to the mirror fail. A worktree
-// with a .git directory or no .git needs no extra mount; any other layout is
-// refused.
-func (m *Manager) gitMounts(worktree string) ([]mount.Mount, error) {
+// commands work and the mirror itself is never written. Writable sandboxes
+// additionally get per-sandbox Git metadata (see shadowGit). A worktree with
+// a .git directory or no .git needs no extra mount and returns a nil layout;
+// any other layout is refused.
+func (m *Manager) gitMounts(worktree string) ([]mount.Mount, *linkedGit, error) {
 	dotGit := filepath.Join(worktree, ".git")
 	info, err := os.Lstat(dotGit)
 	switch {
 	case os.IsNotExist(err):
-		return nil, nil
+		return nil, nil, nil
 	case err != nil:
-		return nil, fmt.Errorf("inspect .git: %w", err)
+		return nil, nil, fmt.Errorf("inspect .git: %w", err)
 	case info.IsDir():
-		return nil, nil
+		return nil, nil, nil
 	case !info.Mode().IsRegular():
-		return nil, fmt.Errorf(".git must be a file or directory: %w", domain.ErrPermissionDenied)
+		return nil, nil, fmt.Errorf(".git must be a file or directory: %w", domain.ErrPermissionDenied)
 	}
 	content, err := readSmall(dotGit)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	gitdirLit, ok := strings.CutPrefix(content, "gitdir: ")
 	if !ok {
-		return nil, fmt.Errorf("malformed .git file: %w", domain.ErrInvalid)
+		return nil, nil, fmt.Errorf("malformed .git file: %w", domain.ErrInvalid)
 	}
 	if !filepath.IsAbs(gitdirLit) {
 		gitdirLit = filepath.Join(worktree, gitdirLit)
@@ -475,11 +583,11 @@ func (m *Manager) gitMounts(worktree string) ([]mount.Mount, error) {
 	gitdirLit = filepath.Clean(gitdirLit)
 	gitdir, err := filepath.EvalSymlinks(gitdirLit)
 	if err != nil || !within(gitdir, m.res.worktreeRoot) {
-		return nil, fmt.Errorf("worktree gitdir resolves outside the worktree root: %w", domain.ErrPermissionDenied)
+		return nil, nil, fmt.Errorf("worktree gitdir resolves outside the worktree root: %w", domain.ErrPermissionDenied)
 	}
 	commonRel, err := readSmall(filepath.Join(gitdir, "commondir"))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	commonLit := commonRel
 	if !filepath.IsAbs(commonLit) {
@@ -488,39 +596,45 @@ func (m *Manager) gitMounts(worktree string) ([]mount.Mount, error) {
 	commonLit = filepath.Clean(commonLit)
 	common, err := m.hostDir(commonLit, m.res.worktreeRoot)
 	if err != nil {
-		return nil, fmt.Errorf("worktree common dir: %w", err)
+		return nil, nil, fmt.Errorf("worktree common dir: %w", err)
 	}
 	if filepath.Dir(gitdir) != filepath.Join(common, "worktrees") || overlaps(common, worktree) {
-		return nil, fmt.Errorf("unexpected linked worktree layout: %w", domain.ErrPermissionDenied)
+		return nil, nil, fmt.Errorf("unexpected linked worktree layout: %w", domain.ErrPermissionDenied)
 	}
 	// The admin dir must point back at this worktree, so a crafted .git
 	// file cannot borrow another task's metadata.
 	back, err := readSmall(filepath.Join(gitdir, "gitdir"))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if backReal, err := filepath.EvalSymlinks(back); err != nil || backReal != dotGit {
-		return nil, fmt.Errorf("worktree gitdir belongs to another checkout: %w", domain.ErrPermissionDenied)
+		return nil, nil, fmt.Errorf("worktree gitdir belongs to another checkout: %w", domain.ErrPermissionDenied)
 	}
 	// Git in the container follows the literal paths, so mount there. They
 	// must stay under the configured root, away from system directories.
 	if !within(commonLit, m.opts.WorktreeRoot) && !within(commonLit, m.res.worktreeRoot) {
-		return nil, fmt.Errorf("worktree common dir path is outside the worktree root: %w", domain.ErrPermissionDenied)
+		return nil, nil, fmt.Errorf("worktree common dir path is outside the worktree root: %w", domain.ErrPermissionDenied)
 	}
 	if filepath.Dir(gitdirLit) != filepath.Join(commonLit, "worktrees") {
-		return nil, fmt.Errorf("unexpected linked worktree layout: %w", domain.ErrPermissionDenied)
+		return nil, nil, fmt.Errorf("unexpected linked worktree layout: %w", domain.ErrPermissionDenied)
 	}
 	target := filepath.ToSlash(commonLit)
 	reserved := []string{m.opts.WorkspaceDir, m.opts.HomeDir, "/proc", "/sys", "/dev", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/run", "/var/run"}
 	for _, home := range m.opts.Credentials {
 		reserved = append(reserved, home.Target)
 	}
-	for _, r := range reserved {
-		if overlaps(target, r) {
-			return nil, fmt.Errorf("worktree common dir %q collides with sandbox path %q: %w", target, r, domain.ErrPermissionDenied)
+	for _, a := range m.opts.AccountCredentials {
+		if a.Target != "" {
+			reserved = append(reserved, a.Target)
 		}
 	}
-	return []mount.Mount{bind(common, target, true)}, nil
+	reserved = append(reserved, shadowTarget)
+	for _, r := range reserved {
+		if overlaps(target, r) {
+			return nil, nil, fmt.Errorf("worktree common dir %q collides with sandbox path %q: %w", target, r, domain.ErrPermissionDenied)
+		}
+	}
+	return []mount.Mount{bind(common, target, true)}, &linkedGit{worktree: worktree, gitdir: gitdir, common: common, commonLit: target}, nil
 }
 
 // readSmall reads a short Git pointer file without following a final

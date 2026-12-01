@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -254,7 +255,17 @@ func TestDockerLauncherStdio(t *testing.T) {
 
 func TestDockerLinkedWorktreeGit(t *testing.T) {
 	m, root, image := dockerManager(t)
-	_, worktree := gitLinkedWorktree(t, root)
+	if os.Getuid() != 0 {
+		// Run as the test user, as the daemon does, so the sandbox can
+		// write its private Git dir and the worktree on Linux.
+		m.opts.User = fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+		ids, err := parseUser(m.opts.User)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.res.ids = ids
+	}
+	mirror, worktree := gitLinkedWorktree(t, root)
 	sb := createSandbox(t, m, ports.SandboxSpec{Owner: testOwner(), Image: image, WorktreePath: worktree})
 	for _, argv := range [][]string{
 		{"git", "rev-parse", "--abbrev-ref", "HEAD"},
@@ -268,9 +279,29 @@ func TestDockerLinkedWorktreeGit(t *testing.T) {
 	if out := run(t, m, sb.ID, "git", "rev-parse", "--abbrev-ref", "HEAD").Output; strings.TrimSpace(out) != "munibot/task/x" {
 		t.Fatalf("branch = %q", out)
 	}
-	// History is read-only inside the sandbox.
-	if res := run(t, m, sb.ID, "git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--allow-empty", "-m", "x"); res.ExitCode == 0 {
-		t.Fatal("commit to the read-only mirror succeeded")
+	mirrorRef := func(ref string) string {
+		out, err := runGit(context.Background(), "--git-dir", mirror, "rev-parse", ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	base, main := mirrorRef("refs/heads/munibot/task/x"), mirrorRef("refs/heads/main")
+
+	// Implementers commit inside the sandbox; only the task branch is
+	// imported into the mirror, and only once the sandbox stops.
+	if res := run(t, m, sb.ID, "sh", "-c", "echo hi > f.txt && git add f.txt && git -c user.name=t -c user.email=t@example.com commit -q -m work && git update-ref refs/heads/main HEAD"); res.ExitCode != 0 {
+		t.Fatalf("commit in sandbox: %+v", res)
+	}
+	head := strings.TrimSpace(run(t, m, sb.ID, "git", "rev-parse", "HEAD").Output)
+	if head == base || mirrorRef("refs/heads/munibot/task/x") != base {
+		t.Fatalf("head=%s base=%s: mirror changed before stop", head, base)
+	}
+	if err := m.StopSandbox(context.Background(), sb.ID, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if mirrorRef("refs/heads/munibot/task/x") != head || mirrorRef("refs/heads/main") != main {
+		t.Fatal("stop did not import only the task branch")
 	}
 }
 

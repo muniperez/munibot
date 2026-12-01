@@ -2,10 +2,14 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"strings"
 )
+
+// digestImage matches an image reference pinned by content digest.
+var digestImage = regexp.MustCompile(`^[a-z0-9][a-z0-9._/:-]*@sha256:[a-f0-9]{64}$`)
 
 // knownProviders lists the native worker CLIs named in docs/specs/workers.md.
 var knownProviders = map[string]bool{
@@ -72,6 +76,14 @@ func (c *Config) Validate() error {
 	if c.Sandbox.SessionTimeout <= 0 {
 		v.add("sandbox.session_timeout", "must be a positive duration")
 	}
+	switch {
+	case c.Sandbox.Image != "" && !digestImage.MatchString(c.Sandbox.Image):
+		v.add("sandbox.image", "must be pinned by digest (name@sha256:<64 hex>)")
+	case c.Sandbox.Image == "" && c.Workers.Routes.Configured():
+		v.add("sandbox.image", "is required when worker routes are configured")
+	}
+
+	v.egress(c.Sandbox.Egress, c.Workers.Routes.Configured())
 
 	v.policyMode("policy.default", c.Policy.Default)
 	v.projects(c.Projects)
@@ -225,6 +237,37 @@ func (v *validator) projects(projects []Project) {
 			if strings.TrimSpace(branch) == "" {
 				v.add(fmt.Sprintf("%s.allowed_branches[%d]", path, j), "must not be empty")
 			}
+		}
+	}
+}
+
+var (
+	unsafeNetworks = map[string]bool{"host": true, "bridge": true, "default": true, "none": true, "nat": true}
+	egressHost     = regexp.MustCompile(`^(\*\.)?[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?$`)
+)
+
+func (v *validator) egress(e Egress, required bool) {
+	if e.Network == "" && e.ProxyURL == "" {
+		if required {
+			v.add("sandbox.egress", "network and proxy_url are required when worker routes are configured; provider CLIs need restricted egress")
+		}
+		if len(e.AllowedHosts) > 0 {
+			v.add("sandbox.egress.allowed_hosts", "requires network and proxy_url")
+		}
+		return
+	}
+	if n := strings.ToLower(e.Network); n == "" || unsafeNetworks[n] || strings.Contains(n, ":") {
+		v.add("sandbox.egress.network", "must name an operator-created internal Docker network")
+	}
+	if u, err := url.Parse(e.ProxyURL); err != nil || u.User != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		v.add("sandbox.egress.proxy_url", "must be an http(s) URL without credentials")
+	}
+	if len(e.AllowedHosts) > 64 {
+		v.add("sandbox.egress.allowed_hosts", "must list at most 64 hosts")
+	}
+	for i, h := range e.AllowedHosts {
+		if !egressHost.MatchString(h) {
+			v.add(fmt.Sprintf("sandbox.egress.allowed_hosts[%d]", i), "must be a host name, optionally *.-prefixed or with :port")
 		}
 	}
 }

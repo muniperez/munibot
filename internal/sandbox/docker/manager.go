@@ -46,6 +46,14 @@ func (m *Manager) CreateSandbox(ctx context.Context, spec ports.SandboxSpec) (po
 	if err != nil {
 		return ports.Sandbox{}, err
 	}
+	created := false
+	if git := create.Config.Labels[LabelGit]; git != "" {
+		defer func() {
+			if !created {
+				_ = m.removeShadow(git)
+			}
+		}()
+	}
 	if spec.Network == ports.NetworkAllowlist {
 		if err := m.checkEgressNetwork(ctx); err != nil {
 			return ports.Sandbox{}, err
@@ -71,6 +79,7 @@ func (m *Manager) CreateSandbox(ctx context.Context, spec ports.SandboxSpec) (po
 		}
 		return ports.Sandbox{}, err
 	}
+	created = true
 	log.Info("sandbox started", "image", spec.Image, "network", create.HostConfig.NetworkMode, "provider", spec.Provider)
 	return ports.Sandbox{ID: res.ID, Owner: spec.Owner}, nil
 }
@@ -92,18 +101,36 @@ func (m *Manager) checkEgressNetwork(ctx context.Context) error {
 }
 
 // StopSandbox stops the container, killing it after grace, and returns once
-// the engine reports it is no longer running.
-func (m *Manager) StopSandbox(ctx context.Context, id string, grace time.Duration) error {
-	running, err := m.managedRunning(ctx, id)
-	if err != nil || !running {
+// the engine reports it is no longer running. A writable sandbox's task
+// branch commits are then imported into the mirror (see importGit).
+func (m *Manager) StopSandbox(ctx context.Context, id string, grace time.Duration) (err error) {
+	running, git, err := m.managedState(ctx, id)
+	if err != nil {
 		return err
+	}
+	if git != "" {
+		defer func() {
+			if err == nil {
+				err = m.importGit(ctx, git)
+			}
+			// A refused import is final: retrying cannot change the outcome,
+			// and failing would keep the sandbox from being removed. The
+			// task branch is left as it was, so the attempt shows no commits.
+			if refusedImport(err) {
+				m.opts.Logger.Warn("sandbox commits not imported", "sandbox", id, "error", err)
+				err = nil
+			}
+		}()
+	}
+	if !running {
+		return nil
 	}
 	secs := max(0, int(math.Ceil(grace.Seconds())))
 	if _, err := m.engine.ContainerStop(ctx, id, client.ContainerStopOptions{Timeout: &secs}); err != nil && !cerrdefs.IsNotFound(err) {
 		return engineErr("stop sandbox container", err)
 	}
 	for {
-		running, err := m.managedRunning(ctx, id)
+		running, _, err := m.managedState(ctx, id)
 		if errors.Is(err, domain.ErrNotFound) {
 			return nil
 		}
@@ -127,7 +154,8 @@ func (m *Manager) StopSandbox(ctx context.Context, id string, grace time.Duratio
 // RemoveSandbox force-removes the container and its anonymous volumes.
 // Removing a missing sandbox is a no-op.
 func (m *Manager) RemoveSandbox(ctx context.Context, id string) error {
-	if _, err := m.managedRunning(ctx, id); err != nil {
+	_, git, err := m.managedState(ctx, id)
+	if err != nil {
 		if errors.Is(err, domain.ErrNotFound) {
 			return nil
 		}
@@ -135,6 +163,9 @@ func (m *Manager) RemoveSandbox(ctx context.Context, id string) error {
 	}
 	if _, err := m.engine.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true}); err != nil && !cerrdefs.IsNotFound(err) {
 		return engineErr("remove sandbox container", err)
+	}
+	if err := m.removeShadow(git); err != nil {
+		return fmt.Errorf("remove sandbox git metadata: %w", err)
 	}
 	m.opts.Logger.Info("sandbox removed", "sandbox", id)
 	return nil
@@ -168,20 +199,21 @@ func (m *Manager) ours(labels map[string]string) bool {
 	return labels[LabelManaged] == "true" && labels[LabelInstance] == m.opts.Instance
 }
 
-// managedRunning inspects id, refusing containers this instance does not
+// managedState inspects id, refusing containers this instance does not
 // manage so callers cannot act on arbitrary containers by ID.
-func (m *Manager) managedRunning(ctx context.Context, id string) (bool, error) {
+// It also returns the sandbox's Git metadata label, if any.
+func (m *Manager) managedState(ctx context.Context, id string) (bool, string, error) {
 	if id == "" {
-		return false, fmt.Errorf("sandbox ID is required: %w", domain.ErrInvalid)
+		return false, "", fmt.Errorf("sandbox ID is required: %w", domain.ErrInvalid)
 	}
 	res, err := m.engine.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
 	if err != nil {
-		return false, engineErr("inspect sandbox container", err)
+		return false, "", engineErr("inspect sandbox container", err)
 	}
 	if res.Container.Config == nil || !m.ours(res.Container.Config.Labels) {
-		return false, fmt.Errorf("container is not a sandbox managed by this instance: %w", domain.ErrNotFound)
+		return false, "", fmt.Errorf("container is not a sandbox managed by this instance: %w", domain.ErrNotFound)
 	}
-	return res.Container.State != nil && res.Container.State.Running, nil
+	return res.Container.State != nil && res.Container.State.Running, res.Container.Config.Labels[LabelGit], nil
 }
 
 func (m *Manager) kill(ctx context.Context, id string) error {
@@ -208,4 +240,18 @@ func engineErr(op string, err error) error {
 	default:
 		return domain.Transient(domain.KindUnavailable, "docker_unavailable", op, err)
 	}
+}
+
+func (m *Manager) managedRunning(ctx context.Context, id string) (bool, error) {
+	running, _, err := m.managedState(ctx, id)
+	return running, err
+}
+
+func refusedImport(err error) bool {
+	for _, k := range []error{domain.ErrPermissionDenied, domain.ErrConflict, domain.ErrInvalid, domain.ErrNotFound} {
+		if errors.Is(err, k) {
+			return true
+		}
+	}
+	return false
 }

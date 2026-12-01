@@ -17,9 +17,12 @@ adapter does not query the account's model catalog, and reports configured
 identities as non-authoritative. Without entries, registry selection works
 only when no explicit model was requested.
 
+Set `Config.Home` to a dedicated, isolated provider home containing the
+operator's login state. Every probe and session then runs as
+`/usr/bin/env CODEX_HOME=<Home> codex ...`, and `CODEX_HOME` is never taken
+from the launcher's environment (`munibot serve` does this). Without `Home`,
 `CODEX_HOME` is required in both the configured and per-request environment
-allowlists. Set it to a dedicated, isolated provider home containing the
-operator's login state. Credentials are not passed in arguments or task
+allowlists. Credentials are not passed in arguments or task
 requests. The composer must mount that home with the narrowest feasible access
 and restrict network egress; a coding agent may read and exfiltrate credentials
 available to its process. Never mount a shared operator home into a task
