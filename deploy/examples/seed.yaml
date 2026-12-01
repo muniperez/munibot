@@ -8,7 +8,7 @@ provider:
 hetzner:
   server_type: cx22
   image: ubuntu-24.04
-  ssh_public_key_file: ~/.ssh/id_ed25519.pub   # replace with an absolute path
+  ssh_public_key_file: ~/.ssh/id_ed25519.pub   # relative paths resolve against this file
   bootstrap_ssh: true                          # temporary public tcp/22, closed after bootstrap
 access:
   node_name: munibot

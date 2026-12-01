@@ -13,9 +13,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/spf13/cobra"
 	"go.yaml.in/yaml/v3"
+	"golang.org/x/crypto/ssh"
 	"golang.org/x/term"
 
 	"github.com/muniperez/munibot/internal/seed"
@@ -33,6 +35,8 @@ type seedEnv struct {
 	// Stages builds the engine stages. The set must be identical for plan,
 	// apply, and resume. Defaults to the Hetzner and bootstrap stages.
 	Stages func(o *seedOptions, deliver func(context.Context, bootstrap.Enrollment) error) ([]seed.Stage, error)
+	// OpenTTY opens the controlling terminal for one-time sensitive output.
+	OpenTTY func() (io.WriteCloser, error)
 	// Logger receives engine progress logs. Defaults to a text logger on stderr.
 	Logger func(w io.Writer) *slog.Logger
 }
@@ -47,6 +51,9 @@ func (e *seedEnv) defaults() *seedEnv {
 	}
 	if out.Stages == nil {
 		out.Stages = defaultSeedStages
+	}
+	if out.OpenTTY == nil {
+		out.OpenTTY = func() (io.WriteCloser, error) { return os.OpenFile("/dev/tty", os.O_WRONLY, 0) }
 	}
 	if out.Logger == nil {
 		out.Logger = func(w io.Writer) *slog.Logger { return slog.New(slog.NewTextHandler(w, nil)) }
@@ -100,7 +107,7 @@ func newSeedPlanCmd(env *seedEnv, opts *seedOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			in, err := cfg.inputs()
+			in, err := cfg.inputs(filepath.Dir(configPath))
 			if err != nil {
 				return err
 			}
@@ -123,8 +130,16 @@ func newSeedPlanCmd(env *seedEnv, opts *seedOptions) *cobra.Command {
 			if err := seed.RenderPlan(cmd.OutOrStdout(), plan, digest); err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "\nRun: %s\nApprove with: munibot seed apply %s --digest %s\n"+
-				"Digest approval is local and is not proof of a human's identity.\n", plan.RunID, plan.RunID, digest)
+			dir, err := seedJournalDir(env, opts)
+			if err != nil {
+				return err
+			}
+			flags := "--journal-dir " + shellWord(dir)
+			if opts.SSHIdentity != "" {
+				flags += " --ssh-identity " + shellWord(opts.SSHIdentity)
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "\nRun: %s\nApprove with: munibot seed %s apply %s --digest %s\n"+
+				"Digest approval is local and is not proof of a human's identity.\n", plan.RunID, flags, plan.RunID, digest)
 			return nil
 		},
 	}
@@ -147,12 +162,7 @@ func newSeedApplyCmd(env *seedEnv, opts *seedOptions, resume bool) *cobra.Comman
 			if digest == "" {
 				return seed.ErrMissingDigest
 			}
-			deliver := func(_ context.Context, e bootstrap.Enrollment) error {
-				w := cmd.ErrOrStderr()
-				fmt.Fprintf(w, "\nOwner enrollment (shown once; it expires %s):\n  URL:  %s\n  Code: %s\n\n",
-					e.ExpiresAt.UTC().Format("2006-01-02 15:04 MST"), e.URL, e.Code.Reveal())
-				return nil
-			}
+			deliver := func(_ context.Context, e bootstrap.Enrollment) error { return deliverEnrollment(env, e) }
 			eng, err := newSeedEngine(cmd, env, opts, deliver)
 			if err != nil {
 				return err
@@ -212,6 +222,34 @@ func newSeedStatusCmd(env *seedEnv, opts *seedOptions) *cobra.Command {
 			return nil
 		},
 	}
+}
+
+// deliverEnrollment shows the plaintext code only on the controlling
+// terminal, never through the command's output streams, which may be piped or
+// captured. A write failure means the code was not delivered.
+func deliverEnrollment(env *seedEnv, e bootstrap.Enrollment) error {
+	tty, err := env.OpenTTY()
+	if err != nil {
+		return fmt.Errorf("open controlling terminal for the enrollment code: %w", err)
+	}
+	_, werr := fmt.Fprintf(tty, "\nOwner enrollment (shown once; it expires %s):\n  URL:  %s\n  Code: %s\n\n",
+		e.ExpiresAt.UTC().Format("2006-01-02 15:04 MST"), e.URL, e.Code.Reveal())
+	cerr := tty.Close()
+	if werr != nil {
+		return fmt.Errorf("write the enrollment code to the terminal: %w", werr)
+	}
+	if cerr != nil {
+		return fmt.Errorf("close the terminal: %w", cerr)
+	}
+	return nil
+}
+
+// shellWord quotes s for display in a copy-pasteable shell command.
+func shellWord(s string) string {
+	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@%+=:,./-_") == "" {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // finishSeed prints the outcome of apply or resume and maps engine errors to
@@ -370,20 +408,110 @@ func newSeedEngine(cmd *cobra.Command, env *seedEnv, opts *seedOptions, deliver 
 
 func defaultSeedStages(o *seedOptions, deliver func(context.Context, bootstrap.Enrollment) error) ([]seed.Stage, error) {
 	known := filepath.Join(o.JournalDir, "known_hosts")
+	runner := &bootstrap.OpenSSH{KnownHostsDir: known, IdentityFile: o.SSHIdentity}
 	if err := os.MkdirAll(known, 0o700); err != nil {
 		return nil, fmt.Errorf("create known_hosts directory: %w", err)
 	}
 	hcfg := hetzner.Config{UserData: []byte(bootstrap.CloudInit())}
 	boot, err := bootstrap.Stages(bootstrap.Config{
-		Runner:            &bootstrap.OpenSSH{KnownHostsDir: known, IdentityFile: o.SSHIdentity},
+		Runner:            runner,
 		DeliverEnrollment: deliver,
 	})
 	if err != nil {
 		return nil, err
 	}
+	var issued atomic.Bool
+	var enroll seed.Stage
+	for i, st := range boot {
+		if st.Name() == bootstrap.StageOwnerEnrollment {
+			enroll = st
+			boot[i] = &issuedTracker{Stage: st, issued: &issued}
+		}
+	}
+	if enroll == nil {
+		return nil, errors.New("bootstrap stages have no owner enrollment stage")
+	}
 	stages := hetzner.Stages(hcfg)
 	stages = append(stages, boot...)
-	return append(stages, hetzner.CloseBootstrapSSH(hcfg)), nil
+	stages = append(stages, hetzner.CloseBootstrapSSH(hcfg))
+	// Last, so the run stays resumable until the owner has redeemed the code.
+	return append(stages, &ownerConfirmedStage{runner: runner, reissue: enroll.Apply, issued: &issued}), nil
+}
+
+// issuedTracker records that the enrollment stage issued a code in this process.
+type issuedTracker struct {
+	seed.Stage
+	issued *atomic.Bool
+}
+
+func (t *issuedTracker) Apply(ctx context.Context, sc *seed.StageContext) error {
+	err := t.Stage.Apply(ctx, sc)
+	if err == nil {
+		t.issued.Store(true)
+	}
+	return err
+}
+
+// StageOwnerConfirmed keeps a run open until the daemon consumed the owner
+// enrollment code.
+const StageOwnerConfirmed = "seed.owner_confirmed"
+
+type ownerConfirmedStage struct {
+	runner  bootstrap.Runner
+	reissue func(context.Context, *seed.StageContext) error
+	issued  *atomic.Bool
+}
+
+func (*ownerConfirmedStage) Name() string      { return StageOwnerConfirmed }
+func (*ownerConfirmedStage) Phase() seed.State { return seed.StateVerifying }
+
+func (*ownerConfirmedStage) Describe(context.Context, seed.PlanContext) (seed.StagePlan, error) {
+	return seed.StagePlan{
+		Summary: "Wait until the owner has redeemed the enrollment code in the private console; the run stays resumable until then",
+		Warnings: []string{
+			"Resuming before the code is redeemed issues a replacement code, which invalidates the previous one. Resume also reissues an expired or lost code.",
+		},
+	}, nil
+}
+
+func (s *ownerConfirmedStage) target(sc *seed.StageContext) (bootstrap.Target, error) {
+	ip, _ := sc.Output(bootstrap.OutputHostTailnetIP)
+	keys := strings.Split(strings.TrimSpace(func() string { v, _ := sc.Output(bootstrap.OutputTailnetSSHKeys); return v }()), "\n")
+	if ip == "" || len(keys) == 0 || keys[0] == "" {
+		return bootstrap.Target{}, seed.NeedsOperator(errors.New("the host's tailnet address and SSH keys are not recorded; resume from the earlier bootstrap stages"))
+	}
+	user := sc.Plan.Inputs.Settings[bootstrap.SettingSSHUser]
+	if user == "" {
+		user = "root"
+	}
+	return bootstrap.Target{Host: ip, Port: 22, User: user, HostKeys: keys}, nil
+}
+
+func (s *ownerConfirmedStage) Check(ctx context.Context, sc *seed.StageContext) (bool, error) {
+	t, err := s.target(sc)
+	if err != nil {
+		return false, err
+	}
+	res, err := s.runner.Run(ctx, t, bootstrap.Command{Name: "owner_confirmed.check", Script: "test -f " + bootstrap.EnrollmentConsumedFile})
+	if err != nil {
+		return false, seed.Transient(err)
+	}
+	switch res.ExitCode {
+	case 0:
+		return true, nil
+	case 1:
+		return false, nil
+	}
+	return false, seed.Transient(fmt.Errorf("owner enrollment status check exited %d", res.ExitCode))
+}
+
+func (s *ownerConfirmedStage) Apply(ctx context.Context, sc *seed.StageContext) error {
+	if !s.issued.Load() {
+		if err := s.reissue(ctx, sc); err != nil {
+			return err
+		}
+	}
+	return seed.NeedsOperator(errors.New("the owner has not redeemed the enrollment code yet; redeem it in the private console, then run `munibot seed resume` (resume issues a replacement code if it was lost or expired)"))
 }
 
 // Secret sources understood by the CLI.
@@ -505,7 +633,7 @@ func loadSeedConfig(path string) (*seedConfig, error) {
 // requiredSecrets are the secret purposes the stages use, in plan order.
 var requiredSecrets = []string{hetzner.TokenPurpose, bootstrap.SecretHostAuthKey, bootstrap.SecretDaemonAuthKey}
 
-func (c *seedConfig) inputs() (seed.Inputs, error) {
+func (c *seedConfig) inputs(baseDir string) (seed.Inputs, error) {
 	settings := map[string]string{}
 	set := func(k, v string) {
 		if v != "" {
@@ -519,13 +647,14 @@ func (c *seedConfig) inputs() (seed.Inputs, error) {
 	if c.Hetzner.BootstrapSSH {
 		settings[hetzner.SettingBootstrapSSH] = "true"
 	}
-	if c.Hetzner.SSHPublicKeyFile != "" {
-		b, err := os.ReadFile(c.Hetzner.SSHPublicKeyFile)
-		if err != nil {
-			return seed.Inputs{}, fmt.Errorf("read hetzner.ssh_public_key_file: %w", err)
-		}
-		set(hetzner.SettingSSHPublicKey, strings.TrimSpace(string(b)))
+	if !c.Hetzner.BootstrapSSH || c.Hetzner.SSHPublicKeyFile == "" {
+		return seed.Inputs{}, errors.New("hetzner.bootstrap_ssh: true and hetzner.ssh_public_key_file are required; the host is bootstrapped over temporary SSH with your key")
 	}
+	key, err := readPublicKey(resolvePath(baseDir, c.Hetzner.SSHPublicKeyFile))
+	if err != nil {
+		return seed.Inputs{}, err
+	}
+	set(hetzner.SettingSSHPublicKey, key)
 	set(bootstrap.SettingReleaseVersion, c.Release.Version)
 	set(bootstrap.SettingInstallerSHA256, c.Release.InstallerSHA256)
 	set(bootstrap.SettingChecksumsSHA256, c.Release.ChecksumsSHA256)
@@ -556,7 +685,11 @@ func (c *seedConfig) inputs() (seed.Inputs, error) {
 		default:
 			return seed.Inputs{}, fmt.Errorf("secrets.%s: source %q must be prompt, env, or file", purpose, s.Source)
 		}
-		secrets = append(secrets, seed.SecretRef{Purpose: purpose, Source: s.Source, Ref: s.Ref})
+		ref := s.Ref
+		if s.Source == secretSourceFile {
+			ref = resolvePath(baseDir, ref)
+		}
+		secrets = append(secrets, seed.SecretRef{Purpose: purpose, Source: s.Source, Ref: ref})
 	}
 
 	node := c.Access.NodeName
@@ -578,4 +711,63 @@ func (c *seedConfig) inputs() (seed.Inputs, error) {
 		return seed.Inputs{}, errors.New("owner.tailscale_user is required (login name or numeric user ID)")
 	}
 	return in, in.Validate()
+}
+
+// resolvePath expands a leading ~/ and resolves relative paths against the
+// config file's directory so plans are independent of the working directory.
+func resolvePath(baseDir, p string) string {
+	if rest, ok := strings.CutPrefix(p, "~/"); ok {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, rest)
+		}
+	}
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(baseDir, p)
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
+	}
+	return p
+}
+
+// readPublicKey returns the single SSH public key in the file in normalized
+// form. It never includes file content in errors, so a private key passed by
+// mistake is not echoed.
+func readPublicKey(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("read hetzner.ssh_public_key_file: %w", err)
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, 16<<10+1))
+	if err != nil {
+		return "", fmt.Errorf("read hetzner.ssh_public_key_file: %w", err)
+	}
+	invalid := fmt.Errorf("hetzner.ssh_public_key_file %s must contain exactly one SSH public key", path)
+	if len(b) > 16<<10 {
+		return "", invalid
+	}
+	lines := 0
+	for _, l := range strings.Split(string(b), "\n") {
+		if l = strings.TrimSpace(l); l != "" && !strings.HasPrefix(l, "#") {
+			lines++
+		}
+	}
+	pub, _, _, rest, err := ssh.ParseAuthorizedKey(b)
+	if err != nil || lines != 1 {
+		return "", invalid
+	}
+	if _, _, _, _, err := ssh.ParseAuthorizedKey(rest); err == nil || len(bytes.TrimSpace(rest)) > 0 && !onlyComments(rest) {
+		return "", invalid
+	}
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub))), nil
+}
+
+func onlyComments(b []byte) bool {
+	for _, line := range strings.Split(string(b), "\n") {
+		if l := strings.TrimSpace(line); l != "" && !strings.HasPrefix(l, "#") {
+			return false
+		}
+	}
+	return true
 }

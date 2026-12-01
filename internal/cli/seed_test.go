@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/spf13/pflag"
@@ -15,6 +17,9 @@ import (
 	"github.com/muniperez/munibot/internal/seed"
 	"github.com/muniperez/munibot/internal/seed/bootstrap"
 )
+
+// A well-formed synthetic ed25519 public key.
+const testPubKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
 
 const testToken = "synthetic-hetzner-token"
 
@@ -56,7 +61,12 @@ func testSeedEnv(done *bool) *seedEnv {
 
 func writeSeedConfig(t *testing.T, mutate func(string) string) string {
 	t.Helper()
+	keyDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(keyDir, "id.pub"), []byte(testPubKey+" op@laptop\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	cfg := `instance_id: demo
+hetzner: {bootstrap_ssh: true, ssh_public_key_file: ` + filepath.Join(keyDir, "id.pub") + `}
 provider: {project: p, region: nbg1}
 access: {node_name: munibot, hostname: munibot.example.ts.net}
 owner: {tailscale_user: owner@example.com}
@@ -94,7 +104,7 @@ func execSeed(t *testing.T, env *seedEnv, dir string, args ...string) (string, s
 	return out.String(), errb.String(), err
 }
 
-var planOutput = regexp.MustCompile(`Run: (\S+)\nApprove with: munibot seed apply \S+ --digest (\S+)`)
+var planOutput = regexp.MustCompile(`Run: (\S+)\nApprove with: munibot seed (?:--\S+ \S+ )+apply \S+ --digest (\S+)`)
 
 func planRun(t *testing.T, env *seedEnv, dir, cfg string) (runID, digest string) {
 	t.Helper()
@@ -250,4 +260,175 @@ func TestSeedHasNoSecretFlags(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSeedPlanApprovalCommandCarriesJournalDirAndIdentity(t *testing.T) {
+	done := false
+	dir := filepath.Join(t.TempDir(), "my journal")
+	out, _, err := execSeed(t, testSeedEnv(&done), dir, "--ssh-identity", "/keys/id", "plan", "--config", writeSeedConfig(t, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "--journal-dir '"+dir+"'") || !strings.Contains(out, "--ssh-identity /keys/id apply") {
+		t.Fatalf("approval command lacks flags:\n%s", out)
+	}
+}
+
+func TestSeedConfigRejectsBadPublicKeyWithoutEchoing(t *testing.T) {
+	secretish := "-----BEGIN OPENSSH PRIVATE KEY-----\nSYNTHETICPRIVATEMATERIAL\n-----END OPENSSH PRIVATE KEY-----\n"
+	for name, content := range map[string]string{
+		"private key": secretish,
+		"two keys":    testPubKey + "\n" + testPubKey + "\n",
+		"junk first":  "garbage\n" + testPubKey + "\n",
+		"empty":       "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := filepath.Join(t.TempDir(), "k")
+			if err := os.WriteFile(bad, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := readPublicKey(bad)
+			if err == nil {
+				t.Fatal("expected rejection")
+			}
+			if strings.Contains(err.Error(), "SYNTHETICPRIVATEMATERIAL") {
+				t.Fatal("error echoed key material")
+			}
+		})
+	}
+	ok := filepath.Join(t.TempDir(), "k")
+	_ = os.WriteFile(ok, []byte("# mine\n"+testPubKey+" c\n"), 0o600)
+	if got, err := readPublicKey(ok); err != nil || got != testPubKey {
+		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
+func TestSeedConfigRequiresBootstrapPath(t *testing.T) {
+	for name, mutate := range map[string]func(string) string{
+		"no bootstrap ssh": func(s string) string { return strings.Replace(s, "bootstrap_ssh: true", "bootstrap_ssh: false", 1) },
+		"no key":           func(s string) string { return strings.Replace(s, "ssh_public_key_file:", "server_name:", 1) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			done := false
+			_, _, err := execSeed(t, testSeedEnv(&done), filepath.Join(t.TempDir(), "j"), "plan", "--config", writeSeedConfig(t, mutate))
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+		})
+	}
+}
+
+func TestSeedRelativeSecretFileResolvesAgainstConfigDir(t *testing.T) {
+	cfg := writeSeedConfig(t, func(s string) string {
+		return s + "  tailscale_host_auth_key: {source: file, ref: keys/host}\n"
+	})
+	c, err := loadSeedConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, err := c.inputs(filepath.Dir(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(filepath.Dir(cfg), "keys", "host")
+	for _, r := range in.Secrets {
+		if r.Purpose == "tailscale_host_auth_key" && r.Ref != want {
+			t.Fatalf("ref = %q, want %q", r.Ref, want)
+		}
+	}
+}
+
+type failTTY struct{ closed bool }
+
+func (*failTTY) Write([]byte) (int, error) { return 0, errors.New("tty gone") }
+func (f *failTTY) Close() error            { f.closed = true; return nil }
+
+func TestDeliverEnrollmentUsesTTYOnlyAndPropagatesErrors(t *testing.T) {
+	enr := bootstrap.Enrollment{Code: seed.NewSecret("ABCD-EFGH"), URL: "https://x/enroll"}
+	var buf bytes.Buffer
+	env := (&seedEnv{OpenTTY: func() (io.WriteCloser, error) { return nopCloser{&buf}, nil }}).defaults()
+	if err := deliverEnrollment(env, enr); err != nil || !strings.Contains(buf.String(), "ABCD-EFGH") {
+		t.Fatalf("err=%v tty=%q", err, buf.String())
+	}
+	tty := &failTTY{}
+	env = (&seedEnv{OpenTTY: func() (io.WriteCloser, error) { return tty, nil }}).defaults()
+	if err := deliverEnrollment(env, enr); err == nil || !tty.closed {
+		t.Fatalf("write failure must be returned; err=%v", err)
+	}
+	env = (&seedEnv{OpenTTY: func() (io.WriteCloser, error) { return nil, errors.New("no tty") }}).defaults()
+	if err := deliverEnrollment(env, enr); err == nil {
+		t.Fatal("missing tty must fail")
+	}
+}
+
+type nopCloser struct{ io.Writer }
+
+func (nopCloser) Close() error { return nil }
+
+type fakeRunner struct {
+	exit int
+	cmds []string
+}
+
+func (r *fakeRunner) Run(_ context.Context, _ bootstrap.Target, c bootstrap.Command) (bootstrap.Result, error) {
+	r.cmds = append(r.cmds, c.Name)
+	return bootstrap.Result{ExitCode: r.exit}, nil
+}
+func (*fakeRunner) ScanHostKeys(context.Context, bootstrap.Target) ([]string, error) { return nil, nil }
+
+func TestOwnerConfirmedStageKeepsRunResumable(t *testing.T) {
+	j := seed.NewMemoryJournal()
+	var issuedFlag atomic.Bool
+	reissues := 0
+	runner := &fakeRunner{exit: 1}
+	st := &ownerConfirmedStage{runner: runner, issued: &issuedFlag,
+		reissue: func(context.Context, *seed.StageContext) error { reissues++; return nil }}
+	fake := &outputStage{}
+	eng, err := seed.New(seed.Config{Journal: j, Stages: []seed.Stage{fake, st}, Retry: seed.RetryPolicy{MaxAttempts: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := seed.Inputs{InstanceID: "demo", Provider: seed.ProviderTarget{Name: "x"}, Access: seed.Access{Mode: seed.AccessTailscale, NodeName: "munibot"}, Owner: seed.Owner{Method: "enrollment_code"}}
+	plan, digest, err := eng.Plan(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := seed.ApplyRequest{RunID: plan.RunID, Digest: digest.String()}
+
+	// Code issued in this process: no second code, run blocked.
+	issuedFlag.Store(true)
+	run, err := eng.Apply(context.Background(), req)
+	if !errors.Is(err, seed.ErrNeedsOperator) || run.State != seed.StateBlocked || reissues != 0 {
+		t.Fatalf("apply: err=%v state=%s reissues=%d", err, run.State, reissues)
+	}
+
+	// New process, still unredeemed: resume issues a replacement code.
+	issuedFlag.Store(false)
+	if run, err = eng.Resume(context.Background(), req); !errors.Is(err, seed.ErrNeedsOperator) || reissues != 1 {
+		t.Fatalf("resume: err=%v state=%s reissues=%d", err, run.State, reissues)
+	}
+
+	// Redeemed: resume completes.
+	runner.exit = 0
+	if run, err = eng.Resume(context.Background(), req); err != nil || run.State != seed.StateComplete {
+		t.Fatalf("resume after redeem: err=%v", err)
+	}
+}
+
+type outputStage struct{}
+
+func (*outputStage) Name() string      { return "fake.tailnet" }
+func (*outputStage) Phase() seed.State { return seed.StateProvisioning }
+func (*outputStage) Describe(context.Context, seed.PlanContext) (seed.StagePlan, error) {
+	return seed.StagePlan{Outputs: []string{bootstrap.OutputHostTailnetIP, bootstrap.OutputTailnetSSHKeys}}, nil
+}
+func (*outputStage) Check(_ context.Context, sc *seed.StageContext) (bool, error) {
+	_, ok := sc.Output(bootstrap.OutputTailnetSSHKeys)
+	return ok, nil
+}
+func (*outputStage) Apply(ctx context.Context, sc *seed.StageContext) error {
+	if err := sc.RecordOutput(ctx, bootstrap.OutputHostTailnetIP, "100.64.0.1"); err != nil {
+		return err
+	}
+	return sc.RecordOutput(ctx, bootstrap.OutputTailnetSSHKeys, "ssh-ed25519 AAAA")
 }
