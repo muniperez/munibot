@@ -12,8 +12,12 @@ const (
 	maxEventSummaryBytes = 2048
 	maxEventAttrs        = 32
 	maxEventAttrBytes    = 256
-	defaultEventLimit    = 100
-	maxEventLimit        = 1000
+	maxEventKindBytes    = 128
+	// maxEventAttrsJSON stays well under the table's 16 KiB check on the
+	// jsonb text form, which adds a space after each separator.
+	maxEventAttrsJSON = 12288
+	defaultEventLimit = 100
+	maxEventLimit     = 1000
 )
 
 const runCols = `id, workspace_id, owner_id, job_id, subtask_id, kind, attempt, version,
@@ -90,17 +94,29 @@ func (s *WorkStore) UpdateRun(ctx context.Context, r domain.Run, expectedVersion
 	if r.ID.IsZero() {
 		return domain.Permanent(domain.KindInvalid, "run_incomplete", "run requires an id", nil)
 	}
+	if fence.IsZero() {
+		return domain.Permanent(domain.KindInvalid, "fence_required", "a lease fence is required", nil)
+	}
+	if err := advance(r.Version, expectedVersion); err != nil {
+		return err
+	}
 	return s.db.WithTx(ctx, func(ctx context.Context) error {
 		q := s.db.Querier(ctx)
-		if err := s.requireFence(ctx, q, r.WorkspaceID, fence); err != nil {
-			return err
-		}
 		var status domain.RunStatus
 		var version int64
-		err := q.QueryRow(ctx, `SELECT status, version FROM runs WHERE workspace_id = $1 AND id = $2 FOR UPDATE`,
-			r.WorkspaceID, r.ID).Scan(&status, &version)
+		var jobID domain.JobID
+		err := q.QueryRow(ctx, `SELECT status, version, job_id FROM runs WHERE workspace_id = $1 AND id = $2 FOR UPDATE`,
+			r.WorkspaceID, r.ID).Scan(&status, &version, &jobID)
 		if err != nil {
 			return workErr("lock run", err)
+		}
+		// A run is written under its own lease or its job's lease.
+		targets := []fenceTarget{{"run", r.ID.String()}}
+		if !jobID.IsZero() {
+			targets = append(targets, fenceTarget{"job", jobID.String()})
+		}
+		if err := s.requireFence(ctx, q, r.WorkspaceID, fence, targets...); err != nil {
+			return err
 		}
 		if version != expectedVersion {
 			return errConflict("version_mismatch", "run was modified concurrently")
@@ -120,25 +136,45 @@ func (s *WorkStore) UpdateRun(ctx context.Context, r domain.Run, expectedVersion
 	})
 }
 
-// boundAttributes keeps at most maxEventAttrs entries (lowest keys first)
-// and truncates keys and values.
-func boundAttributes(in map[string]string) map[string]string {
+// boundAttributes keeps entries (lowest keys first) that fit within
+// maxEventAttrs entries and maxEventAttrsJSON serialized bytes, cleaning and
+// truncating keys and values, so a batch can never violate the table checks.
+func boundAttributes(in map[string]string) (map[string]string, error) {
 	if len(in) == 0 {
-		return nil
+		return nil, nil
 	}
 	keys := make([]string, 0, len(in))
 	for k := range in {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	if len(keys) > maxEventAttrs {
-		keys = keys[:maxEventAttrs]
-	}
 	out := make(map[string]string, len(keys))
+	size := 2
 	for _, k := range keys {
-		out[truncate(k, maxEventAttrBytes)] = truncate(in[k], maxEventAttrBytes)
+		if len(out) == maxEventAttrs {
+			break
+		}
+		ck, cv := clean(k, maxEventAttrBytes), clean(in[k], maxEventAttrBytes)
+		if ck == "" {
+			continue
+		}
+		if _, dup := out[ck]; dup {
+			continue
+		}
+		b, err := marshalJSON(map[string]string{ck: cv})
+		if err != nil {
+			return nil, err
+		}
+		if size+len(b)+1 > maxEventAttrsJSON {
+			continue
+		}
+		size += len(b) + 1
+		out[ck] = cv
 	}
-	return out
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
 }
 
 // AppendWorkerEvents stores events, ignoring any whose (run, seq) exists.
@@ -149,22 +185,26 @@ func (s *WorkStore) AppendWorkerEvents(ctx context.Context, events ...domain.Wor
 		if err := checkOwnership(ev.Ownership); err != nil {
 			return err
 		}
-		if ev.RunID.IsZero() || ev.Kind == "" {
+		if ev.RunID.IsZero() || clean(ev.Kind, maxEventKindBytes) == "" {
 			return domain.Permanent(domain.KindInvalid, "event_incomplete", "worker event requires run and kind", nil)
 		}
 	}
 	return s.db.WithTx(ctx, func(ctx context.Context) error {
 		q := s.db.Querier(ctx)
 		for _, ev := range events {
-			attrs, err := attrsJSON(boundAttributes(ev.Attributes))
+			bounded, err := boundAttributes(ev.Attributes)
+			if err != nil {
+				return err
+			}
+			attrs, err := attrsJSON(bounded)
 			if err != nil {
 				return err
 			}
 			_, err = q.Exec(ctx, `INSERT INTO worker_events (run_id, seq, workspace_id, owner_id, kind,
 				provider_event_id, summary, attributes, at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
 				ON CONFLICT (run_id, seq) DO NOTHING`,
-				ev.RunID, ev.Seq, ev.WorkspaceID, ev.OwnerID, ev.Kind, truncate(ev.ProviderEventID, maxEventAttrBytes),
-				truncate(ev.Summary, maxEventSummaryBytes), attrs, ev.At.UTC())
+				ev.RunID, ev.Seq, ev.WorkspaceID, ev.OwnerID, clean(ev.Kind, maxEventKindBytes),
+				clean(ev.ProviderEventID, maxEventAttrBytes), clean(ev.Summary, maxEventSummaryBytes), attrs, ev.At.UTC())
 			if err != nil {
 				return workErr("append worker event", err)
 			}

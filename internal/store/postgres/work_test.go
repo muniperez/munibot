@@ -26,25 +26,16 @@ type workEnv struct {
 	now  time.Time
 }
 
-func newID[T domain.AnyID]() T { return domain.IDFromUUID[T](uuid.New()) }
+func genID[T domain.AnyID]() T { return domain.IDFromUUID[T](uuid.New()) }
 
 func newWorkEnv(t *testing.T) *workEnv {
 	t.Helper()
 	pool := pgtest.New(t)
 	ctx := context.Background()
-	// The orchestration migrations own the real lease table; this mirrors it
-	// until they are merged.
-	if _, err := pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS orch_leases (
-		workspace_id uuid NOT NULL, kind text NOT NULL, id text NOT NULL, owner_id uuid NOT NULL,
-		holder text NOT NULL, token bigint NOT NULL, expires_at timestamptz NOT NULL,
-		heartbeat_at timestamptz NOT NULL, released_at timestamptz,
-		PRIMARY KEY (workspace_id, kind, id))`); err != nil {
-		t.Fatal(err)
-	}
 	db := postgres.New(pool)
 	return &workEnv{
 		t: t, ctx: ctx, pool: pool, db: db, s: postgres.NewWorkStore(db),
-		own: domain.Ownership{WorkspaceID: newID[domain.WorkspaceID](), OwnerID: newID[domain.UserID]()},
+		own: domain.Ownership{WorkspaceID: genID[domain.WorkspaceID](), OwnerID: genID[domain.UserID]()},
 		now: time.Now().UTC().Truncate(time.Microsecond),
 	}
 }
@@ -78,7 +69,7 @@ func (e *workEnv) lease(key domain.LeaseKey, token int64, ttl time.Duration) dom
 
 func (e *workEnv) project(repoID int64) domain.Project {
 	p := domain.Project{
-		ID: newID[domain.ProjectID](), Ownership: e.own, Name: "proj", BaseRef: "main",
+		ID: genID[domain.ProjectID](), Ownership: e.own, Name: "proj", BaseRef: "main",
 		Repository:          domain.Repository{ID: repoID, Owner: "acme", Name: "widgets", InstallationID: 7},
 		Checks:              []domain.Check{{ID: "test", Argv: []string{"go", "test", "./..."}, Timeout: time.Minute}},
 		Policy:              domain.PolicySnapshot{Approval: domain.PolicyPlan, GateTimeout: time.Hour},
@@ -91,7 +82,7 @@ func (e *workEnv) project(repoID int64) domain.Project {
 
 func (e *workEnv) request(p domain.Project, key string, issue int) domain.Request {
 	r := domain.Request{
-		ID: newID[domain.RequestID](), Ownership: e.own, ProjectID: p.ID,
+		ID: genID[domain.RequestID](), Ownership: e.own, ProjectID: p.ID,
 		Source: domain.SourceRef{Source: domain.SourceGitHub, Key: key}, Text: "do it", ReceivedAt: e.now,
 	}
 	if issue > 0 {
@@ -107,7 +98,7 @@ func (e *workEnv) request(p domain.Project, key string, issue int) domain.Reques
 }
 
 func (e *workEnv) job(p domain.Project, r domain.Request) domain.Job {
-	j, err := domain.NewJob(newID[domain.JobID](), r, domain.Actor{UserID: e.own.OwnerID, WorkspaceID: e.own.WorkspaceID}, p, e.now)
+	j, err := domain.NewJob(genID[domain.JobID](), r, domain.Actor{UserID: e.own.OwnerID, WorkspaceID: e.own.WorkspaceID}, p, e.now)
 	e.must(err)
 	e.must(e.s.CreateJob(e.ctx, j))
 	return j
@@ -115,7 +106,7 @@ func (e *workEnv) job(p domain.Project, r domain.Request) domain.Job {
 
 func TestWorkStore(t *testing.T) {
 	e := newWorkEnv(t)
-	other := domain.WorkspaceID(newID[domain.WorkspaceID]())
+	other := domain.WorkspaceID(genID[domain.WorkspaceID]())
 
 	p := e.project(100)
 	t.Run("projects", func(t *testing.T) {
@@ -133,7 +124,7 @@ func TestWorkStore(t *testing.T) {
 			t.Fatal("wrong project by repository")
 		}
 		dup := p
-		dup.ID = newID[domain.ProjectID]()
+		dup.ID = genID[domain.ProjectID]()
 		e.wantKind(e.s.CreateProject(e.ctx, dup), domain.ErrConflict, "")
 		p.Name = "renamed"
 		p.UpdatedAt = e.now.Add(time.Second)
@@ -146,7 +137,7 @@ func TestWorkStore(t *testing.T) {
 	t.Run("request dedup", func(t *testing.T) {
 		r := e.request(p, "k1", 0)
 		again := r
-		again.ID = newID[domain.RequestID]()
+		again.ID = genID[domain.RequestID]()
 		again.Text = "different"
 		got, created, err := e.s.CreateRequest(e.ctx, again)
 		e.must(err)
@@ -172,6 +163,21 @@ func TestWorkStore(t *testing.T) {
 		if _, err := e.s.GetJob(e.ctx, other, j.ID); !errors.Is(err, domain.ErrNotFound) {
 			t.Fatalf("cross-workspace get: %v", err)
 		}
+
+		// CreateJob validates the initial chain and owner consistency.
+		bogus, err := domain.NewJob(genID[domain.JobID](), e.request(p, "bogus-req", 0), domain.Actor{UserID: e.own.OwnerID, WorkspaceID: e.own.WorkspaceID}, p, e.now)
+		e.must(err)
+		bogus.State, bogus.EventSeq = domain.JobCompleted, 1
+		e.wantKind(e.s.CreateJob(e.ctx, bogus, domain.JobEvent{JobID: bogus.ID, Ownership: bogus.Ownership, Seq: 1,
+			From: domain.JobReceived, To: domain.JobCompleted, At: e.now}), domain.ErrFailedPrecondition, "illegal_transition")
+		gap := bogus
+		gap.State, gap.EventSeq = domain.JobQueued, 2
+		e.wantKind(e.s.CreateJob(e.ctx, gap, domain.JobEvent{JobID: gap.ID, Ownership: gap.Ownership, Seq: 2,
+			From: domain.JobReceived, To: domain.JobQueued, At: e.now}), domain.ErrFailedPrecondition, "event_sequence")
+		mismatched := bogus
+		mismatched.State, mismatched.EventSeq = domain.JobReceived, 0
+		mismatched.OwnerID = genID[domain.UserID]()
+		e.wantKind(e.s.CreateJob(e.ctx, mismatched), domain.ErrInvalid, "unknown_reference")
 
 		// received -> queued without a lease (control-plane action).
 		ev, err := j.Transition(domain.JobQueued, e.now, "accepted", domain.UserID{})
@@ -200,17 +206,35 @@ func TestWorkStore(t *testing.T) {
 		e.wantKind(e.s.UpdateJob(e.ctx, cur, stored.Version, domain.Fence{Key: key, Token: 99}, ev), domain.ErrConflict, "lease_lost")
 		stale := e.lease(domain.LeaseKey{WorkspaceID: e.own.WorkspaceID, Kind: "job", ID: "other"}, 5, -time.Minute)
 		e.wantKind(e.s.UpdateJob(e.ctx, cur, stored.Version, stale, ev), domain.ErrConflict, "lease_lost")
+		// A live lease for an unrelated resource, or another kind, cannot fence this job.
+		liveOther := e.lease(domain.LeaseKey{WorkspaceID: e.own.WorkspaceID, Kind: "job", ID: "unrelated"}, 6, time.Minute)
+		e.wantKind(e.s.UpdateJob(e.ctx, cur, stored.Version, liveOther, ev), domain.ErrConflict, "lease_lost")
+		wrongKind := e.lease(domain.LeaseKey{WorkspaceID: e.own.WorkspaceID, Kind: "run", ID: j.ID.String()}, 7, time.Minute)
+		e.wantKind(e.s.UpdateJob(e.ctx, cur, stored.Version, wrongKind, ev), domain.ErrConflict, "lease_lost")
 		foreign := fence
 		foreign.Key.WorkspaceID = other
 		e.wantKind(e.s.UpdateJob(e.ctx, cur, stored.Version, foreign, ev), domain.ErrConflict, "lease_lost")
+		// A released lease no longer fences.
+		_, err = e.pool.Exec(e.ctx, `UPDATE orch_leases SET released_at = now() WHERE workspace_id = $1 AND kind = 'job' AND id = $2`, e.own.WorkspaceID, j.ID.String())
+		e.must(err)
+		e.wantKind(e.s.UpdateJob(e.ctx, cur, stored.Version, fence, ev), domain.ErrConflict, "lease_lost")
+		fence = e.lease(key, 2, time.Minute)
 		// Failed fence leaves the job untouched.
 		if g, _ := e.s.GetJob(e.ctx, e.own.WorkspaceID, j.ID); g.State != domain.JobQueued {
 			t.Fatal("fenced write leaked")
 		}
+		// Events for another job are rejected before any write.
+		alien := ev
+		alien.JobID = genID[domain.JobID]()
+		e.wantKind(e.s.UpdateJob(e.ctx, cur, stored.Version, fence, alien), domain.ErrInvalid, "event_mismatch")
+		// The version must advance.
+		noAdvance := cur
+		noAdvance.Version = stored.Version
+		e.wantKind(e.s.UpdateJob(e.ctx, noAdvance, stored.Version, fence, ev), domain.ErrInvalid, "version_not_advanced")
 		e.must(e.s.UpdateJob(e.ctx, cur, stored.Version, fence, ev))
 
 		// Expired lease is fenced out.
-		e.lease(key, 1, -time.Second)
+		e.lease(key, 2, -time.Second)
 		bad := cur
 		ev2, err := bad.Transition(domain.JobBlocked, e.now, "capacity", domain.UserID{})
 		e.must(err)
@@ -283,13 +307,13 @@ func TestWorkStore(t *testing.T) {
 			t.Fatalf("plan 1 = %+v %v", gp, err)
 		}
 
-		task := domain.Subtask{ID: newID[domain.SubtaskID](), Ownership: e.own, JobID: j.ID, Key: "one", PlanRevision: 1,
+		task := domain.Subtask{ID: genID[domain.SubtaskID](), Ownership: e.own, JobID: j.ID, Key: "one", PlanRevision: 1,
 			Spec: plan.Document.Subtasks[0], State: domain.TaskPending, Version: 1, CreatedAt: e.now, UpdatedAt: e.now}
 		e.must(e.s.CreateSubtasks(e.ctx, task))
 		dup := task
-		dup.ID = newID[domain.SubtaskID]()
+		dup.ID = genID[domain.SubtaskID]()
 		fresh := task
-		fresh.ID, fresh.Key = newID[domain.SubtaskID](), "two"
+		fresh.ID, fresh.Key = genID[domain.SubtaskID](), "two"
 		e.wantKind(e.s.CreateSubtasks(e.ctx, fresh, dup), domain.ErrConflict, "")
 		if l, _ := e.s.ListSubtasks(e.ctx, e.own.WorkspaceID, j.ID); len(l) != 1 {
 			t.Fatalf("batch not atomic: %d subtasks", len(l))
@@ -303,7 +327,7 @@ func TestWorkStore(t *testing.T) {
 		bad.State, bad.Version = domain.TaskIntegrated, 3
 		e.wantKind(e.s.UpdateSubtask(e.ctx, bad, 2, fence), domain.ErrFailedPrecondition, "illegal_transition")
 
-		r := domain.Run{ID: newID[domain.RunID](), Ownership: e.own, JobID: j.ID, SubtaskID: task.ID, Kind: domain.RunWorker,
+		r := domain.Run{ID: genID[domain.RunID](), Ownership: e.own, JobID: j.ID, SubtaskID: task.ID, Kind: domain.RunWorker,
 			Attempt: 1, Version: 1, Requested: domain.WorkerRoute{Provider: "fake"}, Status: domain.RunStarting}
 		e.must(e.s.CreateRun(e.ctx, r))
 		r.Status, r.Version, r.StartedAt = domain.RunRunning, 2, e.now
@@ -332,18 +356,27 @@ func TestWorkStore(t *testing.T) {
 		mk := func(seq int64, summary string) domain.WorkerEvent {
 			return domain.WorkerEvent{RunID: r.ID, Ownership: e.own, Seq: seq, Kind: "Progress", Summary: summary, Attributes: attrs, At: e.now}
 		}
-		e.must(e.s.AppendWorkerEvents(e.ctx, mk(1, long), mk(2, "two")))
+		hostile := mk(9, "nul\x00byte")
+		hostile.Kind = strings.Repeat("K", 500)
+		hostile.Attributes = map[string]string{"nul\x00key": "v\x00", "bad": "\xff\xfe"}
+		for i := 0; i < 32; i++ {
+			hostile.Attributes[string(rune('a'+i%26))+strings.Repeat("y", 200+i)] = strings.Repeat("z", 256)
+		}
+		e.must(e.s.AppendWorkerEvents(e.ctx, mk(1, long), mk(2, "two"), hostile))
 		e.must(e.s.AppendWorkerEvents(e.ctx, mk(2, "replayed"), mk(3, "three")))
 		evs, err := e.s.ListWorkerEvents(e.ctx, e.own.WorkspaceID, r.ID, 0, 0)
 		e.must(err)
-		if len(evs) != 3 || evs[1].Summary != "two" || len(evs[0].Summary) > 2048 || len(evs[0].Attributes) > 32 {
+		if len(evs) != 4 || evs[1].Summary != "two" || len(evs[0].Summary) > 2048 || len(evs[0].Attributes) > 32 {
 			t.Fatalf("worker events not bounded/idempotent: n=%d sum=%d attrs=%d", len(evs), len(evs[0].Summary), len(evs[0].Attributes))
+		}
+		if last := evs[3]; len(last.Kind) != 128 || strings.ContainsRune(last.Summary, 0) || last.Summary != "nulbyte" {
+			t.Fatalf("hostile event not sanitized: %q %q", last.Kind[:5], last.Summary)
 		}
 		if l, _ := e.s.ListWorkerEvents(e.ctx, e.own.WorkspaceID, r.ID, 1, 1); len(l) != 1 || l[0].Seq != 2 {
 			t.Fatalf("paging = %+v", l)
 		}
 
-		art := domain.Artifact{ID: newID[domain.ArtifactID](), Ownership: e.own, JobID: j.ID, RunID: r.ID,
+		art := domain.Artifact{ID: genID[domain.ArtifactID](), Ownership: e.own, JobID: j.ID, RunID: r.ID,
 			Kind: domain.ArtifactBranch, Ref: "munibot/job/x", Attributes: map[string]string{"a": "b"}, CreatedAt: e.now}
 		e.must(e.s.CreateArtifact(e.ctx, art))
 		if l, err := e.s.ListArtifacts(e.ctx, e.own.WorkspaceID, j.ID); err != nil || len(l) != 1 || l[0].Attributes["a"] != "b" || l[0].RunID != r.ID {
@@ -357,7 +390,7 @@ func TestWorkStore(t *testing.T) {
 	t.Run("deliveries", func(t *testing.T) {
 		j := e.job(p, e.request(p, "deliv-req", 0))
 		fence := e.lease(domain.LeaseKey{WorkspaceID: e.own.WorkspaceID, Kind: "job", ID: j.ID.String()}, 9, time.Minute)
-		d := domain.Delivery{ID: newID[domain.DeliveryID](), Ownership: e.own, JobID: j.ID, Effect: domain.EffectDraftPR,
+		d := domain.Delivery{ID: genID[domain.DeliveryID](), Ownership: e.own, JobID: j.ID, Effect: domain.EffectDraftPR,
 			Status: domain.DeliveryPending, Version: 1, Target: "acme/widgets", CreatedAt: e.now, UpdatedAt: e.now}
 		got, created, err := e.s.CreateDelivery(e.ctx, d)
 		e.must(err)
@@ -365,7 +398,7 @@ func TestWorkStore(t *testing.T) {
 			t.Fatal("expected create")
 		}
 		again := d
-		again.ID = newID[domain.DeliveryID]()
+		again.ID = genID[domain.DeliveryID]()
 		got, created, err = e.s.CreateDelivery(e.ctx, again)
 		e.must(err)
 		if created || got.ID != d.ID {
@@ -393,7 +426,7 @@ func TestWorkStore(t *testing.T) {
 		req := e.request(p, "tx-req", 0)
 		boom := errors.New("boom")
 		err := e.db.WithTx(e.ctx, func(ctx context.Context) error {
-			j, err := domain.NewJob(newID[domain.JobID](), req, domain.Actor{UserID: e.own.OwnerID, WorkspaceID: e.own.WorkspaceID}, p, e.now)
+			j, err := domain.NewJob(genID[domain.JobID](), req, domain.Actor{UserID: e.own.OwnerID, WorkspaceID: e.own.WorkspaceID}, p, e.now)
 			if err != nil {
 				return err
 			}

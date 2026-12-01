@@ -146,21 +146,28 @@ func (s *WorkStore) UpdateSubtask(ctx context.Context, t domain.Subtask, expecte
 	if t.ID.IsZero() {
 		return domain.Permanent(domain.KindInvalid, "subtask_incomplete", "subtask requires an id", nil)
 	}
+	if fence.IsZero() {
+		return domain.Permanent(domain.KindInvalid, "fence_required", "a lease fence is required", nil)
+	}
+	if err := advance(t.Version, expectedVersion); err != nil {
+		return err
+	}
 	spec, err := marshalJSON(t.Spec)
 	if err != nil {
 		return err
 	}
 	return s.db.WithTx(ctx, func(ctx context.Context) error {
 		q := s.db.Querier(ctx)
-		if err := s.requireFence(ctx, q, t.WorkspaceID, fence); err != nil {
-			return err
-		}
 		var state domain.TaskState
 		var version int64
-		err := q.QueryRow(ctx, `SELECT state, version FROM subtasks WHERE workspace_id = $1 AND id = $2 FOR UPDATE`,
-			t.WorkspaceID, t.ID).Scan(&state, &version)
+		var jobID domain.JobID
+		err := q.QueryRow(ctx, `SELECT state, version, job_id FROM subtasks WHERE workspace_id = $1 AND id = $2 FOR UPDATE`,
+			t.WorkspaceID, t.ID).Scan(&state, &version, &jobID)
 		if err != nil {
 			return workErr("lock subtask", err)
+		}
+		if err := s.requireFence(ctx, q, t.WorkspaceID, fence, fenceTarget{"job", jobID.String()}); err != nil {
+			return err
 		}
 		if version != expectedVersion {
 			return errConflict("version_mismatch", "subtask was modified concurrently")

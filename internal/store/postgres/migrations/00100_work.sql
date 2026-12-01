@@ -46,6 +46,8 @@ CREATE TABLE requests (
     snapshot             jsonb,
     received_at          timestamptz NOT NULL,
     UNIQUE (workspace_id, id),
+    -- Lets jobs prove they share their request's owner.
+    UNIQUE (workspace_id, id, owner_id),
     UNIQUE (workspace_id, source, source_key),
     FOREIGN KEY (workspace_id, project_id) REFERENCES projects (workspace_id, id)
 );
@@ -86,7 +88,7 @@ CREATE TABLE jobs (
     updated_at              timestamptz NOT NULL,
     UNIQUE (workspace_id, id),
     UNIQUE (workspace_id, request_id),
-    FOREIGN KEY (workspace_id, request_id) REFERENCES requests (workspace_id, id),
+    FOREIGN KEY (workspace_id, request_id, owner_id) REFERENCES requests (workspace_id, id, owner_id),
     FOREIGN KEY (workspace_id, project_id) REFERENCES projects (workspace_id, id)
 );
 

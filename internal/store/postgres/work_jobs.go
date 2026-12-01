@@ -87,9 +87,6 @@ func scanJobEvent(row rowScanner) (domain.JobEvent, error) {
 
 func insertJobEvents(ctx context.Context, q Querier, j domain.Job, events []domain.JobEvent) error {
 	for _, ev := range events {
-		if ev.JobID != j.ID || ev.Ownership != j.Ownership {
-			return domain.Permanent(domain.KindInvalid, "event_mismatch", "job event does not belong to the job", nil)
-		}
 		cancel, err := optJSON(ev.Cancellation)
 		if err != nil {
 			return err
@@ -100,6 +97,16 @@ func insertJobEvents(ctx context.Context, q Querier, j domain.Job, events []doma
 			ev.ActorUserID, string(ev.GateKind), string(ev.Decision), cancel, ev.At.UTC())
 		if err != nil {
 			return workErr("insert job event", err)
+		}
+	}
+	return nil
+}
+
+// checkEvents verifies that every event belongs to j.
+func checkEvents(j domain.Job, events []domain.JobEvent) error {
+	for _, ev := range events {
+		if ev.JobID != j.ID || ev.Ownership != j.Ownership {
+			return domain.Permanent(domain.KindInvalid, "event_mismatch", "job event does not belong to the job", nil)
 		}
 	}
 	return nil
@@ -141,10 +148,11 @@ func (s *WorkStore) CreateJob(ctx context.Context, j domain.Job, events ...domai
 	if j.ID.IsZero() || j.RequestID.IsZero() || j.ProjectID.IsZero() || j.Initiator.UserID.IsZero() || !j.State.Valid() || j.Version < 1 {
 		return domain.Permanent(domain.KindInvalid, "job_incomplete", "job requires ids, initiator, state and version", nil)
 	}
-	for i, ev := range events {
-		if ev.Seq != j.EventSeq-int64(len(events))+int64(i)+1 {
-			return errPrecondition("event_sequence", "job events must be consecutive and end at the job's event sequence")
-		}
+	if err := checkEvents(j, events); err != nil {
+		return err
+	}
+	if err := checkEventChain(domain.JobReceived, 0, j, events); err != nil {
+		return err
 	}
 	js, err := marshalJob(j)
 	if err != nil {
@@ -232,17 +240,15 @@ func (s *WorkStore) UpdateJob(ctx context.Context, j domain.Job, expectedVersion
 	if j.Version <= expectedVersion {
 		return domain.Permanent(domain.KindInvalid, "version_not_advanced", "updated job must advance its version", nil)
 	}
+	if err := checkEvents(j, events); err != nil {
+		return err
+	}
 	js, err := marshalJob(j)
 	if err != nil {
 		return err
 	}
 	return s.db.WithTx(ctx, func(ctx context.Context) error {
 		q := s.db.Querier(ctx)
-		if !fence.IsZero() {
-			if err := s.requireFence(ctx, q, j.WorkspaceID, fence); err != nil {
-				return err
-			}
-		}
 		var (
 			state   domain.JobState
 			version int64
@@ -252,6 +258,11 @@ func (s *WorkStore) UpdateJob(ctx context.Context, j domain.Job, expectedVersion
 			WHERE workspace_id = $1 AND id = $2 FOR UPDATE`, j.WorkspaceID, j.ID).Scan(&state, &version, &seq)
 		if err != nil {
 			return workErr("lock job", err)
+		}
+		if !fence.IsZero() {
+			if err := s.requireFence(ctx, q, j.WorkspaceID, fence, fenceTarget{"job", j.ID.String()}); err != nil {
+				return err
+			}
 		}
 		if version != expectedVersion {
 			return errConflict("version_mismatch", "job was modified concurrently")

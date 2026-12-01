@@ -75,17 +75,24 @@ func (s *WorkStore) UpdateDelivery(ctx context.Context, d domain.Delivery, expec
 	if d.ID.IsZero() {
 		return domain.Permanent(domain.KindInvalid, "delivery_incomplete", "delivery requires an id", nil)
 	}
+	if fence.IsZero() {
+		return domain.Permanent(domain.KindInvalid, "fence_required", "a lease fence is required", nil)
+	}
+	if err := advance(d.Version, expectedVersion); err != nil {
+		return err
+	}
 	return s.db.WithTx(ctx, func(ctx context.Context) error {
 		q := s.db.Querier(ctx)
-		if err := s.requireFence(ctx, q, d.WorkspaceID, fence); err != nil {
-			return err
-		}
 		var status domain.DeliveryStatus
 		var version int64
-		err := q.QueryRow(ctx, `SELECT status, version FROM deliveries WHERE workspace_id = $1 AND id = $2 FOR UPDATE`,
-			d.WorkspaceID, d.ID).Scan(&status, &version)
+		var jobID domain.JobID
+		err := q.QueryRow(ctx, `SELECT status, version, job_id FROM deliveries WHERE workspace_id = $1 AND id = $2 FOR UPDATE`,
+			d.WorkspaceID, d.ID).Scan(&status, &version, &jobID)
 		if err != nil {
 			return workErr("lock delivery", err)
+		}
+		if err := s.requireFence(ctx, q, d.WorkspaceID, fence, fenceTarget{"job", jobID.String()}); err != nil {
+			return err
 		}
 		if version != expectedVersion {
 			return errConflict("version_mismatch", "delivery was modified concurrently")

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -31,25 +32,36 @@ var (
 // FenceVerifier checks, inside the writer's transaction, that f's lease is
 // unexpired at database time and still holds f's token. It returns a
 // domain.ErrConflict error with code "lease_lost" otherwise. Implementations
-// should lock the lease row so it cannot change before the guarded write commits.
+// must lock the lease row first and judge expiry afterwards, so a renewal or
+// takeover cannot slip in before the guarded write commits.
 type FenceVerifier func(ctx context.Context, q Querier, f domain.Fence) error
 
-// LeaseTableFenceVerifier is the default FenceVerifier. It reads the
-// orchestration lease table orch_leases (columns workspace_id, kind, id,
-// token, expires_at, released_at), owned by the orchestration migrations.
+// LeaseTableFenceVerifier is the default FenceVerifier. It locks the
+// orch_leases row (FOR SHARE) and then compares the token, release state and
+// expiry at database time. Tokens increase on every acquisition, so a
+// matching key and token identify one holder's acquisition.
 func LeaseTableFenceVerifier(ctx context.Context, q Querier, f domain.Fence) error {
 	var token int64
+	var live bool
 	err := q.QueryRow(ctx, `
 		SELECT token FROM orch_leases
-		WHERE workspace_id = $1 AND kind = $2 AND id = $3 AND token = $4
-		  AND released_at IS NULL AND expires_at > clock_timestamp()
-		FOR SHARE`,
-		f.Key.WorkspaceID, f.Key.Kind, f.Key.ID, f.Token).Scan(&token)
+		WHERE workspace_id = $1 AND kind = $2 AND id = $3
+		FOR SHARE`, f.Key.WorkspaceID, f.Key.Kind, f.Key.ID).Scan(&token)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return errLeaseLost()
 	}
 	if err != nil {
+		return fmt.Errorf("lock lease: %w", err)
+	}
+	err = q.QueryRow(ctx, `
+		SELECT released_at IS NULL AND expires_at > clock_timestamp() FROM orch_leases
+		WHERE workspace_id = $1 AND kind = $2 AND id = $3`,
+		f.Key.WorkspaceID, f.Key.Kind, f.Key.ID).Scan(&live)
+	if err != nil {
 		return fmt.Errorf("verify lease fence: %w", err)
+	}
+	if !live || token != f.Token {
+		return errLeaseLost()
 	}
 	return nil
 }
@@ -113,16 +125,39 @@ func workErr(op string, err error) error {
 	return fmt.Errorf("%s: %w", op, err)
 }
 
-// requireFence rejects a missing fence and verifies a present one against
-// the writer's workspace and the database.
-func (s *WorkStore) requireFence(ctx context.Context, q Querier, ws domain.WorkspaceID, f domain.Fence) error {
+// fenceTarget is a lease key (kind and resource ID) that may authorise a write.
+type fenceTarget struct{ kind, id string }
+
+// requireFence rejects a missing fence, a fence for any resource other than
+// one of the allowed targets, and a fence whose lease is not live.
+func (s *WorkStore) requireFence(ctx context.Context, q Querier, ws domain.WorkspaceID, f domain.Fence, allowed ...fenceTarget) error {
 	if f.IsZero() {
 		return domain.Permanent(domain.KindInvalid, "fence_required", "a lease fence is required", nil)
 	}
 	if f.Key.WorkspaceID != ws {
 		return errLeaseLost()
 	}
-	return s.verifyFence(ctx, q, f)
+	for _, a := range allowed {
+		if f.Key.Kind == a.kind && f.Key.ID == a.id {
+			return s.verifyFence(ctx, q, f)
+		}
+	}
+	return errLeaseLost()
+}
+
+// advance rejects an update that does not raise the version.
+func advance(next, expected int64) error {
+	if next <= expected {
+		return domain.Permanent(domain.KindInvalid, "version_not_advanced", "updated record must advance its version", nil)
+	}
+	return nil
+}
+
+// clean removes NUL bytes and invalid UTF-8, which Postgres rejects, and
+// truncates to n bytes.
+func clean(s string, n int) string {
+	s = strings.ToValidUTF8(strings.ReplaceAll(s, "\x00", ""), "")
+	return truncate(s, n)
 }
 
 func checkOwnership(o domain.Ownership) error { return o.Validate() }
