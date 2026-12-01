@@ -24,9 +24,18 @@ type versionLauncher struct {
 	version string
 	mu      sync.Mutex
 	probes  []workers.LaunchRequest
+	raw     []workers.LaunchRequest
 }
 
 func (l *versionLauncher) Start(ctx context.Context, req workers.LaunchRequest) (workers.Process, error) {
+	l.mu.Lock()
+	l.raw = append(l.raw, req)
+	l.mu.Unlock()
+	// Unwrap `env HOME=... COPILOT_HOME=... <exe> args...`.
+	if req.Executable == envBinary && len(req.Args) >= 3 {
+		req.Executable = req.Args[2]
+		req.Args = req.Args[3:]
+	}
 	if len(req.Args) == 1 && req.Args[0] == "version" {
 		l.mu.Lock()
 		l.probes = append(l.probes, req)
@@ -59,7 +68,7 @@ func newWorker(t *testing.T, version string, verify AccountVerifier) (workers.Wo
 		Executable: "/synthetic/copilot", CredentialRef: testRef, VerifyAccount: verify,
 		SessionIDKey: []byte("synthetic-session-id-key-32-bytes!"),
 		Models:       []workers.ModelCapability{{ID: "gpt-5.6-sol", Authoritative: true}},
-		ProbeDir:     dir, Launcher: l, Logger: slog.New(slog.DiscardHandler),
+		Home:         "/synthetic/accounts/a1", ProbeDir: dir, Launcher: l, Logger: slog.New(slog.DiscardHandler),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -163,6 +172,53 @@ func TestRequestArgs(t *testing.T) {
 	for _, bad := range []string{"--allow-all", "-m", "a b", "x\ny"} {
 		if _, err := requestArgs(workers.StartRequest{Model: bad}); err == nil {
 			t.Errorf("requestArgs(%q) accepted", bad)
+		}
+	}
+}
+
+func TestLaunchesAreIsolatedFromHostHomeAndTokens(t *testing.T) {
+	w, l := newWorker(t, "GitHub Copilot CLI 1.0.117", signedIn)
+	dir, _ := os.Getwd()
+	s, err := w.Start(context.Background(), workers.StartRequest{
+		Provider: workers.ProviderCopilot, Transport: workers.ACP, WorkspaceID: "w", TaskID: "t",
+		AttemptID: "a", WorkingDir: dir, Prompt: "p", CredentialRef: testRef,
+		EnvAllowlist: []string{"GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN", "HOME", "COPILOT_HOME", "LANG"},
+		Policy:       workers.PolicyContext{Role: workers.RoleDelegated, ApprovalMode: workers.ApprovalNone},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range s.Events() {
+	}
+	_ = s.Close()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.raw) < 2 {
+		t.Fatalf("launches = %d", len(l.raw))
+	}
+	for _, r := range l.raw {
+		if r.Executable != envBinary || r.Args[0] != "HOME=/synthetic/accounts/a1" ||
+			r.Args[1] != "COPILOT_HOME=/synthetic/accounts/a1/.copilot" || r.Args[2] != "/synthetic/copilot" {
+			t.Errorf("launch not isolated: %+v", r)
+		}
+		for _, name := range r.EnvAllowlist {
+			switch name {
+			case "PATH", "LANG":
+			default:
+				t.Errorf("inherited %s", name)
+			}
+		}
+	}
+}
+
+func TestPassTokenIsOptInAndHomeIsRequired(t *testing.T) {
+	c, err := ACPConfig(Config{Executable: "/x/copilot", Home: "/a/home", PassToken: true})
+	if err != nil || strings.Join(c.EnvAllowlist, ",") != "PATH,COPILOT_GITHUB_TOKEN" {
+		t.Fatalf("allowlist = %v, %v", c.EnvAllowlist, err)
+	}
+	for _, home := range []string{"", "relative", "/"} {
+		if _, err := ACPConfig(Config{Executable: "/x/copilot", Home: home}); err == nil {
+			t.Errorf("home %q accepted", home)
 		}
 	}
 }

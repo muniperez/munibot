@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,8 +27,12 @@ func TestSmoke(t *testing.T) {
 		}
 	}
 	dir := t.TempDir()
+	home := os.Getenv("MUNIBOT_COPILOT_ACCOUNT_HOME")
+	if home == "" {
+		t.Skip("set MUNIBOT_COPILOT_ACCOUNT_HOME to a signed-in isolated account home")
+	}
 	w, err := New(Config{
-		Executable: exe, CredentialRef: testRef, ProbeDir: dir,
+		Executable: exe, CredentialRef: testRef, ProbeDir: dir, Home: home,
 		VerifyAccount: signedIn, SessionIDKey: []byte("synthetic-session-id-key-32-bytes!"),
 	})
 	if err != nil {
@@ -50,11 +55,18 @@ func TestSmoke(t *testing.T) {
 	}
 	defer s.Close()
 	var last workers.Event
+	var reply strings.Builder
 	for ev := range s.Events() {
 		t.Logf("event %s", ev.Kind)
+		if ev.Kind == workers.EventAssistantMessage {
+			reply.WriteString(ev.Text)
+		}
 		last = ev
 	}
-	if last.Kind != workers.EventSessionFinished {
-		t.Fatalf("terminal event = %s", last.Kind)
+	if last.Kind != workers.EventSessionFinished || last.Result == nil || last.Result.Outcome != workers.OutcomeSuccess {
+		t.Fatalf("terminal event = %s result = %+v", last.Kind, last.Result)
+	}
+	if !strings.Contains(strings.ToLower(reply.String()), "pong") {
+		t.Fatalf("reply %q does not contain the expected text", reply.String())
 	}
 }

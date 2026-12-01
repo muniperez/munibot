@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -54,8 +55,14 @@ type Config struct {
 	VerifyAccount AccountVerifier
 	// SessionIDKey (32+ bytes) enables resumable opaque session IDs.
 	SessionIDKey []byte
-	// EnvAllowlist replaces DefaultEnvAllowlist when non-empty. Names only.
-	EnvAllowlist []string
+	// Home is the account's isolated, absolute home directory. Copilot runs
+	// with HOME=Home and COPILOT_HOME=Home/.copilot, so its stored login and
+	// state never come from the host user's home.
+	Home string
+	// PassToken forwards COPILOT_GITHUB_TOKEN from the host environment. Set
+	// it only when that variable is scoped to this account. GH_TOKEN,
+	// GITHUB_TOKEN and any other inherited variable are never forwarded.
+	PassToken bool
 	// Models lists the model IDs the operator's entitlement allows. Copilot's
 	// catalog is account-dependent and has no verified offline source, so
 	// none are assumed; with none configured only the CLI default is usable.
@@ -67,23 +74,61 @@ type Config struct {
 	Logger   *slog.Logger
 }
 
-// DefaultEnvAllowlist names the variables Copilot CLI needs. Credentials come
-// from an isolated COPILOT_HOME or COPILOT_GITHUB_TOKEN, never from arguments.
-func DefaultEnvAllowlist() []string {
-	return []string{"HOME", "PATH", "COPILOT_HOME", "COPILOT_CACHE_HOME", "COPILOT_GITHUB_TOKEN"}
+// isolatedLauncher runs Copilot under `env` so HOME and COPILOT_HOME point at
+// the account's own directory regardless of the host environment, and filters
+// the environment names a launch may inherit. The assignments are not secret.
+type isolatedLauncher struct {
+	inner     workers.Launcher
+	home      string
+	passToken bool
+}
+
+const envBinary = "/usr/bin/env"
+
+// allowlist keeps PATH (and the account token when enabled). Inherited HOME,
+// COPILOT_HOME, GH_TOKEN and GITHUB_TOKEN are always dropped.
+func (l *isolatedLauncher) allowlist(requested []string) []string {
+	out := []string{"PATH"}
+	if l.passToken {
+		out = append(out, "COPILOT_GITHUB_TOKEN")
+	}
+	for _, name := range requested {
+		switch name {
+		case "HOME", "COPILOT_HOME", "GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN", "PATH":
+		default:
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+func (l *isolatedLauncher) Start(ctx context.Context, req workers.LaunchRequest) (workers.Process, error) {
+	req.Args = append([]string{
+		"HOME=" + l.home,
+		"COPILOT_HOME=" + filepath.Join(l.home, ".copilot"),
+		req.Executable,
+	}, req.Args...)
+	req.Executable = envBinary
+	req.EnvAllowlist = l.allowlist(req.EnvAllowlist)
+	return l.inner.Start(ctx, req)
 }
 
 // ACPConfig builds the generic ACP configuration for Copilot CLI. A composer
 // may use it directly to adjust timeouts or hooks.
-func ACPConfig(cfg Config) acp.Config {
-	env := cfg.EnvAllowlist
-	if len(env) == 0 {
-		env = DefaultEnvAllowlist()
+func ACPConfig(cfg Config) (acp.Config, error) {
+	if !filepath.IsAbs(cfg.Home) || filepath.Clean(cfg.Home) == string(filepath.Separator) ||
+		strings.ContainsRune(cfg.Home, 0) {
+		return acp.Config{}, &workers.Error{
+			Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderCopilot, Transport: workers.ACP,
+			Diagnostic: "Copilot requires an absolute isolated per-account home directory",
+		}
 	}
-	launcher := cfg.Launcher
-	if launcher == nil {
-		launcher = workers.LocalLauncher{}
+	inner := cfg.Launcher
+	if inner == nil {
+		inner = workers.LocalLauncher{}
 	}
+	launcher := &isolatedLauncher{inner: inner, home: filepath.Clean(cfg.Home), passToken: cfg.PassToken}
+	env := launcher.allowlist(nil)
 	p := &prober{cfg: cfg, launcher: launcher, env: env}
 	return acp.Config{
 		Provider:      workers.ProviderCopilot,
@@ -105,12 +150,16 @@ func ACPConfig(cfg Config) acp.Config {
 		ControlLimits: "Tool permission requests are mediated over ACP session/request_permission. " +
 			"Tool allow/deny lists and sandbox flags are fixed at server start and are not controlled per session by MuniBot.",
 		Logger: cfg.Logger,
-	}
+	}, nil
 }
 
 // New returns a Copilot worker over ACP.
 func New(cfg Config) (*acp.Worker, error) {
-	return acp.New(ACPConfig(cfg))
+	c, err := ACPConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return acp.New(c)
 }
 
 var modelPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$`)

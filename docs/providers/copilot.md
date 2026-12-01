@@ -34,7 +34,7 @@ and the sources below.
 | Capability | State |
 |---|---|
 | Transport | ACP, `Verification{CLIVersions: ["1.0.117"], At: 2026-12-01}`. Any other version is unverified and the registry refuses it. |
-| Version probe | `copilot version`, run through the configured launcher with the same env allowlist. |
+| Version probe | `copilot version`, run through the same isolated launcher. |
 | Authentication probe | **Operator hook.** See below. |
 | Permission mediation | Every ACP `session/request_permission` pauses the session; allow selects only `allow_once`. |
 | Resume | Supported only when `SessionIDKey` is set and the agent advertises `session/resume` or `session/load` (advertised by 1.0.117). Session IDs are sealed opaque IDs. |
@@ -57,11 +57,15 @@ log secrets.
 - Hook returns `false` or an error: `authentication_required`.
 - Hook returns `true`: authentication is supported for exactly `ref`.
 
-Use an isolated provider home per account: set `COPILOT_HOME` (and optionally
-`COPILOT_CACHE_HOME`) in the process environment. Token values are never passed
-as arguments. The default allowlist is
-`HOME, PATH, COPILOT_HOME, COPILOT_CACHE_HOME, COPILOT_GITHUB_TOKEN` (names
-only); a session receives only those names that the host environment defines.
+`Config.Home` is required: an absolute, per-account directory. Every launch
+(probe and session) runs as `/usr/bin/env HOME=<Home> COPILOT_HOME=<Home>/.copilot
+copilot ...`, so neither the host user's home nor its stored login is used. The
+inherited environment is reduced to `PATH` plus request-allowlisted names;
+`HOME`, `COPILOT_HOME`, `GH_TOKEN` and `GITHUB_TOKEN` are always dropped.
+`COPILOT_GITHUB_TOKEN` is forwarded only when `Config.PassToken` is set, which
+the composer should do only if that variable is scoped to the account. Token
+values are never passed as arguments. Sign in once with
+`HOME=<Home> COPILOT_HOME=<Home>/.copilot copilot login`.
 
 ## Unverified
 
@@ -82,9 +86,11 @@ The live smoke test makes one short request and uses quota:
 
 ```sh
 MUNIBOT_SMOKE=1 MUNIBOT_COPILOT_PATH=$(command -v copilot) \
+  MUNIBOT_COPILOT_ACCOUNT_HOME=/path/to/isolated/home \
   go test -count=1 -v -run TestSmoke ./internal/workers/providers/copilot
 ```
 
-The smoke test stubs the account hook as signed in, so run it only after
-`copilot login` on a disposable account. When bumping the pinned version, rerun
+The smoke test stubs the account hook as signed in and requires a `success`
+outcome and a reply containing `pong`, so run it only against a disposable,
+signed-in account home. When bumping the pinned version, rerun
 it and update `VerifiedCLIVersions`, `VerifiedRange`, and `VerifiedAt`.
