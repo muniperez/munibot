@@ -43,6 +43,9 @@ func (h *Hosts) ConfirmStopped(ctx context.Context, j domain.Job, f domain.Fence
 		// listed.
 		return false, nil
 	}
+	if err := h.reconcileLaunches(ctx, j.WorkspaceID, j.ID, job); err != nil {
+		return false, fmt.Errorf("reconcile launch intents: %w", err)
+	}
 	if h.d.Preserver != nil {
 		trees, err := h.d.Worktrees.ListWorktrees(ctx)
 		if err != nil {
@@ -100,7 +103,23 @@ func (s sessionStopper) ConfirmStopped(ctx context.Context, run domain.Run) erro
 	if run.ID.IsZero() || run.WorkspaceID.IsZero() {
 		return domain.Permanent(domain.KindInvalid, "run_invalid", "stop requires an attributed run", nil)
 	}
-	return s.h.stopAll(ctx, func(o ports.ResourceOwner) bool {
-		return o.WorkspaceID == run.WorkspaceID && o.RunID == run.ID
-	})
+	match := func(o ports.ResourceOwner) bool { return o.WorkspaceID == run.WorkspaceID && o.RunID == run.ID }
+	// With durable intents, a launch that settled and deleted its intent
+	// during the scan must not read as quiescent: snapshot the registry
+	// before the first scan and recheck after the last.
+	track := s.h.d.Intents != nil
+	startInflight, begun := s.h.launchState(run.WorkspaceID, run.JobID)
+	if track && startInflight > 0 {
+		return errLaunchUnsettled("a sandbox creation is in flight")
+	}
+	if err := s.h.stopAll(ctx, match); err != nil {
+		return err
+	}
+	if inflight, after := s.h.launchState(run.WorkspaceID, run.JobID); track && (inflight > 0 || after != begun) {
+		return errLaunchUnsettled("a sandbox creation raced the stop")
+	}
+	if err := s.h.reconcileLaunches(ctx, run.WorkspaceID, run.JobID, match); err != nil {
+		return fmt.Errorf("reconcile launch intents: %w", err)
+	}
+	return nil
 }

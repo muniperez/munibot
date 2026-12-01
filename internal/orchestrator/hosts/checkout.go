@@ -86,13 +86,21 @@ func (c checkSandbox) CreateSandbox(ctx context.Context, spec ports.SandboxSpec)
 	}
 	// Register before the durable check, so a cancellation committed after
 	// the check finds this launch in flight.
-	defer c.h.launching(o.WorkspaceID, o.JobID)()
+	end, err := c.h.beginLaunch(ctx, o)
+	if err != nil {
+		return ports.Sandbox{}, fmt.Errorf("record launch intent: %w", err)
+	}
+	settled := false
+	defer func() { end(settled) }()
 	job, err := c.h.d.Store.Jobs().GetJob(ctx, o.WorkspaceID, o.JobID)
 	if err != nil {
 		return ports.Sandbox{}, fmt.Errorf("reload job: %w", err)
 	}
 	if job.CancellationPending() {
+		settled = true
 		return ports.Sandbox{}, precondition("cancellation_pending", "cancelled work cannot start a check sandbox")
 	}
-	return c.CheckSandbox.CreateSandbox(ctx, spec)
+	box, err := c.CheckSandbox.CreateSandbox(ctx, spec)
+	settled = err == nil
+	return box, err
 }

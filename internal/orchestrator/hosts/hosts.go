@@ -103,9 +103,13 @@ type Dependencies struct {
 	// Eligible optionally lists the verified provider IDs a plan may
 	// suggest.
 	Eligible func(context.Context, domain.Job, domain.Project) ([]string, error)
-	Clock    ports.Clock
-	IDs      ports.IDGenerator
-	Logger   *slog.Logger
+	// Intents optionally persists sandbox launch intents so a restart can
+	// reconcile ambiguous creates before confirming a stop. Without it,
+	// launch tracking is in-process only.
+	Intents LaunchIntents
+	Clock   ports.Clock
+	IDs     ports.IDGenerator
+	Logger  *slog.Logger
 }
 
 // Options are trusted operator settings.
@@ -128,6 +132,10 @@ type Options struct {
 	// CapacityRetry is how long planning waits when no work slot is free.
 	// Default 30s.
 	CapacityRetry time.Duration
+	// LaunchTimeout is how long a registered in-process sandbox creation
+	// is trusted to still be in flight when reconciling launch intents.
+	// Default 5m.
+	LaunchTimeout time.Duration
 	// CleanupTimeout bounds cleanup after the caller's context ends.
 	// Default 1m.
 	CleanupTimeout time.Duration
@@ -137,6 +145,10 @@ type Options struct {
 type Hosts struct {
 	d Dependencies
 	o Options
+
+	// boot is when this process created the hosts; launch intents left by
+	// an earlier process age from it.
+	boot time.Time
 
 	mu sync.Mutex
 	// launches tracks in-process sandbox creations per job, so
@@ -224,13 +236,16 @@ func New(d Dependencies, o Options) (*Hosts, error) {
 	if o.CapacityRetry == 0 {
 		o.CapacityRetry = 30 * time.Second
 	}
+	if o.LaunchTimeout == 0 {
+		o.LaunchTimeout = 5 * time.Minute
+	}
 	if o.CleanupTimeout == 0 {
 		o.CleanupTimeout = time.Minute
 	}
-	if o.LeaseTTL < 0 || o.StopGrace < 0 || o.CapacityRetry < 0 || o.CleanupTimeout < 0 {
+	if o.LeaseTTL < 0 || o.StopGrace < 0 || o.CapacityRetry < 0 || o.CleanupTimeout < 0 || o.LaunchTimeout < 0 {
 		return nil, invalid("host durations cannot be negative")
 	}
-	return &Hosts{d: d, o: o, launches: map[jobKey]*launchCount{}}, nil
+	return &Hosts{d: d, o: o, boot: d.Clock.Now(), launches: map[jobKey]*launchCount{}}, nil
 }
 
 func precondition(code, msg string) error {

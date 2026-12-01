@@ -1,6 +1,7 @@
 package hosts
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,9 +9,12 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/muniperez/munibot/internal/domain"
 	"github.com/muniperez/munibot/internal/orchestrator/pipeline"
@@ -230,6 +234,7 @@ type fixture struct {
 	t       *testing.T
 	ctx     context.Context
 	store   *portstest.Store
+	clock   *portstest.Clock
 	ids     *portstest.IDs
 	job     domain.Job
 	project domain.Project
@@ -263,7 +268,7 @@ func newFixture(t *testing.T, state domain.JobState, scripts ...[]workers.Event)
 		ID: ports.NewID[domain.JobID](ids), Ownership: own, RequestID: request.ID, ProjectID: project.ID,
 		State: state, Version: 3, RepositoryID: 1, BaseRef: "main", BaseSHA: base, HeadSHA: head, Policy: project.Policy,
 	}
-	f := &fixture{t: t, ctx: ctx, store: store, ids: ids, job: job, project: project, request: request}
+	f := &fixture{t: t, ctx: ctx, store: store, clock: clock, ids: ids, job: job, project: project, request: request}
 	f.must(store.CreateProject(ctx, project))
 	_, _, err := store.CreateRequest(ctx, request)
 	f.must(err)
@@ -907,4 +912,221 @@ func TestPlanStopsWaitingForAStalledSessionOnCancel(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("planner kept waiting for a stalled session after cancellation")
 	}
+}
+
+type memIntents struct {
+	mu sync.Mutex
+	m  map[uuid.UUID]LaunchIntent
+}
+
+func (m *memIntents) RecordLaunch(_ context.Context, in LaunchIntent) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.m[in.ID] = in
+	return nil
+}
+
+func (m *memIntents) SettleLaunch(_ context.Context, _ domain.WorkspaceID, id uuid.UUID) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.m, id)
+	return nil
+}
+
+func (m *memIntents) ListLaunches(_ context.Context, ws domain.WorkspaceID, job domain.JobID) ([]LaunchIntent, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []LaunchIntent
+	for _, in := range m.m {
+		if in.Owner.WorkspaceID == ws && in.Owner.JobID == job {
+			out = append(out, in)
+		}
+	}
+	return out, nil
+}
+
+func (m *memIntents) len() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.m)
+}
+
+func TestLaunchIntentsReconcileAmbiguousCreateAfterRestart(t *testing.T) {
+	f := newFixture(t, domain.JobValidating)
+	intents := &memIntents{m: map[uuid.UUID]LaunchIntent{}}
+	f.h.d.Intents = intents
+	checks := f.h.CheckSandbox(f.boxes)
+	owner := ports.ResourceOwner{WorkspaceID: f.job.WorkspaceID, JobID: f.job.ID, RunID: ports.NewID[domain.RunID](f.ids)}
+
+	// A settled create leaves no intent.
+	if _, err := checks.CreateSandbox(f.ctx, ports.SandboxSpec{Owner: owner}); err != nil {
+		t.Fatal(err)
+	}
+	if intents.len() != 0 {
+		t.Fatalf("intents after a confirmed create = %d", intents.len())
+	}
+
+	// The create reaches the engine, but its response is lost.
+	lost := &lostResponseBoxes{fakeBoxes: f.boxes}
+	if _, err := f.h.CheckSandbox(lost).CreateSandbox(f.ctx, ports.SandboxSpec{Owner: owner}); err == nil {
+		t.Fatal("lost response reported success")
+	}
+	if intents.len() != 1 || f.boxes.live() != 2 {
+		t.Fatalf("intents = %d, live = %d", intents.len(), f.boxes.live())
+	}
+
+	// A restarted process has no in-memory launch state: only the durable
+	// intent says the ambiguous create must be reconciled.
+	f.h.launches = map[jobKey]*launchCount{}
+	f.h.boot = f.h.d.Clock.Now()
+	restarted := f.h
+	if ok, err := restarted.ConfirmStopped(f.ctx, f.job, f.fence); ok || domain.CodeOf(err) != "launch_unsettled" {
+		t.Fatalf("intent younger than LaunchTimeout since boot reconciled: %v %v", ok, err)
+	}
+	f.clock.Advance(restarted.o.LaunchTimeout + time.Second)
+	lease, err := f.store.AcquireLease(f.ctx, f.fence.Key, f.job.OwnerID, "pipeline", time.Minute)
+	f.must(err)
+	f.fence = lease.Fence()
+	f.boxes.stopErr = errors.New("engine unavailable")
+	if ok, err := restarted.ConfirmStopped(f.ctx, f.job, f.fence); ok || err == nil {
+		t.Fatalf("unverified stop confirmed: %v %v", ok, err)
+	}
+	if intents.len() != 1 {
+		t.Fatal("intent settled before the stop was confirmed")
+	}
+	f.boxes.stopErr = nil
+	if ok, err := restarted.ConfirmStopped(f.ctx, f.job, f.fence); !ok || err != nil {
+		t.Fatalf("ConfirmStopped = %v, %v", ok, err)
+	}
+	if intents.len() != 0 || len(f.boxes.stopped) != 2 {
+		t.Fatalf("intents = %d, stopped = %v", intents.len(), f.boxes.stopped)
+	}
+}
+
+type lostResponseBoxes struct{ *fakeBoxes }
+
+func (l *lostResponseBoxes) CreateSandbox(ctx context.Context, spec ports.SandboxSpec) (ports.Sandbox, error) {
+	if _, err := l.fakeBoxes.CreateSandbox(ctx, spec); err != nil {
+		return ports.Sandbox{}, err
+	}
+	return ports.Sandbox{}, errors.New("connection reset")
+}
+
+func TestEventDrainIsBoundedWhenAdapterNeverClosesStream(t *testing.T) {
+	var logs bytes.Buffer
+	stuck := &stuckSession{events: make(chan workers.Event), release: make(chan struct{})}
+	defer close(stuck.release)
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+	s := newHostedSession(t.Context(), stuck, "/workspace", "/host", 20*time.Millisecond, log)
+	_ = s.Close()
+	select {
+	case <-s.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("event drain goroutine leaked")
+	}
+	if err := s.wait(t.Context()); !errors.Is(err, errDrainIncomplete) {
+		t.Fatalf("wait after an abandoned drain without a terminal result = %v", err)
+	}
+	if !strings.Contains(logs.String(), "abandoning adapter event drain") {
+		t.Fatalf("drain abandonment not logged: %q", logs.String())
+	}
+}
+
+func TestLaunchIntentKeptWhileAnInProcessLaunchIsInFlight(t *testing.T) {
+	f := newFixture(t, domain.JobValidating)
+	intents := &memIntents{m: map[uuid.UUID]LaunchIntent{}}
+	f.h.d.Intents = intents
+	checks := f.h.CheckSandbox(f.boxes)
+	owner := ports.ResourceOwner{WorkspaceID: f.job.WorkspaceID, JobID: f.job.ID, RunID: ports.NewID[domain.RunID](f.ids)}
+	entered, proceed := make(chan struct{}), make(chan struct{})
+	f.boxes.creating = func() {
+		close(entered)
+		<-proceed
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := checks.CreateSandbox(f.ctx, ports.SandboxSpec{Owner: owner})
+		done <- err
+	}()
+	<-entered
+	match := func(o ports.ResourceOwner) bool { return o.JobID == f.job.ID }
+	if err := f.h.reconcileLaunches(f.ctx, f.job.WorkspaceID, f.job.ID, match); domain.CodeOf(err) != "launch_unsettled" {
+		t.Fatalf("in-flight launch reconciled: %v", err)
+	}
+	if intents.len() != 1 {
+		t.Fatal("intent of a launch still in flight was settled")
+	}
+	close(proceed)
+	f.must(<-done)
+	if intents.len() != 0 {
+		t.Fatal("completed launch left its intent")
+	}
+
+	// A registered launch keeps its intent however old it is.
+	f.boxes.creating = nil
+	f.clock.Advance(24 * time.Hour)
+	old := LaunchIntent{ID: uuid.New(), Owner: owner, CreatedAt: f.h.d.Clock.Now().Add(-time.Hour)}
+	f.must(intents.RecordLaunch(f.ctx, old))
+	f.h.launches[jobKey{owner.WorkspaceID, owner.JobID}] = &launchCount{inflight: 1, begun: 1}
+	if err := f.h.reconcileLaunches(f.ctx, f.job.WorkspaceID, f.job.ID, match); domain.CodeOf(err) != "launch_unsettled" || intents.len() != 1 {
+		t.Fatalf("registered launch aged out: %v, %d", err, intents.len())
+	}
+	// Once unregistered, an intent older than LaunchTimeout is reconciled.
+	f.h.launches[jobKey{owner.WorkspaceID, owner.JobID}].inflight = 0
+	f.must(f.h.reconcileLaunches(f.ctx, f.job.WorkspaceID, f.job.ID, match))
+	if intents.len() != 0 || !f.boxes.stopped["box-0"] {
+		t.Fatalf("old intent not reconciled: %d %v", intents.len(), f.boxes.stopped)
+	}
+}
+
+func TestSessionStopperRetriesWhenALaunchRacesTheScan(t *testing.T) {
+	f := newFixture(t, domain.JobValidating)
+	f.h.d.Intents = &memIntents{m: map[uuid.UUID]LaunchIntent{}}
+	checks := f.h.CheckSandbox(f.boxes)
+	owner := ports.ResourceOwner{WorkspaceID: f.job.WorkspaceID, JobID: f.job.ID, RunID: ports.NewID[domain.RunID](f.ids)}
+	run := domain.Run{ID: owner.RunID, Ownership: f.job.Ownership, JobID: f.job.ID}
+
+	// The launch starts, completes and deletes its intent while the stop
+	// scan runs, after the scan already listed sandboxes.
+	f.boxes.stopErr = nil
+	scanning := &scanHookBoxes{fakeBoxes: f.boxes, afterList: func() {
+		if _, err := checks.CreateSandbox(f.ctx, ports.SandboxSpec{Owner: owner}); err != nil {
+			t.Error(err)
+		}
+	}}
+	f.h.d.Sandboxes = scanning
+	err := f.h.Sessions().ConfirmStopped(f.ctx, run)
+	if domain.CodeOf(err) != "launch_unsettled" {
+		t.Fatalf("ConfirmStopped = %v, want launch_unsettled", err)
+	}
+	scanning.afterList = nil
+	f.must(f.h.Sessions().ConfirmStopped(f.ctx, run))
+	if !f.boxes.stopped["box-0"] {
+		t.Fatal("late sandbox was not stopped on retry")
+	}
+}
+
+type scanHookBoxes struct {
+	*fakeBoxes
+	afterList func()
+}
+
+func (s *scanHookBoxes) ListSandboxes(ctx context.Context) ([]ports.Sandbox, error) {
+	out, err := s.fakeBoxes.ListSandboxes(ctx)
+	if s.afterList != nil {
+		s.afterList()
+	}
+	return out, err
+}
+
+func TestSessionStopperRetriesWhenALaunchIsAlreadyActive(t *testing.T) {
+	f := newFixture(t, domain.JobValidating)
+	f.h.d.Intents = &memIntents{m: map[uuid.UUID]LaunchIntent{}}
+	end := f.h.launching(f.job.WorkspaceID, f.job.ID)
+	run := domain.Run{ID: ports.NewID[domain.RunID](f.ids), Ownership: f.job.Ownership, JobID: f.job.ID}
+	if err := f.h.Sessions().ConfirmStopped(f.ctx, run); domain.CodeOf(err) != "launch_unsettled" {
+		t.Fatalf("ConfirmStopped = %v, want launch_unsettled", err)
+	}
+	end()
+	f.must(f.h.Sessions().ConfirmStopped(f.ctx, run))
 }
