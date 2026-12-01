@@ -7,7 +7,7 @@
 // Every stage implements [seed.Stage] and talks to the host only through a
 // [Runner], normally [OpenSSH]. Stages run in this order:
 //
-//	configuring:      host_ready → docker → munibot → postgres
+//	configuring:      host_ready → docker → munibot → egress_proxy → postgres
 //	joining_tailnet:  tailscale_host → daemon_tailnet → firewall
 //	enrolling_owner:  owner_enrollment
 //	verifying:        verify
@@ -49,6 +49,7 @@ const (
 	StageHostReady       = "bootstrap.host_ready"
 	StageDocker          = "bootstrap.docker"
 	StageMuniBot         = "bootstrap.munibot"
+	StageEgressProxy     = "bootstrap.egress_proxy"
 	StagePostgres        = "bootstrap.postgres"
 	StageTailscaleHost   = "bootstrap.tailscale_host"
 	StageDaemonTailnet   = "bootstrap.daemon_tailnet"
@@ -99,16 +100,19 @@ const (
 	OutputDockerVersion   = "host.docker_version"
 	OutputMuniBotVersion  = "host.munibot_version"
 	OutputPostgresVersion = "host.postgres_version"
-	OutputHostSSHKeys     = "host.ssh_host_keys"
-	OutputHostTailnetIP   = "tailscale.host_ipv4"
-	OutputTailnetSSHKeys  = "tailscale.ssh_host_keys"
-	OutputHostDNSName     = "tailscale.host_dns_name"
-	OutputDaemonDNSName   = "tailscale.daemon_dns_name"
-	OutputDaemonNodeID    = "tailscale.daemon_node_id"
-	OutputOwnerUserID     = "enrollment.owner_tailscale_user_id"
-	OutputEnrollmentURL   = "enrollment.url"
-	OutputEnrollExpiresAt = "enrollment.expires_at"
-	OutputConsoleURL      = "console.url"
+	// OutputEgressProxyImage is the release archive digest the egress proxy
+	// image was built from.
+	OutputEgressProxyImage = "host.egress_proxy_image"
+	OutputHostSSHKeys      = "host.ssh_host_keys"
+	OutputHostTailnetIP    = "tailscale.host_ipv4"
+	OutputTailnetSSHKeys   = "tailscale.ssh_host_keys"
+	OutputHostDNSName      = "tailscale.host_dns_name"
+	OutputDaemonDNSName    = "tailscale.daemon_dns_name"
+	OutputDaemonNodeID     = "tailscale.daemon_node_id"
+	OutputOwnerUserID      = "enrollment.owner_tailscale_user_id"
+	OutputEnrollmentURL    = "enrollment.url"
+	OutputEnrollExpiresAt  = "enrollment.expires_at"
+	OutputConsoleURL       = "console.url"
 )
 
 // DefaultAddressOutput is the output key a provider stage records with the
@@ -243,6 +247,7 @@ func Stages(cfg Config) ([]seed.Stage, error) {
 		hostReadyStage(c),
 		dockerStage(c),
 		munibotStage(c),
+		egressProxyStage(c),
 		postgresStage(c),
 		tailscaleHostStage(c),
 		daemonTailnetStage(c),

@@ -44,17 +44,17 @@ type call struct {
 type fakeHost struct {
 	mu sync.Mutex
 
-	ready, docker, munibot, postgres, tsHost, daemon, firewall bool
-	lockdown                                                   bool
-	munibotVersion                                             string
-	publicListener                                             bool
-	ufwExtraRule, ufwSavedRule                                 string
-	daemonDNS                                                  string
-	ownerVisible                                               bool
-	enrollState                                                string
-	enrollRecord                                               string
-	transportFail                                              map[string]int
-	presentedKey                                               string
+	ready, docker, munibot, egressProxy, postgres, tsHost, daemon, firewall bool
+	lockdown                                                                bool
+	munibotVersion                                                          string
+	publicListener                                                          bool
+	ufwExtraRule, ufwSavedRule                                              string
+	daemonDNS                                                               string
+	ownerVisible                                                            bool
+	enrollState                                                             string
+	enrollRecord                                                            string
+	transportFail                                                           map[string]int
+	presentedKey                                                            string
 
 	config, hostKeyGot, daemonKeyGot string
 	calls                            []call
@@ -73,7 +73,7 @@ func newFakeHost() *fakeHost {
 // and public SSH is still reachable.
 func configuredHost() *fakeHost {
 	h := newFakeHost()
-	h.ready, h.docker, h.munibot, h.postgres, h.tsHost, h.daemon, h.firewall = true, true, true, true, true, true, true
+	h.ready, h.docker, h.munibot, h.egressProxy, h.postgres, h.tsHost, h.daemon, h.firewall = true, true, true, true, true, true, true, true
 	h.lockdown = false
 	h.munibotVersion = "1.2.3"
 	h.enrollState = "pending"
@@ -162,6 +162,13 @@ func (f *fakeHost) Run(ctx context.Context, t Target, c Command) (Result, error)
 		return code(exitUnsatisfied)
 	case "munibot.apply":
 		f.munibot, f.munibotVersion, f.config = true, "1.2.3", string(c.Stdin)
+	case "egress_proxy.check":
+		if f.egressProxy {
+			return ok(strings.Repeat("a", 64) + "\n")
+		}
+		return code(exitUnsatisfied)
+	case "egress_proxy.apply":
+		f.egressProxy = true
 	case "postgres.check":
 		if f.postgres {
 			return ok("16.4\n")
@@ -346,22 +353,23 @@ func TestFreshHostBootstrap(t *testing.T) {
 		t.Fatalf("state = %s", run.State)
 	}
 	f := hs.host
-	for _, name := range []string{"host_ready", "docker", "munibot", "postgres", "tailscale_host", "daemon_tailnet", "firewall", "owner_enrollment"} {
+	for _, name := range []string{"host_ready", "docker", "munibot", "egress_proxy", "postgres", "tailscale_host", "daemon_tailnet", "firewall", "owner_enrollment"} {
 		if f.applies[name] != 1 {
 			t.Errorf("%s applied %d times, want 1", name, f.applies[name])
 		}
 	}
 	want := map[string]string{
-		OutputHostTailnetIP:   tailnetIP,
-		OutputDaemonDNSName:   daemonDNS,
-		OutputConsoleURL:      wantConsole,
-		OutputEnrollmentURL:   wantEnrollURL,
-		OutputMuniBotVersion:  "1.2.3",
-		OutputEnrollExpiresAt: "2026-12-01T13:00:00Z",
-		OutputDaemonNodeID:    daemonNodeID,
-		OutputOwnerUserID:     ownerUserID,
-		OutputHostSSHKeys:     publicSSHKey,
-		OutputTailnetSSHKeys:  publicSSHKey + "\n" + tailnetSSHKey,
+		OutputHostTailnetIP:    tailnetIP,
+		OutputDaemonDNSName:    daemonDNS,
+		OutputConsoleURL:       wantConsole,
+		OutputEnrollmentURL:    wantEnrollURL,
+		OutputMuniBotVersion:   "1.2.3",
+		OutputEgressProxyImage: strings.Repeat("a", 64),
+		OutputEnrollExpiresAt:  "2026-12-01T13:00:00Z",
+		OutputDaemonNodeID:     daemonNodeID,
+		OutputOwnerUserID:      ownerUserID,
+		OutputHostSSHKeys:      publicSSHKey,
+		OutputTailnetSSHKeys:   publicSSHKey + "\n" + tailnetSSHKey,
 	}
 	for k, v := range want {
 		if run.Outputs[k] != v {
@@ -678,6 +686,10 @@ func TestSupplyChainScripts(t *testing.T) {
 	run := strings.Index(mb, `sh "$dir/install.sh"`)
 	if verify < 0 || checksums < 0 || run < verify || run < strings.Index(mb, `verify_release "$dir" || exit 4`) {
 		t.Errorf("installer runs before it and the release are verified:\n%s", mb)
+	}
+	ep := scripts["egress_proxy.apply"]
+	if !strings.Contains(ep, `verify_release "$cache" || exit 3`) || strings.Index(ep, "verify_release") > strings.Index(ep, "docker import") || !strings.Contains(ep, EgressProxyImage) || strings.Contains(ep, "docker pull") {
+		t.Errorf("egress proxy image is not imported from the verified release archive:\n%s", ep)
 	}
 	if !strings.Contains(scripts["munibot.check"], `cmp -s - /usr/local/bin/munibot`) {
 		t.Error("munibot check runs the binary without verifying it")

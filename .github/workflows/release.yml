@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - .goreleaser.yaml
+      - deploy/egress-proxy/**
+      - internal/sandbox/egress/**
       - .github/workflows/release.yml
       - deploy/install.sh
       - deploy/install_test.sh
@@ -41,6 +43,12 @@ jobs:
 
       - name: Test release installer
         run: sh deploy/install_test.sh dist
+
+      - name: Check release archive carries the egress proxy
+        run: |
+          for a in dist/munibot_*_linux_*.tar.gz; do
+            tar -tzf "$a" | grep -qx egress-proxy || { echo "$a has no egress-proxy" >&2; exit 1; }
+          done
 
   release:
     needs: validate
