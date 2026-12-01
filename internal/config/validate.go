@@ -166,7 +166,9 @@ func (v *validator) workers(w Workers, projects []Project) {
 		case enabled[name]:
 			v.add(path, "duplicates an earlier provider")
 		}
-		enabled[name] = true
+		if knownProviders[name] {
+			enabled[name] = true
+		}
 	}
 
 	for name := range enabled {

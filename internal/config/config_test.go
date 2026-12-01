@@ -345,6 +345,12 @@ func TestWorkerRoutesLoad(t *testing.T) {
 	if got := w.Routes.For("example-app", RoleImplementer); len(got) != 1 {
 		t.Errorf("project without override should use default, got %d candidates", len(got))
 	}
+	if m, ok := w.Routes.OpenCodeFor("uncovered-model"); !ok || m.Model != "uncovered-model" || m.Account != "o1" {
+		t.Errorf("OpenCodeFor = %+v, %v; want model defaulted to requested", m, ok)
+	}
+	if _, ok := w.Routes.OpenCodeFor("m"); ok {
+		t.Error("covered model must have no OpenCode mapping")
+	}
 	if w.Routes.For("other", RoleChat) != nil {
 		t.Error("chat route is optional")
 	}
@@ -360,6 +366,7 @@ func TestWorkerRouteValidation(t *testing.T) {
       implementer`, `transport: exec, model: m, account: c1}]
       implementer`, "not attested"},
 		{"opencode as native fallback", "implementer: [{provider: claude, transport: acp, model: m, account: c1}]", "implementer: [{provider: claude, transport: acp, model: m, account: c1}, {provider: opencode, transport: acp, model: u, account: o1}]", "implementer[1].provider"},
+		{"opencode effective model covered", "requested_model: uncovered-model, account: o1, transport: acp", "requested_model: uncovered-model, account: o1, transport: acp, model: m", "opencode_models[0].model"},
 		{"opencode maps covered model", "requested_model: uncovered-model", "requested_model: m", "opencode_models[0].requested_model"},
 		{"unknown project override", "      example-app:\n        reviewer", "      ghost:\n        reviewer", "workers.routes.projects.ghost"},
 		{"unclean home", "home_dir: /h/x1", "home_dir: /h/../h/x1", "workers.accounts[1].home_dir"},
@@ -403,6 +410,17 @@ func TestValidationDoesNotEchoValues(t *testing.T) {
 		t.Fatalf("error = %v", err)
 	}
 	if strings.Contains(err.Error(), "sekrit-acct") {
+		t.Fatalf("error echoes a configured value: %v", err)
+	}
+}
+
+func TestInvalidEnabledProviderIsNotEchoedViaVersions(t *testing.T) {
+	isolateEnv(t)
+	_, err := Load(writeConfig(t, minimalYAML+"\nworkers:\n  enabled: [sekrit-provider]\n"))
+	if err == nil || !strings.Contains(err.Error(), "workers.enabled[0]") {
+		t.Fatalf("error = %v", err)
+	}
+	if strings.Contains(err.Error(), "sekrit-provider") {
 		t.Fatalf("error echoes a configured value: %v", err)
 	}
 }

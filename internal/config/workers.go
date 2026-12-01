@@ -140,6 +140,9 @@ type Routes struct {
 func (r Routes) OpenCodeFor(model string) (OpenCodeModel, bool) {
 	for _, m := range r.OpenCodeModels {
 		if m.RequestedModel == model {
+			if m.Model == "" {
+				m.Model = m.RequestedModel
+			}
 			return m, true
 		}
 	}
@@ -332,6 +335,9 @@ func (v *validator) openCodeModels(w Workers, native map[string]bool) {
 		seen[m.RequestedModel] = true
 		if native[m.RequestedModel] {
 			v.add(p+".requested_model", "is covered by a native route; OpenCode is only for uncovered models")
+		}
+		if m.Model != "" && native[m.Model] {
+			v.add(p+".model", "is covered by a native route; OpenCode is only for uncovered models")
 		}
 		if !transportPattern.MatchString(m.Transport) {
 			v.add(p+".transport", "must be %q or a headless mode name", TransportACP)
