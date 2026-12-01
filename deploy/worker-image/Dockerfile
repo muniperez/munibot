@@ -1,17 +1,14 @@
 ## Worker sandbox image: git, Go and Node toolchains, and pinned provider CLIs.
-## Build: docker build $(sed -n '/^[A-Z_]*=/s/^/--build-arg /p' versions.env) .
+## Build: docker build --build-arg GO_VERSION=<v> --build-arg NODE_VERSION=<v> . (see versions.env)
 ## No credentials are baked in; provide them at runtime.
 ARG GO_VERSION=1.27.4
 ARG NODE_VERSION=22
 
-FROM golang:${GO_VERSION}-bookworm AS go
+# golang:1.27.4-bookworm
+FROM golang:${GO_VERSION}-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS go
 
-FROM node:${NODE_VERSION}-bookworm-slim
-
-ARG CLAUDE_CODE_VERSION
-ARG CODEX_VERSION
-ARG COPILOT_CLI_VERSION
-ARG GEMINI_CLI_VERSION
+# node:22-bookworm-slim
+FROM node:${NODE_VERSION}-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -22,14 +19,11 @@ COPY --from=go /usr/local/go /usr/local/go
 ENV GOPATH=/home/worker/go \
     PATH=/usr/local/go/bin:/home/worker/go/bin:${PATH}
 
-RUN test -n "${CLAUDE_CODE_VERSION}" && test -n "${CODEX_VERSION}" \
-    && test -n "${COPILOT_CLI_VERSION}" && test -n "${GEMINI_CLI_VERSION}" \
-    && npm install -g \
-        "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
-        "@openai/codex@${CODEX_VERSION}" \
-        "@github/copilot@${COPILOT_CLI_VERSION}" \
-        "@google/gemini-cli@${GEMINI_CLI_VERSION}" \
-    && npm cache clean --force
+# Provider CLIs come from package-lock.json so transitive deps are locked.
+# Versions in package.json must match versions.env (checked in CI).
+COPY package.json package-lock.json /opt/worker-clis/
+RUN cd /opt/worker-clis && npm ci --omit=dev && npm cache clean --force
+ENV PATH=/opt/worker-clis/node_modules/.bin:${PATH}
 
 # Reuse the base image's uid 1000 "node" user under a clearer name.
 RUN usermod -l worker -d /home/worker -m node \
