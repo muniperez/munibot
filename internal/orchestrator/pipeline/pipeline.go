@@ -158,13 +158,18 @@ func (p *Pipeline) Handle(ctx context.Context, w ports.Wakeup) (err error) {
 	case ports.WakeGateExpire:
 		return p.expireGate(ctx, j)
 	case ports.WakeNotify:
-		statusErr := p.withLease(ctx, j, w.Kind, func(ctx context.Context, j domain.Job, f domain.Fence) error {
-			return p.deliveryError(ctx, j, p.d.Phases.SyncIssueStatus(ctx, f))
-		})
-		if p.d.Notify != nil {
-			return errors.Join(statusErr, p.d.Notify(ctx, w))
+		if isIssueStatusWake(w) {
+			return p.withLease(ctx, j, w.Kind, func(ctx context.Context, j domain.Job, f domain.Fence) error {
+				return p.deliveryError(ctx, j, p.d.Phases.SyncIssueStatus(ctx, f))
+			})
 		}
-		return statusErr
+		if err := p.schedule(ctx, j, w.Kind, issueStatusWakeReason, time.Time{}); err != nil {
+			return err
+		}
+		if p.d.Notify != nil {
+			return p.d.Notify(ctx, w)
+		}
+		return nil
 	case ports.WakeDeliveryReconcile:
 		return p.withLease(ctx, j, w.Kind, p.reconcileDeliveries)
 	default:

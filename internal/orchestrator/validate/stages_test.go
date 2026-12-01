@@ -275,6 +275,51 @@ func TestUncertainDraftLookupMissDoesNotCreateAnotherDraft(t *testing.T) {
 	}
 }
 
+func TestPublishRetriesUncertainPushButReconcileOnlyReads(t *testing.T) {
+	for _, current := range []string{"absent", "recorded", "unattributed"} {
+		t.Run(current, func(t *testing.T) {
+			f := newFixture(t, domain.PolicyNone)
+			f.integrate(t)
+			job := f.validate(t)
+			ctx := t.Context()
+			f.remote.failPush = true
+			if _, err := f.Publish(ctx, f.fence); domain.CodeOf(err) != "push_unconfirmed" || !errors.Is(err, errLost) {
+				t.Fatalf("failed push = %v, want retryable unconfirmed push", err)
+			}
+			d, err := f.db.Deliveries().GetDelivery(ctx, job.WorkspaceID, job.ID, domain.EffectPushBranch)
+			must(t, err)
+			if d.Status != domain.DeliveryUncertain || f.remote.sha != "" || f.remote.drafts != 0 {
+				t.Fatalf("unexpected checkpoint: %+v, remote %+v", d, f.remote)
+			}
+			if current != "absent" {
+				f.remote.sha = baseSHA
+			}
+			if current == "recorded" {
+				d.RemoteID = baseSHA
+				prior := d.Version
+				d.Version++
+				must(t, f.db.Deliveries().UpdateDelivery(ctx, d, prior, f.fence))
+			}
+			f.remote.failPush = false
+			_, err = f.ReconcileDeliveries(ctx, f.fence)
+			if err == nil || f.remote.pushes != 1 || f.remote.drafts != 0 {
+				t.Fatalf("reconcile must only look up the push: err=%v, remote=%+v", err, f.remote)
+			}
+			job, err = f.Publish(ctx, f.fence)
+			if current == "unattributed" {
+				if domain.CodeOf(err) != "unexpected_remote_head" || f.remote.pushes != 1 || f.remote.drafts != 0 {
+					t.Fatalf("advance overwrote an unexpected head: err=%v, remote=%+v", err, f.remote)
+				}
+				return
+			}
+			must(t, err)
+			if job.State != domain.JobCompleted || f.remote.pushes != 2 || f.remote.drafts != 1 {
+				t.Fatalf("advance did not retry push and finish: %s, remote=%+v", job.State, f.remote)
+			}
+		})
+	}
+}
+
 func TestUncertainCommentWithoutVisibleMarkerIsNeverReposted(t *testing.T) {
 	f := newFixture(t, domain.PolicyNone)
 	ctx := t.Context()
@@ -387,6 +432,7 @@ type fakeDelivery struct {
 	pushes, drafts, comments, commentUpdates int
 	draftLookups                             int
 	losePush, loseDraft, loseComment         bool
+	failPush                                 bool
 	hideDraft, hideComment                   bool
 	draftBody, commentBody                   string
 }
@@ -395,7 +441,11 @@ func (g *fakeDelivery) RemoteBranchSHA(context.Context, domain.Repository, strin
 	return g.sha, nil
 }
 func (g *fakeDelivery) PushBranch(_ context.Context, req ports.PushRequest) error {
-	g.sha, g.pushes = req.SHA, g.pushes+1
+	g.pushes++
+	if g.failPush || g.sha != req.ExpectedRemoteSHA {
+		return errLost
+	}
+	g.sha = req.SHA
 	if g.losePush {
 		return errLost
 	}

@@ -20,6 +20,10 @@ func unconfirmed(cause error) error {
 	return domain.Transient(domain.KindUnavailable, "delivery_unconfirmed", "remote write is not yet verified", cause)
 }
 
+func pushUnconfirmed(cause error) error {
+	return domain.Transient(domain.KindUnavailable, "push_unconfirmed", "job branch push is not yet verified", cause)
+}
+
 // Publish reconciles the recorded remote effects before issuing writes. A
 // cancelled job may reconcile prior intents, but can never issue new writes.
 func (s Service) Publish(ctx context.Context, f domain.Fence) (domain.Job, error) {
@@ -93,14 +97,20 @@ func (s Service) publish(ctx context.Context, f domain.Fence, lookupOnly bool) (
 	if !readOnly || push.Status != domain.DeliveryConfirmed {
 		remote, err := s.Delivery.RemoteBranchSHA(ctx, p.Repository, branch)
 		if err != nil {
+			if push.Status == domain.DeliveryUncertain {
+				return j, pushUnconfirmed(err)
+			}
 			return j, fmt.Errorf("reconcile delivery branch: %w", err)
 		}
+		// A prior owned head must be recorded, not inferred from the
+		// branch name. The adapter also requires a CAS and fast-forward.
+		ownedHead := push.Status == domain.DeliveryUncertain && validSHA(push.RemoteID) && remote == push.RemoteID
 		switch {
 		case remote == j.HeadSHA && push.Status != domain.DeliveryPending:
-		case remote != "" || push.Status == domain.DeliveryConfirmed:
+		case (remote != "" && !ownedHead) || push.Status == domain.DeliveryConfirmed:
 			return j, precondition("unexpected_remote_head", "remote job branch does not match the recorded push intent")
-		case push.Status == domain.DeliveryUncertain:
-			return j, unconfirmed(nil)
+		case readOnly && push.Status == domain.DeliveryUncertain:
+			return j, pushUnconfirmed(nil)
 		case readOnly:
 			return j, nil
 		default:
@@ -111,16 +121,16 @@ func (s Service) publish(ctx context.Context, f domain.Fence, lookupOnly bool) (
 				return j, err
 			}
 			if err := s.Delivery.PushBranch(ctx, ports.PushRequest{
-				Repository: p.Repository, LocalRef: branch, RemoteBranch: branch, SHA: j.HeadSHA,
+				Repository: p.Repository, LocalRef: branch, RemoteBranch: branch, SHA: j.HeadSHA, ExpectedRemoteSHA: remote,
 			}); err != nil {
-				return j, unconfirmed(fmt.Errorf("push job branch: %w", err))
+				return j, pushUnconfirmed(fmt.Errorf("push job branch: %w", err))
 			}
 			remote, err = s.Delivery.RemoteBranchSHA(ctx, p.Repository, branch)
 			if err != nil {
-				return j, unconfirmed(fmt.Errorf("verify pushed job branch: %w", err))
+				return j, pushUnconfirmed(fmt.Errorf("verify pushed job branch: %w", err))
 			}
 			if remote == "" {
-				return j, unconfirmed(nil)
+				return j, pushUnconfirmed(nil)
 			}
 			if remote != j.HeadSHA {
 				return j, precondition("unexpected_remote_head", "push did not produce the validated remote SHA")
@@ -152,16 +162,17 @@ func (s Service) publish(ctx context.Context, f domain.Fence, lookupOnly bool) (
 		if readOnly {
 			return j, nil
 		}
-		if err := s.claim(ctx, &j, f, &draft, p, req); err != nil {
-			return j, err
-		}
-		// Recheck the target after claiming and before issuing the next write.
+		// Check the target before marking the create uncertain: a failed
+		// preflight proves no create was attempted.
 		remote, err := s.Delivery.RemoteBranchSHA(ctx, p.Repository, branch)
 		if err != nil {
-			return j, unconfirmed(fmt.Errorf("verify draft head before creation: %w", err))
+			return j, fmt.Errorf("verify draft head before creation: %w", err)
 		}
 		if remote != j.HeadSHA {
 			return j, precondition("unexpected_remote_head", "remote job branch changed before draft creation")
+		}
+		if err := s.claim(ctx, &j, f, &draft, p, req); err != nil {
+			return j, err
 		}
 		if err := s.ensureClaimCurrent(ctx, j, f, false); err != nil {
 			return j, err

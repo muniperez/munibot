@@ -5,11 +5,15 @@ registers one River worker per **wake-up kind**, not per phase. `job.advance`
 reloads the job and runs only the current stage; `gate.expire` handles policy
 deadlines independently. When wiring the cycle (queue → pipeline → queue),
 build the queue with a forwarding handler and set its target before starting
-River. `notify.job` syncs issue status and may call the optional `Notify`
-handler. `delivery.reconcile` looks up already-recorded remote effects by
+River. Real `notify.job` events call the optional `Notify` handler and
+queue a separate issue-status projection. The projection uses a dedicated
+key on the same wake-up kind and never calls `Notify`, even on retries.
+`delivery.reconcile` looks up already-recorded remote effects by
 **job** ID under the job lease. It never writes to GitHub. Missing uncertain
 effects use River's bounded retry budget and periodic recovery; an empty
-lookup never authorizes `job.advance` to re-post. Forward `chat.turn` through
+lookup never authorizes `job.advance` to re-create a draft or issue comment.
+`job.advance` may retry an exact-SHA branch push with a checked remote head.
+Forward `chat.turn` through
 the optional `Chat` handler.
 
 - Set `queue.Options.AdvanceTimeout` above the longest configured stage

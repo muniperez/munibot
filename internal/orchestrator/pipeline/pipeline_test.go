@@ -137,6 +137,7 @@ type stages struct {
 	planErr               error
 	publishErr            error
 	reconcileErr          error
+	statusErr             error
 	planUncertain         bool
 	quota                 quota.Decision
 	beforePlan            func(context.Context)
@@ -245,7 +246,7 @@ func (s *stages) Publish(ctx context.Context, f domain.Fence) (domain.Job, error
 
 func (s *stages) SyncIssueStatus(context.Context, domain.Fence) error {
 	s.statusCalls++
-	return nil
+	return s.statusErr
 }
 func (s *stages) ReconcileDeliveries(ctx context.Context, f domain.Fence) (domain.Job, error) {
 	s.reconcileCalls++
@@ -280,6 +281,79 @@ func TestUncertainPublicationUsesLookupOnlyWakeup(t *testing.T) {
 	err := f.p.Handle(f.ctx, wakeups[0])
 	if !domain.IsRetryable(err) || f.fakes.publishCalls != 1 || f.fakes.reconcileCalls != 1 || f.fakes.statusCalls != statusCalls {
 		t.Fatalf("reconcile should only perform a retryable lookup: error=%v fakes=%+v", err, f.fakes)
+	}
+}
+
+func TestUnconfirmedPushRetriesAdvance(t *testing.T) {
+	f := newFixture(t, domain.PolicySnapshot{Approval: domain.PolicyPlanAndPublish})
+	f.run()
+	f.gate(domain.GatePlan, domain.GateApprove)
+	f.run()
+	f.gate(domain.GatePublish, domain.GateApprove)
+	f.fakes.publishErr = domain.Transient(domain.KindUnavailable, "push_unconfirmed", "push not verified", nil)
+	f.run()
+	if j := f.state(domain.JobQueued); j.ResumePhase != domain.JobPublishing || j.TransientRetries != 1 {
+		t.Fatalf("push not scheduled for a publication retry: %+v", j)
+	}
+	f.fakes.publishErr = nil
+	f.clock.Advance(5 * time.Second)
+	f.run()
+	f.state(domain.JobCompleted)
+	if f.fakes.publishCalls != 2 || f.fakes.reconcileCalls != 0 {
+		t.Fatalf("expected a second advance, not a lookup-only wake: publish=%d reconcile=%d",
+			f.fakes.publishCalls, f.fakes.reconcileCalls)
+	}
+}
+
+func TestIssueStatusWakeupsNeverRepeatEventNotification(t *testing.T) {
+	f := newFixture(t, domain.PolicySnapshot{Approval: domain.PolicyPlan})
+	f.store.TakeWakeups()
+	j := f.job()
+	notified := 0
+	f.p.d.Notify = func(_ context.Context, w ports.Wakeup) error {
+		notified++
+		if isIssueStatusWake(w) {
+			t.Fatalf("issue-status wake reached event notifier: %+v", w)
+		}
+		return nil
+	}
+	held, err := f.store.AcquireLease(f.ctx, domain.LeaseKey{
+		Kind: "job", WorkspaceID: j.WorkspaceID, ID: j.ID.String(),
+	}, j.OwnerID, "another-worker", time.Minute)
+	f.must(err)
+
+	f.must(f.p.Handle(f.ctx, wake(j, ports.WakeNotify, "notify:"+j.ID.String()+":1", time.Time{})))
+	takeStatus := func() ports.Wakeup {
+		t.Helper()
+		w := f.store.TakeWakeups()
+		if len(w) != 1 || !isIssueStatusWake(w[0]) {
+			t.Fatalf("expected a status-only wake, got %+v", w)
+		}
+		return w[0]
+	}
+	f.must(f.p.Handle(f.ctx, takeStatus())) // Busy; only the projection is rescheduled.
+	retry := takeStatus()
+	if notified != 1 || f.fakes.statusCalls != 0 || !retry.RunAt.After(f.clock.Now()) {
+		t.Fatalf("busy status wake notified again or did not defer: notify=%d status=%d wake=%+v", notified, f.fakes.statusCalls, retry)
+	}
+	f.must(f.store.ReleaseLease(f.ctx, held.Key, held.Token))
+	f.fakes.statusErr = domain.Transient(domain.KindUnavailable, "status_unavailable", "status unavailable", nil)
+	if err := f.p.Handle(f.ctx, retry); !domain.IsRetryable(err) {
+		t.Fatalf("status failure = %v, want River retry", err)
+	}
+	f.fakes.statusErr = nil
+	f.must(f.p.Handle(f.ctx, retry)) // River retries this wake, not the event.
+
+	_, _, err = f.store.Deliveries().CreateDelivery(f.ctx, domain.Delivery{
+		ID: ports.NewID[domain.DeliveryID](ports.RandomIDs{}), Ownership: j.Ownership, JobID: j.ID,
+		Effect: domain.EffectIssueComment, Status: domain.DeliveryPending, Target: "issue/7",
+		Version: 1, CreatedAt: f.clock.Now(), UpdatedAt: f.clock.Now(),
+	})
+	f.must(err)
+	f.must(f.p.Handle(f.ctx, wake(j, ports.WakeDeliveryReconcile, "delivery.reconcile:"+j.ID.String(), time.Time{})))
+	f.must(f.p.Handle(f.ctx, takeStatus())) // A reconciled status is another projection, not a notification.
+	if notified != 1 || f.fakes.statusCalls != 3 {
+		t.Fatalf("notify=%d status=%d; want one event and three projection attempts", notified, f.fakes.statusCalls)
 	}
 }
 

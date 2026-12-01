@@ -34,7 +34,13 @@ func (p *Pipeline) withLease(ctx context.Context, j domain.Job, kind ports.Wakeu
 	repo := p.d.Store.Leases()
 	lease, err := repo.AcquireLease(ctx, key, j.OwnerID, p.o.Holder, p.o.LeaseTTL)
 	if errors.Is(err, domain.ErrConflict) {
-		return p.schedule(ctx, j, kind, "lease_busy", p.d.Clock.Now().Add(p.o.Poll))
+		reason := "lease_busy"
+		if kind == ports.WakeNotify {
+			// Only issue-status projections need this lease. A lease
+			// retry must not turn back into a real event notification.
+			reason = issueStatusWakeReason
+		}
+		return p.schedule(ctx, j, kind, reason, p.d.Clock.Now().Add(p.o.Poll))
 	}
 	if err != nil {
 		return fmt.Errorf("acquire job lease: %w", err)
