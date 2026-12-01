@@ -140,6 +140,15 @@ func validateRepo(repo domain.Repository) error {
 	return nil
 }
 
+// MirrorPath returns the absolute path of repo's bare mirror under Root.
+// The mirror exists only after FetchBase.
+func (m *Manager) MirrorPath(repo domain.Repository) (string, error) {
+	if err := validateRepo(repo); err != nil {
+		return "", err
+	}
+	return m.mirrorPath(repo), nil
+}
+
 func (m *Manager) mirrorPath(repo domain.Repository) string {
 	return filepath.Join(m.cfg.Root, "mirrors", strconv.FormatInt(repo.ID, 10)+".git")
 }

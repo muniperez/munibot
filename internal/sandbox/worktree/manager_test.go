@@ -584,3 +584,23 @@ func TestRemoveKeepsRecordAndCheckoutWhenEvidenceFails(t *testing.T) {
 		t.Fatalf("evidence missing: %v", err)
 	}
 }
+
+func TestMirrorPathIsTheFetchedMirror(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.m.FetchBase(t.Context(), f.repo, "main"); err != nil {
+		t.Fatal(err)
+	}
+	mirror, err := f.m.MirrorPath(f.repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(mirror) {
+		t.Fatalf("mirror path %q is not absolute", mirror)
+	}
+	if _, err := os.Stat(filepath.Join(mirror, "HEAD")); err != nil {
+		t.Fatalf("mirror path does not name the fetched mirror: %v", err)
+	}
+	if _, err := f.m.MirrorPath(domain.Repository{ID: 0, Owner: "acme", Name: "widgets"}); err == nil {
+		t.Fatal("invalid repository must be refused")
+	}
+}
