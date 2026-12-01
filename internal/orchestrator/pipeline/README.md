@@ -5,10 +5,16 @@ registers one River worker per **wake-up kind**, not per phase. `job.advance`
 reloads the job and runs only the current stage; `gate.expire` handles policy
 deadlines independently. When wiring the cycle (queue → pipeline → queue),
 build the queue with a forwarding handler and set its target before starting
-River. Job notifications may call the optional `Notify` handler; issue
-status and cancellation-time delivery reconciliation use
-`delivery.reconcile` wake-ups keyed by **job** ID. Forward `chat.turn`
-through the optional `Chat` handler.
+River. Real `notify.job` events call the optional `Notify` handler and
+queue a separate issue-status projection. The projection uses a dedicated
+key on the same wake-up kind and never calls `Notify`, even on retries.
+`delivery.reconcile` looks up already-recorded remote effects by
+**job** ID under the job lease. It never writes to GitHub. Missing uncertain
+effects use River's bounded retry budget and periodic recovery; an empty
+lookup never authorizes `job.advance` to re-create a draft or issue comment.
+`job.advance` may retry an exact-SHA branch push with a checked remote head.
+Forward `chat.turn` through
+the optional `Chat` handler.
 
 - Set `queue.Options.AdvanceTimeout` above the longest configured stage
   (default six hours). This is separate from the renewable job lease and
@@ -41,5 +47,7 @@ through the optional `Chat` handler.
   terminal state. Cancellation only reconciles already recorded
   publication effects; it never starts a new push or draft PR.
   Recovery also restores missing or discarded wake-ups and reconciles
-  stale attempts. Idle gate cancellation and gate decisions are owned by
+  stale attempts. Compose `postgres.NewCapacityStore(db)` as `Store.Capacity()`
+  and pass it as `recovery.Dependencies.Slots`; chat and dispatch must share
+  that same transaction context with run creation. Idle gate cancellation and gate decisions are owned by
   lifecycle; `revise` is not currently supported.

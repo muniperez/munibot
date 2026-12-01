@@ -2,11 +2,70 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
+	"time"
 
 	"github.com/muniperez/munibot/internal/domain"
 	"github.com/muniperez/munibot/internal/ports"
 )
+
+const issueStatusWakeReason = "issue_status"
+
+func isIssueStatusWake(w ports.Wakeup) bool {
+	prefix := "pipeline:" + string(ports.WakeNotify) + ":"
+	return strings.HasPrefix(w.UniqueKey, prefix+issueStatusWakeReason+":") ||
+		strings.HasPrefix(w.UniqueKey, prefix+"reconciled:") ||
+		strings.HasPrefix(w.UniqueKey, prefix+"lease_busy:")
+}
+
+func (p *Pipeline) deliveryError(ctx context.Context, j domain.Job, err error) error {
+	if domain.CodeOf(err) != "delivery_unconfirmed" {
+		return err
+	}
+	// Match recovery's key so only one pending lookup stream is needed.
+	key := string(ports.WakeDeliveryReconcile) + ":" + j.ID.String()
+	return p.d.Queue.Enqueue(ctx, wake(j, ports.WakeDeliveryReconcile, key, p.d.Clock.Now().Add(5*time.Second)))
+}
+
+func (p *Pipeline) reconcileDeliveries(ctx context.Context, j domain.Job, f domain.Fence) error {
+	_, reconcileErr := p.d.Phases.ReconcileDeliveries(ctx, f)
+	j, err := p.d.Store.Jobs().GetJob(ctx, j.WorkspaceID, j.ID)
+	if err != nil {
+		return errors.Join(reconcileErr, err)
+	}
+	records, err := p.d.Store.Deliveries().ListDeliveries(ctx, j.WorkspaceID, j.ID)
+	if err != nil {
+		return errors.Join(reconcileErr, err)
+	}
+	var pendingPublication, waitingPublication, confirmedPush, uncertainPush, hasDraft bool
+	var wakeErr error
+	for _, d := range records {
+		if d.Effect == domain.EffectIssueComment {
+			if d.Status == domain.DeliveryPending || (d.Status == domain.DeliveryConfirmed && d.AppliedSeq < j.EventSeq) {
+				wakeErr = p.schedule(ctx, j, ports.WakeNotify, issueStatusWakeReason, time.Time{})
+			}
+			continue
+		}
+		waitingPublication = waitingPublication || d.Status == domain.DeliveryUncertain
+		pendingPublication = pendingPublication || d.Status == domain.DeliveryPending
+		confirmedPush = confirmedPush || (d.Effect == domain.EffectPushBranch && d.Status == domain.DeliveryConfirmed)
+		uncertainPush = uncertainPush || (d.Effect == domain.EffectPushBranch && d.Status == domain.DeliveryUncertain)
+		hasDraft = hasDraft || d.Effect == domain.EffectDraftPR
+	}
+	mayPublish := pendingPublication || (confirmedPush && !hasDraft)
+	if j.State == domain.JobPublishing && j.Cancellation == nil {
+		if mayPublish && !waitingPublication {
+			wakeErr = errors.Join(wakeErr, p.schedule(ctx, j, ports.WakeJobAdvance, "reconciled", time.Time{}))
+		} else if uncertainPush && domain.CodeOf(reconcileErr) == "push_unconfirmed" {
+			wakeErr = errors.Join(wakeErr, p.schedule(ctx, j, ports.WakeJobAdvance, "retry_push", p.d.Clock.Now().Add(5*time.Second)))
+		}
+	}
+	// River backs off retryable lookup errors up to its configured attempt
+	// limit. Periodic recovery can recreate a discarded wake-up.
+	return errors.Join(reconcileErr, wakeErr)
+}
 
 // FenceDelivery wraps the delivery adapter passed to validate.Service. Each
 // call rechecks the live lease; branch and PR writes also recheck the job's

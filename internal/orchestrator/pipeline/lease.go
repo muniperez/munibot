@@ -8,6 +8,7 @@ import (
 
 	"github.com/muniperez/munibot/internal/domain"
 	"github.com/muniperez/munibot/internal/ports"
+	"github.com/muniperez/munibot/internal/sandbox/launchguard"
 )
 
 type leaseContextKey struct{}
@@ -33,13 +34,20 @@ func (p *Pipeline) withLease(ctx context.Context, j domain.Job, kind ports.Wakeu
 	repo := p.d.Store.Leases()
 	lease, err := repo.AcquireLease(ctx, key, j.OwnerID, p.o.Holder, p.o.LeaseTTL)
 	if errors.Is(err, domain.ErrConflict) {
-		return p.schedule(ctx, j, kind, "lease_busy", p.d.Clock.Now().Add(p.o.Poll))
+		reason := "lease_busy"
+		if kind == ports.WakeNotify {
+			// Only issue-status projections need this lease. A lease
+			// retry must not turn back into a real event notification.
+			reason = issueStatusWakeReason
+		}
+		return p.schedule(ctx, j, kind, reason, p.d.Clock.Now().Add(p.o.Poll))
 	}
 	if err != nil {
 		return fmt.Errorf("acquire job lease: %w", err)
 	}
 	guard := leaseGuard{repo: repo, fence: lease.Fence(), ttl: p.o.LeaseTTL}
-	leaseCtx, cancel := context.WithCancelCause(context.WithValue(ctx, leaseContextKey{}, guard))
+	ctx = context.WithValue(ctx, leaseContextKey{}, guard)
+	leaseCtx, cancel := context.WithCancelCause(launchguard.WithCheck(ctx, guard.renew))
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

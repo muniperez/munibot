@@ -24,6 +24,7 @@ import (
 
 	"github.com/muniperez/munibot/internal/domain"
 	"github.com/muniperez/munibot/internal/ports"
+	"github.com/muniperez/munibot/internal/sandbox/launchguard"
 )
 
 // BranchPrefix is required on every branch the manager creates.
@@ -263,6 +264,10 @@ func (m *Manager) CreateWorktree(ctx context.Context, spec ports.WorktreeSpec) (
 	if _, err := m.revParse(ctx, mirror, "refs/heads/"+branch); err == nil {
 		// Branch survives from an earlier attempt; resume from its durable state.
 		args = []string{"worktree", "add", "--quiet", path, branch}
+	}
+	if err := launchguard.Check(ctx); err != nil {
+		_ = os.Remove(m.recordPath(id))
+		return ports.Worktree{}, err
 	}
 	if _, err := m.git(ctx, mirror, nil, args...); err != nil {
 		_ = m.discardCheckout(ctx, mirror, path)

@@ -497,6 +497,54 @@ func TestUncertainCleanupHoldsSlotAndRun(t *testing.T) {
 	}
 }
 
+type failCreateRunStore struct {
+	ports.Store
+	ports.RunRepository
+	ports.CapacityRepository
+	err      error
+	released bool
+}
+
+func (s *failCreateRunStore) Runs() ports.RunRepository          { return s }
+func (s *failCreateRunStore) Capacity() ports.CapacityRepository { return s }
+func (s *failCreateRunStore) ReleaseSlot(ctx context.Context, id domain.RunID) error {
+	s.released = true
+	return s.CapacityRepository.ReleaseSlot(ctx, id)
+}
+func (s *failCreateRunStore) CreateRun(context.Context, domain.Run) error {
+	return s.err
+}
+
+func TestChatRunFailureRollsBackReservation(t *testing.T) {
+	f := newFixture(t, reply("should not start"))
+	insertErr := errors.New("run insert failed")
+	store := &failCreateRunStore{Store: f.store, RunRepository: f.store.Runs(), CapacityRepository: f.store.Capacity(), err: insertErr}
+	clock := portstest.NewClock(t0)
+	svc, err := chat.New(chat.Deps{
+		Store: store, Queue: f.store, Authorizer: f.authz, Notifier: f.notifier,
+		Router: f.router, Clock: clock, IDs: f.ids, LeaseHeartbeat: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.svc = svc
+	if _, err := f.svc.Submit(f.ctx, f.submission("m1", "hi")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.drain(); !errors.Is(err, insertErr) {
+		t.Fatalf("run creation = %v, want insert error", err)
+	}
+	ok, err := f.store.ReserveSlot(f.ctx, ports.SlotRequest{
+		Pool: ports.PoolChat, WorkspaceID: f.ws, Provider: "fake", AccountRef: "acct", Holder: ports.NewID[domain.RunID](f.ids),
+	}, f.router.target.Limits)
+	if err != nil || !ok || store.released {
+		t.Fatalf("reservation should roll back without cleanup: capacity=%v release=%v err=%v", ok, store.released, err)
+	}
+	if len(f.notifier.Chats) != 0 {
+		t.Fatal("sent a reply without a recorded run")
+	}
+}
+
 func TestNotifierNotFoundIsNotTreatedAsStale(t *testing.T) {
 	f := newFixture(t, reply("x"))
 	if _, err := f.svc.Submit(f.ctx, f.submission("m1", "hi")); err != nil {

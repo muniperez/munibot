@@ -13,6 +13,7 @@ import (
 
 	"github.com/muniperez/munibot/internal/domain"
 	"github.com/muniperez/munibot/internal/ports"
+	"github.com/muniperez/munibot/internal/sandbox/launchguard"
 )
 
 // Manager implements ports.SandboxManager on a Docker Engine.
@@ -50,17 +51,25 @@ func (m *Manager) CreateSandbox(ctx context.Context, spec ports.SandboxSpec) (po
 			return ports.Sandbox{}, err
 		}
 	}
+	if err := launchguard.Check(ctx); err != nil {
+		return ports.Sandbox{}, err
+	}
 	res, err := m.engine.ContainerCreate(ctx, create)
 	if err != nil {
 		return ports.Sandbox{}, engineErr("create sandbox container", err)
 	}
 	log := m.opts.Logger.With("sandbox", res.ID, "workspace", spec.Owner.WorkspaceID.String(),
 		"job", spec.Owner.JobID.String(), "run", spec.Owner.RunID.String())
-	if _, err := m.engine.ContainerStart(ctx, res.ID, client.ContainerStartOptions{}); err != nil {
+	if err = launchguard.Check(ctx); err == nil {
+		if _, startErr := m.engine.ContainerStart(ctx, res.ID, client.ContainerStartOptions{}); startErr != nil {
+			err = engineErr("start sandbox container", startErr)
+		}
+	}
+	if err != nil {
 		if _, rmErr := m.engine.ContainerRemove(context.WithoutCancel(ctx), res.ID, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true}); rmErr != nil {
 			log.Warn("remove sandbox after failed start", "error", rmErr)
 		}
-		return ports.Sandbox{}, engineErr("start sandbox container", err)
+		return ports.Sandbox{}, err
 	}
 	log.Info("sandbox started", "image", spec.Image, "network", create.HostConfig.NetworkMode, "provider", spec.Provider)
 	return ports.Sandbox{ID: res.ID, Owner: spec.Owner}, nil

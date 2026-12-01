@@ -16,17 +16,56 @@ func marker(j domain.Job) string {
 	return "<!-- munibot-job:" + j.ID.String() + " -->"
 }
 
+func unconfirmed(cause error) error {
+	return domain.Transient(domain.KindUnavailable, "delivery_unconfirmed", "remote write is not yet verified", cause)
+}
+
+func pushUnconfirmed(cause error) error {
+	return domain.Transient(domain.KindUnavailable, "push_unconfirmed", "job branch push is not yet verified", cause)
+}
+
 // Publish reconciles the recorded remote effects before issuing writes. A
 // cancelled job may reconcile prior intents, but can never issue new writes.
 func (s Service) Publish(ctx context.Context, f domain.Fence) (domain.Job, error) {
+	return s.publish(ctx, f, false)
+}
+
+// ReconcileDeliveries reads GitHub and adopts attributable effects. It never
+// creates an intent or writes to GitHub.
+func (s Service) ReconcileDeliveries(ctx context.Context, f domain.Fence) (domain.Job, error) {
+	j, err := s.publish(ctx, f, true)
+	statusErr := s.syncIssueStatus(ctx, f, true)
+	// A permanent mismatch for one effect must not cancel the retry of
+	// a different effect whose write is still uncertain.
+	if domain.IsRetryable(statusErr) && !domain.IsRetryable(err) {
+		return j, errors.Join(statusErr, err)
+	}
+	return j, errors.Join(err, statusErr)
+}
+
+func (s Service) publish(ctx context.Context, f domain.Fence, lookupOnly bool) (domain.Job, error) {
 	j, err := s.load(ctx, f)
 	if err != nil {
 		return j, err
 	}
-	if j.State != domain.JobPublishing && j.Cancellation == nil {
+	if !lookupOnly && j.State != domain.JobPublishing && j.Cancellation == nil {
 		return j, nil
 	}
-	if s.Delivery == nil || s.Authorizer == nil || s.Refs == nil {
+	readOnly := lookupOnly || j.Cancellation != nil
+	if lookupOnly {
+		records, err := s.Store.Deliveries().ListDeliveries(ctx, j.WorkspaceID, j.ID)
+		if err != nil {
+			return j, err
+		}
+		if !slices.ContainsFunc(records, func(d domain.Delivery) bool {
+			return d.Effect != domain.EffectIssueComment &&
+				(d.Status == domain.DeliveryUncertain || (d.Effect == domain.EffectDraftPR &&
+					d.Status == domain.DeliveryConfirmed && j.State == domain.JobPublishing && j.Cancellation == nil))
+		}) {
+			return j, nil
+		}
+	}
+	if s.Delivery == nil || (!readOnly && (s.Authorizer == nil || s.Refs == nil)) {
 		return j, precondition("delivery_unconfigured", "draft delivery requires configured GitHub and authorization adapters")
 	}
 	p, err := s.project(ctx, j)
@@ -37,58 +76,76 @@ func (s Service) Publish(ctx context.Context, f domain.Fence) (domain.Job, error
 	if err != nil {
 		return j, fmt.Errorf("load authorized source request: %w", err)
 	}
-	if j.Cancellation == nil {
+	if !readOnly {
 		if err := s.publicationAllowed(ctx, j, p, req); err != nil {
 			return j, err
 		}
 	}
 	branch := JobBranch(j.ID)
-	push, err := s.intent(ctx, j, p, domain.EffectPushBranch, "refs/heads/"+branch, j.HeadSHA)
-	if j.Cancellation != nil && errors.Is(err, domain.ErrNotFound) {
+	push, err := s.intent(ctx, j, p, domain.EffectPushBranch, "refs/heads/"+branch, j.HeadSHA, readOnly)
+	if readOnly && errors.Is(err, domain.ErrNotFound) {
 		return j, nil
 	}
 	if err != nil {
 		return j, err
 	}
-	remote, err := s.Delivery.RemoteBranchSHA(ctx, p.Repository, branch)
-	if err != nil {
-		return j, fmt.Errorf("reconcile delivery branch: %w", err)
+	if readOnly && !validSHA(j.HeadSHA) {
+		return j, precondition("candidate_incomplete", "reconciliation requires a pinned candidate")
 	}
-	switch {
-	case remote == j.HeadSHA && push.Status != domain.DeliveryPending:
-	case remote != "" || push.Status == domain.DeliveryConfirmed:
-		return j, precondition("unexpected_remote_head", "remote job branch does not match the recorded push intent")
-	case j.Cancellation != nil:
-		return j, nil
-	default:
-		if err := s.claim(ctx, &j, f, &push, p, req); err != nil {
-			return j, err
-		}
-		if err := s.ensureClaimCurrent(ctx, j, f, false); err != nil {
-			return j, err
-		}
-		if err := s.Delivery.PushBranch(ctx, ports.PushRequest{
-			Repository: p.Repository, LocalRef: branch, RemoteBranch: branch, SHA: j.HeadSHA,
-		}); err != nil {
-			return j, fmt.Errorf("push job branch (response may be uncertain): %w", err)
-		}
-		remote, err = s.Delivery.RemoteBranchSHA(ctx, p.Repository, branch)
+	// A confirmed push need not still exist to adopt an attributable PR.
+	// The live head is checked again before completing a publishing job.
+	if !readOnly || push.Status != domain.DeliveryConfirmed {
+		remote, err := s.Delivery.RemoteBranchSHA(ctx, p.Repository, branch)
 		if err != nil {
-			return j, fmt.Errorf("verify pushed job branch: %w", err)
+			if push.Status == domain.DeliveryUncertain {
+				return j, pushUnconfirmed(err)
+			}
+			return j, fmt.Errorf("reconcile delivery branch: %w", err)
 		}
-		if remote != j.HeadSHA {
-			return j, precondition("unexpected_remote_head", "push did not produce the validated remote SHA")
+		// A prior owned head must be recorded, not inferred from the
+		// branch name. The adapter also requires a CAS and fast-forward.
+		ownedHead := push.Status == domain.DeliveryUncertain && validSHA(push.RemoteID) && remote == push.RemoteID
+		switch {
+		case remote == j.HeadSHA && push.Status != domain.DeliveryPending:
+		case (remote != "" && !ownedHead) || push.Status == domain.DeliveryConfirmed:
+			return j, precondition("unexpected_remote_head", "remote job branch does not match the recorded push intent")
+		case readOnly && push.Status == domain.DeliveryUncertain:
+			return j, pushUnconfirmed(nil)
+		case readOnly:
+			return j, nil
+		default:
+			if err := s.claim(ctx, &j, f, &push, p, req); err != nil {
+				return j, err
+			}
+			if err := s.ensureClaimCurrent(ctx, j, f, false); err != nil {
+				return j, err
+			}
+			if err := s.Delivery.PushBranch(ctx, ports.PushRequest{
+				Repository: p.Repository, LocalRef: branch, RemoteBranch: branch, SHA: j.HeadSHA, ExpectedRemoteSHA: remote,
+			}); err != nil {
+				return j, pushUnconfirmed(fmt.Errorf("push job branch: %w", err))
+			}
+			remote, err = s.Delivery.RemoteBranchSHA(ctx, p.Repository, branch)
+			if err != nil {
+				return j, pushUnconfirmed(fmt.Errorf("verify pushed job branch: %w", err))
+			}
+			if remote == "" {
+				return j, pushUnconfirmed(nil)
+			}
+			if remote != j.HeadSHA {
+				return j, precondition("unexpected_remote_head", "push did not produce the validated remote SHA")
+			}
 		}
-	}
-	if push.Status != domain.DeliveryConfirmed {
-		push.RemoteID = remote
-		if err := s.updateIntent(ctx, f, &push, domain.DeliveryConfirmed); err != nil {
-			return j, err
+		if push.Status != domain.DeliveryConfirmed {
+			push.RemoteID = remote
+			if err := s.updateIntent(ctx, f, &push, domain.DeliveryConfirmed); err != nil {
+				return j, err
+			}
 		}
 	}
 	base := strings.TrimPrefix(j.BaseRef, "refs/heads/")
-	draft, err := s.intent(ctx, j, p, domain.EffectDraftPR, branch+"->"+base, j.HeadSHA)
-	if j.Cancellation != nil && errors.Is(err, domain.ErrNotFound) {
+	draft, err := s.intent(ctx, j, p, domain.EffectDraftPR, branch+"->"+base, j.HeadSHA, readOnly)
+	if readOnly && errors.Is(err, domain.ErrNotFound) {
 		return j, nil
 	}
 	if err != nil {
@@ -99,19 +156,23 @@ func (s Service) Publish(ctx context.Context, f domain.Fence) (domain.Job, error
 		return j, err
 	}
 	if !found {
-		if j.Cancellation != nil {
+		if draft.Status == domain.DeliveryUncertain {
+			return j, unconfirmed(nil)
+		}
+		if readOnly {
 			return j, nil
 		}
-		if err := s.claim(ctx, &j, f, &draft, p, req); err != nil {
-			return j, err
-		}
-		// Recheck the target after claiming and before issuing the next write.
-		remote, err = s.Delivery.RemoteBranchSHA(ctx, p.Repository, branch)
+		// Check the target before marking the create uncertain: a failed
+		// preflight proves no create was attempted.
+		remote, err := s.Delivery.RemoteBranchSHA(ctx, p.Repository, branch)
 		if err != nil {
 			return j, fmt.Errorf("verify draft head before creation: %w", err)
 		}
 		if remote != j.HeadSHA {
 			return j, precondition("unexpected_remote_head", "remote job branch changed before draft creation")
+		}
+		if err := s.claim(ctx, &j, f, &draft, p, req); err != nil {
+			return j, err
 		}
 		if err := s.ensureClaimCurrent(ctx, j, f, false); err != nil {
 			return j, err
@@ -124,7 +185,7 @@ func (s Service) Publish(ctx context.Context, f domain.Fence) (domain.Job, error
 			Repository: p.Repository, Head: branch, Base: base, Title: "MuniBot job " + j.ID.String(), Body: body, Marker: marker(j),
 		})
 		if err != nil {
-			return j, fmt.Errorf("create draft pull request (response may be uncertain): %w", err)
+			return j, unconfirmed(fmt.Errorf("create draft pull request: %w", err))
 		}
 		if created.ID > 0 {
 			draft.RemoteID, draft.Number = strconv.FormatInt(created.ID, 10), created.Number
@@ -137,7 +198,7 @@ func (s Service) Publish(ctx context.Context, f domain.Fence) (domain.Job, error
 			return j, err
 		}
 		if !found {
-			return j, domain.Transient(domain.KindUnavailable, "draft_not_visible", "created draft cannot yet be verified", nil)
+			return j, unconfirmed(nil)
 		}
 	}
 	if draft.Status != domain.DeliveryConfirmed {
@@ -146,10 +207,10 @@ func (s Service) Publish(ctx context.Context, f domain.Fence) (domain.Job, error
 			return j, err
 		}
 	}
-	if j.Cancellation != nil {
+	if j.Cancellation != nil || j.State != domain.JobPublishing {
 		return j, nil
 	}
-	remote, err = s.Delivery.RemoteBranchSHA(ctx, p.Repository, branch)
+	remote, err := s.Delivery.RemoteBranchSHA(ctx, p.Repository, branch)
 	if err != nil {
 		return j, fmt.Errorf("verify remote head before completion: %w", err)
 	}
@@ -210,9 +271,9 @@ func (s Service) authorizeWrite(ctx context.Context, j domain.Job, req domain.Re
 	return nil
 }
 
-func (s Service) intent(ctx context.Context, j domain.Job, p domain.Project, effect domain.EffectKind, ref, expected string) (d domain.Delivery, err error) {
+func (s Service) intent(ctx context.Context, j domain.Job, p domain.Project, effect domain.EffectKind, ref, expected string, lookupOnly bool) (d domain.Delivery, err error) {
 	target := fmt.Sprintf("%d:%s#%s", p.Repository.ID, p.Repository.FullName(), ref)
-	if j.Cancellation != nil && effect != domain.EffectIssueComment {
+	if lookupOnly {
 		d, err = s.Store.Deliveries().GetDelivery(ctx, j.WorkspaceID, j.ID, effect)
 	} else {
 		now := s.clock().Now()
@@ -263,7 +324,11 @@ func (s Service) claim(ctx context.Context, j *domain.Job, f domain.Fence, d *do
 		if err := s.update(ctx, *j, prior, f); err != nil {
 			return err
 		}
-		return s.updateIntent(ctx, f, d, domain.DeliveryUncertain)
+		status := domain.DeliveryUncertain
+		if d.Effect == domain.EffectIssueComment && d.Status == domain.DeliveryConfirmed {
+			status = domain.DeliveryConfirmed
+		}
+		return s.updateIntent(ctx, f, d, status)
 	})
 }
 
@@ -272,7 +337,7 @@ func (s Service) findDraft(ctx context.Context, j domain.Job, p domain.Project, 
 	if err != nil {
 		return ports.PullRequest{}, false, fmt.Errorf("reconcile marked GitHub draft: %w", err)
 	}
-	if len(prs) == 0 && d.Status != domain.DeliveryConfirmed && d.RemoteID == "" {
+	if len(prs) == 0 && (d.Status == domain.DeliveryUncertain || (d.Status == domain.DeliveryPending && d.RemoteID == "")) {
 		return ports.PullRequest{}, false, nil
 	}
 	if len(prs) != 1 || d.Status == domain.DeliveryPending {
@@ -304,9 +369,22 @@ func (s Service) ensureClaimCurrent(ctx context.Context, j domain.Job, f domain.
 // SyncIssueStatus maintains one App-authored comment for a GitHub-admitted
 // job. Notify/recovery calls it independently of validation and publication.
 func (s Service) SyncIssueStatus(ctx context.Context, f domain.Fence) error {
+	return s.syncIssueStatus(ctx, f, false)
+}
+
+func (s Service) syncIssueStatus(ctx context.Context, f domain.Fence, lookupOnly bool) error {
 	j, err := s.load(ctx, f)
 	if err != nil {
 		return err
+	}
+	if lookupOnly {
+		d, err := s.Store.Deliveries().GetDelivery(ctx, j.WorkspaceID, j.ID, domain.EffectIssueComment)
+		if errors.Is(err, domain.ErrNotFound) || (err == nil && d.Status != domain.DeliveryUncertain) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
 	}
 	req, err := s.Store.Requests().GetRequest(ctx, j.WorkspaceID, j.RequestID)
 	if err != nil {
@@ -319,11 +397,11 @@ func (s Service) SyncIssueStatus(ctx context.Context, f domain.Fence) error {
 	if err != nil {
 		return err
 	}
-	if s.Delivery == nil || s.Authorizer == nil || req.Issue == nil || req.Issue.RepositoryID != j.RepositoryID || req.Issue.Number <= 0 {
+	if s.Delivery == nil || (!lookupOnly && s.Authorizer == nil) || req.Issue == nil || req.Issue.RepositoryID != j.RepositoryID || req.Issue.Number <= 0 {
 		return precondition("issue_status_target_invalid", "status comment requires an authorized GitHub issue target")
 	}
 	seq := strconv.FormatInt(j.EventSeq, 10)
-	d, err := s.intent(ctx, j, p, domain.EffectIssueComment, "issue/"+strconv.Itoa(req.Issue.Number), seq)
+	d, err := s.intent(ctx, j, p, domain.EffectIssueComment, "issue/"+strconv.Itoa(req.Issue.Number), seq, lookupOnly)
 	if err != nil {
 		return err
 	}
@@ -334,9 +412,21 @@ func (s Service) SyncIssueStatus(ctx context.Context, f domain.Fence) error {
 	if err != nil {
 		return fmt.Errorf("reconcile job issue comment: %w", err)
 	}
-	if len(comments) > 1 || (len(comments) == 0 && d.RemoteID != "") || (len(comments) == 1 &&
+	if len(comments) == 0 && d.Status == domain.DeliveryUncertain {
+		return unconfirmed(nil)
+	}
+	if len(comments) > 1 || (len(comments) == 0 && (d.Status == domain.DeliveryConfirmed || d.RemoteID != "")) || (len(comments) == 1 &&
 		(d.Status == domain.DeliveryPending || comments[0].ID <= 0 || (d.RemoteID != "" && d.RemoteID != strconv.FormatInt(comments[0].ID, 10)))) {
 		return precondition("issue_comment_mismatch", "cannot identify one attributable job issue comment")
+	}
+	if len(comments) == 1 {
+		d.RemoteID, d.URL = strconv.FormatInt(comments[0].ID, 10), comments[0].URL
+		if lookupOnly {
+			// A marker proves the comment's identity, not which projection
+			// reached it. Notify can safely edit this exact ID afterwards.
+			return s.updateIntent(ctx, f, &d, domain.DeliveryConfirmed)
+		}
+		d.Status = domain.DeliveryConfirmed
 	}
 	body := fmt.Sprintf("%s\n\nMuniBot job state: `%s`.", marker(j), j.State)
 	if code := j.HoldReason + j.FailureCode; taskKey.MatchString(strings.ReplaceAll(code, "_", "-")) {
@@ -358,7 +448,7 @@ func (s Service) SyncIssueStatus(ctx context.Context, f domain.Fence) error {
 	if len(comments) == 0 {
 		created, err := s.Delivery.CreateIssueComment(ctx, p.Repository, req.Issue.Number, body)
 		if err != nil {
-			return fmt.Errorf("create issue status comment (response may be uncertain): %w", err)
+			return unconfirmed(fmt.Errorf("create issue status comment: %w", err))
 		}
 		if created.ID > 0 {
 			d.RemoteID = strconv.FormatInt(created.ID, 10)
@@ -372,7 +462,7 @@ func (s Service) SyncIssueStatus(ctx context.Context, f domain.Fence) error {
 		}
 		if len(comments) != 1 || comments[0].ID <= 0 ||
 			(d.RemoteID != "" && d.RemoteID != strconv.FormatInt(comments[0].ID, 10)) {
-			return domain.Transient(domain.KindUnavailable, "comment_not_verified", "created status comment cannot be uniquely verified", nil)
+			return unconfirmed(nil)
 		}
 	} else if err := s.Delivery.UpdateIssueComment(ctx, p.Repository, comments[0].ID, body); err != nil {
 		return fmt.Errorf("update issue status comment: %w", err)

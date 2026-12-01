@@ -48,6 +48,7 @@ type Phases interface {
 	Validate(context.Context, domain.Fence) (domain.Job, error)
 	Publish(context.Context, domain.Fence) (domain.Job, error)
 	SyncIssueStatus(context.Context, domain.Fence) error
+	ReconcileDeliveries(context.Context, domain.Fence) (domain.Job, error)
 }
 
 type Quota interface {
@@ -157,7 +158,12 @@ func (p *Pipeline) Handle(ctx context.Context, w ports.Wakeup) (err error) {
 	case ports.WakeGateExpire:
 		return p.expireGate(ctx, j)
 	case ports.WakeNotify:
-		if err := p.schedule(ctx, j, ports.WakeDeliveryReconcile, "status", time.Time{}); err != nil {
+		if isIssueStatusWake(w) {
+			return p.withLease(ctx, j, w.Kind, func(ctx context.Context, j domain.Job, f domain.Fence) error {
+				return p.deliveryError(ctx, j, p.d.Phases.SyncIssueStatus(ctx, f))
+			})
+		}
+		if err := p.schedule(ctx, j, w.Kind, issueStatusWakeReason, time.Time{}); err != nil {
 			return err
 		}
 		if p.d.Notify != nil {
@@ -165,9 +171,7 @@ func (p *Pipeline) Handle(ctx context.Context, w ports.Wakeup) (err error) {
 		}
 		return nil
 	case ports.WakeDeliveryReconcile:
-		return p.withLease(ctx, j, w.Kind, func(ctx context.Context, j domain.Job, f domain.Fence) error {
-			return errors.Join(p.reconcilePublication(ctx, j, f), p.d.Phases.SyncIssueStatus(ctx, f))
-		})
+		return p.withLease(ctx, j, w.Kind, p.reconcileDeliveries)
 	default:
 		return p.advance(ctx, j)
 	}
@@ -236,7 +240,10 @@ func (p *Pipeline) advance(ctx context.Context, j domain.Job) error {
 			_, err := p.d.Phases.Validate(stageCtx, f)
 			return p.phaseError(ctx, j, f, err)
 		case domain.JobPublishing:
-			_, err := p.d.Phases.Publish(ctx, f)
+			current, err := p.d.Phases.Publish(ctx, f)
+			if domain.CodeOf(err) == "delivery_unconfirmed" {
+				return p.deliveryError(ctx, current, err)
+			}
 			return p.phaseError(ctx, j, f, err)
 		}
 		return nil

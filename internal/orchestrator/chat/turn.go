@@ -202,15 +202,27 @@ func (s *service) execute(ctx context.Context, msg domain.ChatMessage, lease dom
 	}
 
 	runID := ports.NewID[domain.RunID](s.IDs)
-	ok, err := s.Store.Capacity().ReserveSlot(ctx, ports.SlotRequest{
-		Pool: ports.PoolChat, WorkspaceID: msg.WorkspaceID,
-		Provider: target.Route.Provider, AccountRef: target.Route.AccountRef, Holder: runID,
-	}, target.Limits)
-	if err != nil {
-		return outcome{}, fmt.Errorf("reserve chat slot: %w", err)
+	run := domain.Run{
+		ID: runID, Ownership: msg.Ownership, Kind: domain.RunChat, Attempt: 1, Version: 1,
+		Requested: target.Route, Selected: target.Route, Status: domain.RunStarting, StartedAt: s.Clock.Now(),
 	}
-	if !ok {
-		return outcome{}, busy("chat_capacity", nil)
+	if err := s.fenced(ctx, lease, func(tx context.Context) error {
+		ok, err := s.Store.Capacity().ReserveSlot(tx, ports.SlotRequest{
+			Pool: ports.PoolChat, WorkspaceID: msg.WorkspaceID,
+			Provider: target.Route.Provider, AccountRef: target.Route.AccountRef, Holder: runID,
+		}, target.Limits)
+		if err != nil {
+			return fmt.Errorf("reserve chat slot: %w", err)
+		}
+		if !ok {
+			return busy("chat_capacity", nil)
+		}
+		if err := s.Store.Runs().CreateRun(tx, run); err != nil {
+			return fmt.Errorf("create chat run: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return outcome{}, err
 	}
 	holdSlot := false
 	// The slot is released only after the session is confirmed stopped; if
@@ -223,14 +235,6 @@ func (s *service) execute(ctx context.Context, msg domain.ChatMessage, lease dom
 			s.Logger.Warn("release chat slot", "run_id", runID, "error", err)
 		}
 	}()
-
-	run := domain.Run{
-		ID: runID, Ownership: msg.Ownership, Kind: domain.RunChat, Attempt: 1, Version: 1,
-		Requested: target.Route, Selected: target.Route, Status: domain.RunStarting, StartedAt: s.Clock.Now(),
-	}
-	if err := s.Store.Runs().CreateRun(ctx, run); err != nil {
-		return outcome{}, fmt.Errorf("create chat run: %w", err)
-	}
 
 	res, fail := s.session(ctx, target, msg, runID, prompt)
 
