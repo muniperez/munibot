@@ -310,3 +310,44 @@ func TestDMFailureDoesNotConsumeEvent(t *testing.T) {
 		t.Fatalf("calls = %d, want 1", len(cp.Calls))
 	}
 }
+
+type fakeGateResolver struct {
+	gateID   string
+	revision int
+	target   GateTarget
+}
+
+func (f fakeGateResolver) ResolveGate(_ context.Context, _ ports.Inbound, id string, rev int) (GateTarget, error) {
+	if id != f.gateID || rev != f.revision {
+		return GateTarget{}, domain.Permanent(domain.KindFailedPrecondition, "stale_gate", "stale", nil)
+	}
+	return f.target, nil
+}
+
+func TestGateButton(t *testing.T) {
+	in, cp, conn, _ := newTest(t)
+	job := domain.IDFromUUID[domain.JobID](uuid.MustParse("11111111-1111-1111-1111-111111111111"))
+	gid := GateID(job, domain.GatePlan)
+	in.cfg.Gates = fakeGateResolver{gid, 2, GateTarget{JobID: job, Kind: domain.GatePlan, Token: "tok"}}
+	cp.DecideFunc = func(ports.GateDecisionInput) (ports.JobStatus, error) { return ports.JobStatus{}, nil }
+	click := func(id string, rev int, d domain.GateDecision) Interaction {
+		cid, err := FormatGateButtonID(gid, rev, d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Interaction{ID: id, GuildID: "g1", ChannelID: "thr", UserID: "u1", Component: true, CustomID: cid}
+	}
+	in.HandleInteraction(context.Background(), click("c1", 2, domain.GateApprove))
+	in.HandleInteraction(context.Background(), click("c2", 1, domain.GateApprove)) // stale revision
+	in.HandleInteraction(context.Background(), Interaction{ID: "c3", GuildID: "g1", ChannelID: "thr", UserID: "u1", Component: true, CustomID: "other"})
+	if len(cp.Calls) != 1 {
+		t.Fatalf("calls = %d, want 1", len(cp.Calls))
+	}
+	got := cp.Calls[0].(ports.GateDecisionInput)
+	if got.Decision != domain.GateApprove || got.Kind != domain.GatePlan || got.Token != "tok" || got.JobID != job || got.Identity.Subject != "u1" {
+		t.Errorf("decision = %+v", got)
+	}
+	if len(conn.responses) != 3 || conn.responses[1] == conn.responses[0] {
+		t.Errorf("responses = %v", conn.responses)
+	}
+}

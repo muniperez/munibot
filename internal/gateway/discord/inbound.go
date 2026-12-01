@@ -43,6 +43,23 @@ type ThreadJobs interface {
 	JobForThread(ctx context.Context, threadID string) (domain.JobID, bool, error)
 }
 
+// GateTarget is the gate a button click refers to.
+type GateTarget struct {
+	JobID domain.JobID
+	Kind  domain.GateKind
+	// Token is the gate's one-use token. It is resolved server-side and never
+	// sent to Discord.
+	Token string
+}
+
+// GateResolver maps a button's gate ID and revision to the open gate's token.
+// It returns a not-found or failed-precondition error when no gate with that
+// ID and revision is open, so stale clicks are refused. The control plane
+// still validates the token.
+type GateResolver interface {
+	ResolveGate(ctx context.Context, in ports.Inbound, gateID string, revision int) (GateTarget, error)
+}
+
 // InboundConfig holds the explicit parameters of Inbound.
 type InboundConfig struct {
 	Conn         Conn
@@ -52,6 +69,8 @@ type InboundConfig struct {
 	AllowedChannelIDs []string
 	// Links is optional; /link is refused when nil.
 	Links LinkRedeemer
+	// Gates resolves approval buttons; clicks are refused when nil.
+	Gates GateResolver
 	// Threads is optional; without it job commands need an explicit job ID.
 	Threads ThreadJobs
 	Logger  *slog.Logger
@@ -257,6 +276,9 @@ func errorText(err error) string {
 
 func (in *Inbound) dispatch(ctx context.Context, i Interaction, loc location) (string, error) {
 	base := ports.Inbound{Identity: identity(i.UserID, i.UserName), Binding: loc.binding(), Event: loc.event(i.ID, true)}
+	if i.Component {
+		return in.button(ctx, i, loc, base)
+	}
 	switch i.Command {
 	case cmdWork:
 		return in.work(ctx, i, base)
@@ -343,6 +365,27 @@ func (in *Inbound) gate(ctx context.Context, i Interaction, loc location, base p
 		return "", fmt.Errorf("decide gate: %w", err)
 	}
 	return "Recorded " + string(decision) + ". " + formatStatus(st), nil
+}
+
+func (in *Inbound) button(ctx context.Context, i Interaction, loc location, base ports.Inbound) (string, error) {
+	btn, err := ParseGateButtonID(i.CustomID)
+	if err != nil || in.cfg.Gates == nil {
+		return "", domain.Permanent(domain.KindInvalid, "unknown_component", "unknown component", nil)
+	}
+	target, err := in.cfg.Gates.ResolveGate(ctx, base, btn.GateID, btn.Revision)
+	if err != nil {
+		return "", fmt.Errorf("resolve gate: %w", err)
+	}
+	if loc.thread && target.JobID != loc.job {
+		return "", domain.Permanent(domain.KindNotFound, "not_found", "not found", nil)
+	}
+	st, err := in.cfg.ControlPlane.DecideGate(ctx, ports.GateDecisionInput{
+		Inbound: base, JobID: target.JobID, Kind: target.Kind, Token: target.Token, Decision: btn.Decision,
+	})
+	if err != nil {
+		return "", fmt.Errorf("decide gate: %w", err)
+	}
+	return "Recorded " + string(btn.Decision) + ". " + formatStatus(st), nil
 }
 
 func (in *Inbound) link(ctx context.Context, i Interaction, base ports.Inbound) (string, error) {

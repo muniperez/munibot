@@ -133,8 +133,6 @@ func NewGoConn(token string) (*GoConn, error) {
 	return &GoConn{s: s}, nil
 }
 
-var noMentions = &discordgo.MessageAllowedMentions{Parse: []discordgo.AllowedMentionType{}}
-
 // Open implements Conn.
 func (c *GoConn) Open(_ context.Context, h Handlers) error {
 	c.s.AddHandler(func(_ *discordgo.Session, r *discordgo.Ready) {
@@ -252,7 +250,7 @@ func (c *GoConn) Respond(_ context.Context, in Interaction, text string) error {
 	}
 	_, err := c.s.InteractionResponseEdit(in.raw, &discordgo.WebhookEdit{
 		Content:         &text,
-		AllowedMentions: noMentions,
+		AllowedMentions: noMentions(),
 	})
 	if err != nil {
 		return restErr("respond to discord interaction", err)
