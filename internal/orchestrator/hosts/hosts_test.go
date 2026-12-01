@@ -1015,7 +1015,50 @@ func TestEventDrainIsBoundedWhenAdapterNeverClosesStream(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("event drain goroutine leaked")
 	}
+	if err := s.wait(t.Context()); !errors.Is(err, errDrainIncomplete) {
+		t.Fatalf("wait after an abandoned drain without a terminal result = %v", err)
+	}
 	if !strings.Contains(logs.String(), "abandoning adapter event drain") {
 		t.Fatalf("drain abandonment not logged: %q", logs.String())
+	}
+}
+
+func TestLaunchIntentKeptWhileAnInProcessLaunchIsInFlight(t *testing.T) {
+	f := newFixture(t, domain.JobValidating)
+	intents := &memIntents{m: map[uuid.UUID]LaunchIntent{}}
+	f.h.d.Intents = intents
+	checks := f.h.CheckSandbox(f.boxes)
+	owner := ports.ResourceOwner{WorkspaceID: f.job.WorkspaceID, JobID: f.job.ID, RunID: ports.NewID[domain.RunID](f.ids)}
+	entered, proceed := make(chan struct{}), make(chan struct{})
+	f.boxes.creating = func() {
+		close(entered)
+		<-proceed
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := checks.CreateSandbox(f.ctx, ports.SandboxSpec{Owner: owner})
+		done <- err
+	}()
+	<-entered
+	match := func(o ports.ResourceOwner) bool { return o.JobID == f.job.ID }
+	f.must(f.h.reconcileLaunches(f.ctx, f.job.WorkspaceID, f.job.ID, match))
+	if intents.len() != 1 {
+		t.Fatal("intent of a launch still in flight was settled")
+	}
+	close(proceed)
+	f.must(<-done)
+	if intents.len() != 0 {
+		t.Fatal("completed launch left its intent")
+	}
+
+	// An intent whose registered launch outlived LaunchTimeout is treated
+	// as dead and reconciled after stopping its sandboxes.
+	f.boxes.creating = nil
+	stale := LaunchIntent{ID: uuid.New(), Owner: owner, CreatedAt: f.h.d.Clock.Now().Add(-time.Hour)}
+	f.must(intents.RecordLaunch(f.ctx, stale))
+	f.h.launches[jobKey{owner.WorkspaceID, owner.JobID}] = &launchCount{inflight: 1, begun: 1}
+	f.must(f.h.reconcileLaunches(f.ctx, f.job.WorkspaceID, f.job.ID, match))
+	if intents.len() != 0 || !f.boxes.stopped["box-0"] {
+		t.Fatalf("stale intent not reconciled: %d %v", intents.len(), f.boxes.stopped)
 	}
 }

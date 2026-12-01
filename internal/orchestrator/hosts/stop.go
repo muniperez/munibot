@@ -107,9 +107,6 @@ func (s sessionStopper) ConfirmStopped(ctx context.Context, run domain.Run) erro
 	if err := s.h.stopAll(ctx, match); err != nil {
 		return err
 	}
-	if inflight, _ := s.h.launchState(run.WorkspaceID, run.JobID); inflight > 0 {
-		return precondition("launch_in_flight", "a sandbox creation for the run is still in flight")
-	}
 	if err := s.h.reconcileLaunches(ctx, run.WorkspaceID, run.JobID, match); err != nil {
 		return fmt.Errorf("reconcile launch intents: %w", err)
 	}

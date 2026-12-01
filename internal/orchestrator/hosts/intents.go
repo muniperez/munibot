@@ -62,10 +62,13 @@ func (h *Hosts) beginLaunch(ctx context.Context, o ports.ResourceOwner) (func(se
 	}, nil
 }
 
-// reconcileLaunches settles the job's intents that match. Call it only
-// after stopAll succeeded for the same scope with no creation in flight:
-// every sandbox a lost response may have created is then listed, stopped,
-// and attributed.
+// reconcileLaunches settles the job's matching intents once they are
+// quiescent: no in-process launch for the job is registered (a launch
+// registered for longer than Options.LaunchTimeout is treated as dead). A
+// Docker listing is only a snapshot, so the matching sandboxes are listed
+// and stopped again right before the intents are deleted, and the intents
+// are kept if a launch began meanwhile. Kept intents are retried at the
+// next stop confirmation.
 func (h *Hosts) reconcileLaunches(ctx context.Context, ws domain.WorkspaceID, job domain.JobID, match func(ports.ResourceOwner) bool) error {
 	if h.d.Intents == nil {
 		return nil
@@ -74,11 +77,27 @@ func (h *Hosts) reconcileLaunches(ctx context.Context, ws domain.WorkspaceID, jo
 	if err != nil {
 		return err
 	}
+	inflight, begun := h.launchState(ws, job)
+	now := h.d.Clock.Now()
+	var settle []LaunchIntent
 	for _, in := range intents {
-		if match(in.Owner) {
-			if err := h.d.Intents.SettleLaunch(ctx, ws, in.ID); err != nil {
-				return err
-			}
+		if !match(in.Owner) || (inflight > 0 && now.Sub(in.CreatedAt) < h.o.LaunchTimeout) {
+			continue
+		}
+		settle = append(settle, in)
+	}
+	if len(settle) == 0 {
+		return nil
+	}
+	if err := h.stopAll(ctx, match); err != nil {
+		return err
+	}
+	if after, begunNow := h.launchState(ws, job); (after > 0 && inflight == 0) || begunNow != begun {
+		return nil
+	}
+	for _, in := range settle {
+		if err := h.d.Intents.SettleLaunch(ctx, ws, in.ID); err != nil {
+			return err
 		}
 	}
 	return nil

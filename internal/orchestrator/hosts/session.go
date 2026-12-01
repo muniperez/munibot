@@ -244,6 +244,9 @@ type hostedSession struct {
 
 	mu       sync.Mutex
 	terminal *workers.SessionResult
+	// drainAbandoned is set when the drain timed out before the stream
+	// closed, so a missing terminal result is not conclusive.
+	drainAbandoned bool
 
 	closeTimeout time.Duration
 	// drainTimeout bounds how long the adapter's event stream is drained
@@ -305,6 +308,9 @@ func (s *hostedSession) forward() {
 			cancelled = nil
 			continue
 		case <-drainExpired:
+			s.mu.Lock()
+			s.drainAbandoned = true
+			s.mu.Unlock()
 			s.log.Warn("abandoning adapter event drain; stream never closed", "timeout", s.drainTimeout)
 			return
 		}
@@ -372,9 +378,18 @@ func (s *hostedSession) result() *workers.SessionResult {
 	return s.terminal
 }
 
+// errDrainIncomplete reports that the event drain was abandoned before the
+// adapter's terminal result was seen.
+var errDrainIncomplete = errors.New("event stream drain abandoned before a terminal result")
+
 func (s *hostedSession) wait(ctx context.Context) error {
 	select {
 	case <-s.done:
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.drainAbandoned && s.terminal == nil {
+			return errDrainIncomplete
+		}
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()

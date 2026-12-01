@@ -132,6 +132,10 @@ type Options struct {
 	// CapacityRetry is how long planning waits when no work slot is free.
 	// Default 30s.
 	CapacityRetry time.Duration
+	// LaunchTimeout is how long a registered in-process sandbox creation
+	// is trusted to still be in flight when reconciling launch intents.
+	// Default 5m.
+	LaunchTimeout time.Duration
 	// CleanupTimeout bounds cleanup after the caller's context ends.
 	// Default 1m.
 	CleanupTimeout time.Duration
@@ -228,10 +232,13 @@ func New(d Dependencies, o Options) (*Hosts, error) {
 	if o.CapacityRetry == 0 {
 		o.CapacityRetry = 30 * time.Second
 	}
+	if o.LaunchTimeout == 0 {
+		o.LaunchTimeout = 5 * time.Minute
+	}
 	if o.CleanupTimeout == 0 {
 		o.CleanupTimeout = time.Minute
 	}
-	if o.LeaseTTL < 0 || o.StopGrace < 0 || o.CapacityRetry < 0 || o.CleanupTimeout < 0 {
+	if o.LeaseTTL < 0 || o.StopGrace < 0 || o.CapacityRetry < 0 || o.CleanupTimeout < 0 || o.LaunchTimeout < 0 {
 		return nil, invalid("host durations cannot be negative")
 	}
 	return &Hosts{d: d, o: o, launches: map[jobKey]*launchCount{}}, nil
