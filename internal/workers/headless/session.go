@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/muniperez/munibot/internal/workers"
@@ -233,7 +235,9 @@ func (s *session) run() {
 	writeDone := make(chan struct{})
 	go func() {
 		defer close(writeDone)
-		_, _ = stdin.Write(s.cmd.Stdin)
+		if _, err := stdin.Write(s.cmd.Stdin); err != nil && !errors.Is(err, syscall.EPIPE) && !errors.Is(err, io.ErrClosedPipe) && !errors.Is(err, os.ErrClosed) {
+			log.Warn("headless prompt write failed", "error", err)
+		}
 		if spec.Mediation == nil {
 			_ = stdin.Close()
 		}
@@ -408,7 +412,12 @@ loop:
 		waitErr = errors.New("process was not reaped")
 	}
 	_ = stdin.Close()
-	<-writeDone
+	// A launcher's Close need not interrupt a pending Write, so bound the join.
+	select {
+	case <-writeDone:
+	case <-time.After(spec.TeardownTimeout):
+		s.markUncertain()
+	}
 	select {
 	case <-stderrOver:
 		overflow = errOutputLimit

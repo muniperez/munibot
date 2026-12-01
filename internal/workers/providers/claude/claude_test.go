@@ -384,19 +384,41 @@ func (l *fakeLauncher) Start(_ context.Context, req workers.LaunchRequest) (work
 	default:
 		out = l.session
 	}
-	in := &captureStdin{}
+	in := &captureStdin{written: make(chan struct{})}
 	l.stdin = append(l.stdin, in)
-	return &fakeProcess{stdin: in, stdout: io.NopCloser(strings.NewReader(out)), waitErr: waitErr}, nil
+	var stdout io.ReadCloser = io.NopCloser(strings.NewReader(out))
+	if out == l.session {
+		// Like the real CLI, emit nothing until the prompt has been delivered.
+		stdout = &gatedReader{ReadCloser: stdout, gate: in.written}
+	}
+	return &fakeProcess{stdin: in, stdout: stdout, waitErr: waitErr}, nil
 }
 
 type captureStdin struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	written chan struct{}
+	once    sync.Once
+}
+
+type gatedReader struct {
+	io.ReadCloser
+	gate <-chan struct{}
+}
+
+func (g *gatedReader) Read(p []byte) (int, error) {
+	select {
+	case <-g.gate:
+	case <-time.After(5 * time.Second):
+		return 0, errors.New("prompt was never written to stdin")
+	}
+	return g.ReadCloser.Read(p)
 }
 
 func (w *captureStdin) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	defer w.once.Do(func() { close(w.written) })
 	return w.buf.Write(p)
 }
 func (w *captureStdin) Close() error { return nil }
