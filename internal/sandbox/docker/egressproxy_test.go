@@ -389,6 +389,41 @@ func TestEgressProxyRecreateReattachesNetworks(t *testing.T) {
 	}
 }
 
+func TestCheckEgressReplacesStaleProxyAndReattaches(t *testing.T) {
+	root := realDir(t)
+	e := newNetEngine()
+	m := newTestManager(t, e, Options{Instance: "i1", WorktreeRoot: root, Egress: testEgress})
+	ctx := context.Background()
+	if err := m.CheckEgress(ctx); err != nil || len(e.proxyCreates()) != 0 {
+		t.Fatalf("no proxy: err=%v creates=%d", err, len(e.proxyCreates()))
+	}
+	sb, err := m.CreateSandbox(ctx, allowlistSpec(t, root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := e.find(sb.ID).Config.Labels[LabelEgressNetwork]
+
+	// Same policy: untouched.
+	if err := m.CheckEgress(ctx); err != nil || len(e.proxyCreates()) != 1 {
+		t.Fatalf("current: err=%v creates=%d", err, len(e.proxyCreates()))
+	}
+
+	// Restart with a changed allowlist: the running proxy is replaced.
+	changed := testEgress
+	changed.AllowedHosts = []string{"api.example.com"}
+	m2 := newTestManager(t, e, Options{Instance: "i1", WorktreeRoot: root, Egress: changed})
+	if err := m2.CheckEgress(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ps := e.proxyCreates()
+	if len(ps) != 2 || e.proxyRemoved != 1 || slices.Contains(ps[1].Config.Cmd, "api.example.com,*.example.org") {
+		t.Fatalf("stale: creates=%d removed=%d", len(ps), e.proxyRemoved)
+	}
+	if ep := e.proxy().NetworkSettings.Networks[live]; ep == nil || !slices.Contains(ep.Aliases, "egress-proxy") {
+		t.Fatalf("replacement not reattached to %q", live)
+	}
+}
+
 func TestEgressProxyReattachmentIsRetried(t *testing.T) {
 	attachBackoff = time.Millisecond
 	root := realDir(t)

@@ -56,8 +56,10 @@ func proxyImageMissing(image string) error {
 }
 
 // CheckEgress verifies that allowlist sandboxes can be served: the proxy
-// image is present and the outbound network exists. It is a no-op when
-// egress is not configured. Call it at startup to fail fast.
+// image is present and the outbound network exists, and an existing proxy
+// container is brought up to the configured policy (see
+// reconcileExistingProxy). It is a no-op when egress is not configured. Call
+// it at startup to fail fast.
 func (m *Manager) CheckEgress(ctx context.Context) error {
 	e := m.opts.Egress
 	if e.Network == "" {
@@ -69,8 +71,33 @@ func (m *Manager) CheckEgress(ctx context.Context) error {
 		}
 		return engineErr("inspect egress proxy image", err)
 	}
-	_, err := m.proxyDeny(ctx)
-	return err
+	if _, err := m.proxyDeny(ctx); err != nil {
+		return err
+	}
+	return m.reconcileExistingProxy(ctx)
+}
+
+// reconcileExistingProxy replaces this instance's proxy when it is stopped or
+// its policy hash no longer matches the configuration, then reattaches it to
+// the live sandbox networks, so sandboxes that survived a restart never keep
+// a stale policy. A missing proxy is left for the next allowlist sandbox.
+func (m *Manager) reconcileExistingProxy(ctx context.Context) error {
+	if err := m.lockProxy(ctx); err != nil {
+		return err
+	}
+	defer m.unlockProxy()
+	if _, err := m.engine.ContainerInspect(ctx, m.egressProxyName(), client.ContainerInspectOptions{}); err != nil {
+		if cerrdefs.IsNotFound(err) {
+			return nil
+		}
+		return engineErr("inspect egress proxy", err)
+	}
+	proxyID, _, err := m.ensureEgressProxyLocked(ctx)
+	if err != nil {
+		return err
+	}
+	m.reconcileProxyLocked(ctx, proxyID, "")
+	return nil
 }
 
 // interfaceAddrs returns the addresses of this host's network interfaces.
