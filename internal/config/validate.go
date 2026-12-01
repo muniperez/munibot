@@ -1,0 +1,213 @@
+package config
+
+import (
+	"fmt"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+// knownProviders lists the native worker CLIs named in docs/specs/workers.md.
+var knownProviders = map[string]bool{
+	"claude":   true,
+	"codex":    true,
+	"copilot":  true,
+	"gemini":   true,
+	"grok":     true,
+	"muse":     true,
+	"opencode": true,
+}
+
+var (
+	hostnamePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
+	envNamePattern  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	repoPattern     = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+)
+
+// Issue is one configuration problem at a dotted field path.
+type Issue struct {
+	Path    string
+	Message string
+}
+
+// ValidationError reports every configuration problem found, not just the first.
+type ValidationError struct {
+	Issues []Issue
+}
+
+func (e *ValidationError) Error() string {
+	var b strings.Builder
+	b.WriteString("invalid configuration:")
+	for _, issue := range e.Issues {
+		fmt.Fprintf(&b, "\n  - %s: %s", issue.Path, issue.Message)
+	}
+	return b.String()
+}
+
+// Validate checks the configuration and returns a *ValidationError listing all
+// issues, or nil when the configuration is valid.
+func (c *Config) Validate() error {
+	v := &validator{}
+
+	v.secret("database.url", c.Database.URL, true)
+
+	v.nonEmpty("tailscale.hostname", c.Tailscale.Hostname)
+	if c.Tailscale.Hostname != "" && !hostnamePattern.MatchString(c.Tailscale.Hostname) {
+		v.add("tailscale.hostname", "must be a lowercase DNS label")
+	}
+	v.absPath("tailscale.state_dir", c.Tailscale.StateDir)
+	v.secret("tailscale.auth_key", c.Tailscale.AuthKey, false)
+
+	if c.Discord.Enabled {
+		v.secret("discord.bot_token", c.Discord.BotToken, true)
+	}
+	for i, id := range c.Discord.AllowedChannelIDs {
+		if strings.TrimSpace(id) == "" {
+			v.add(fmt.Sprintf("discord.allowed_channel_ids[%d]", i), "must not be empty")
+		}
+	}
+
+	v.gitHub(c.GitHub)
+	v.workers(c.Workers)
+
+	v.absPath("sandbox.root", c.Sandbox.Root)
+	if c.Sandbox.SessionTimeout <= 0 {
+		v.add("sandbox.session_timeout", "must be a positive duration")
+	}
+
+	v.policyMode("policy.default", c.Policy.Default)
+	v.projects(c.Projects)
+
+	return v.err()
+}
+
+type validator struct {
+	issues []Issue
+}
+
+func (v *validator) add(path, format string, args ...any) {
+	v.issues = append(v.issues, Issue{Path: path, Message: fmt.Sprintf(format, args...)})
+}
+
+func (v *validator) err() error {
+	if len(v.issues) == 0 {
+		return nil
+	}
+	return &ValidationError{Issues: v.issues}
+}
+
+func (v *validator) nonEmpty(path, value string) {
+	if strings.TrimSpace(value) == "" {
+		v.add(path, "is required")
+	}
+}
+
+func (v *validator) absPath(path, value string) {
+	if value == "" {
+		v.add(path, "is required")
+		return
+	}
+	if !filepath.IsAbs(value) {
+		v.add(path, "must be an absolute path")
+	}
+}
+
+// secret checks that a reference names at most one source. Values are never
+// inspected or echoed in messages.
+func (v *validator) secret(path string, ref SecretRef, required bool) {
+	switch {
+	case !ref.IsSet():
+		if required {
+			v.add(path, "is required; set file or env to a secret reference")
+		}
+	case ref.File != "" && ref.Env != "":
+		v.add(path, "must set only one of file or env")
+	case ref.Env != "" && !envNamePattern.MatchString(ref.Env):
+		v.add(path+".env", "must be a valid environment variable name")
+	}
+}
+
+func (v *validator) policyMode(path, mode string) {
+	switch mode {
+	case PolicyNone, PolicyPlan, PolicyPlanAndPublish:
+	default:
+		v.add(path, "must be one of %q, %q, or %q", PolicyNone, PolicyPlan, PolicyPlanAndPublish)
+	}
+}
+
+// gitHub is optional. Once any field is set, the App identity is required in full.
+func (v *validator) gitHub(g GitHub) {
+	if g.AppID == 0 && g.InstallationID == 0 && !g.PrivateKey.IsSet() {
+		return
+	}
+	if g.AppID <= 0 {
+		v.add("github.app_id", "must be a positive integer")
+	}
+	if g.InstallationID <= 0 {
+		v.add("github.installation_id", "must be a positive integer")
+	}
+	v.secret("github.private_key", g.PrivateKey, true)
+}
+
+func (v *validator) workers(w Workers) {
+	enabled := map[string]bool{}
+	for i, name := range w.Enabled {
+		path := fmt.Sprintf("workers.enabled[%d]", i)
+		switch {
+		case !knownProviders[name]:
+			v.add(path, "unknown provider %q", name)
+		case enabled[name]:
+			v.add(path, "duplicates provider %q", name)
+		}
+		enabled[name] = true
+	}
+
+	for name := range enabled {
+		if strings.TrimSpace(w.Versions[name]) == "" {
+			v.add("workers.versions."+name, "is required for enabled provider %q", name)
+		}
+	}
+	for name := range w.Versions {
+		if !knownProviders[name] {
+			v.add("workers.versions."+name, "unknown provider %q", name)
+		}
+	}
+
+	if w.Concurrency.Global < 1 {
+		v.add("workers.concurrency.global", "must be at least 1")
+	}
+	for name, limit := range w.Concurrency.PerProvider {
+		path := "workers.concurrency.per_provider." + name
+		if !knownProviders[name] {
+			v.add(path, "unknown provider %q", name)
+		}
+		if limit < 1 {
+			v.add(path, "must be at least 1")
+		}
+	}
+}
+
+func (v *validator) projects(projects []Project) {
+	seen := map[string]bool{}
+	for i, p := range projects {
+		path := fmt.Sprintf("projects[%d]", i)
+		v.nonEmpty(path+".name", p.Name)
+		if p.Name != "" && seen[p.Name] {
+			v.add(path+".name", "duplicates project %q", p.Name)
+		}
+		seen[p.Name] = true
+
+		if !repoPattern.MatchString(p.Repo) {
+			v.add(path+".repo", "must be in owner/name form")
+		}
+		v.nonEmpty(path+".base_branch", p.BaseBranch)
+		if p.Policy != "" {
+			v.policyMode(path+".policy", p.Policy)
+		}
+		for j, branch := range p.AllowedBranches {
+			if strings.TrimSpace(branch) == "" {
+				v.add(fmt.Sprintf("%s.allowed_branches[%d]", path, j), "must not be empty")
+			}
+		}
+	}
+}

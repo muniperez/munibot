@@ -1,0 +1,60 @@
+# Example MuniBot configuration with synthetic values only.
+#
+# Copy to a private path such as /etc/munibot/munibot.yaml with restrictive
+# permissions. Secret fields are references: set exactly one of `file` (a path
+# to a protected file) or `env` (an environment variable name). Never put a
+# secret value in this file.
+#
+# Any key can also be set with a MUNIBOT_ environment variable, using "__" for
+# nesting, for example MUNIBOT_GITHUB__APP_ID=123456.
+
+database:
+  url:
+    file: /etc/munibot/secrets/database-url
+
+tailscale:
+  hostname: munibot
+  state_dir: /var/lib/munibot/tsnet
+
+discord:
+  enabled: false
+  bot_token:
+    file: /etc/munibot/secrets/discord-bot-token
+  allowed_channel_ids: []
+
+github:
+  app_id: 123456
+  installation_id: 7890123
+  private_key:
+    file: /etc/munibot/secrets/github-app-private-key.pem
+
+workers:
+  enabled:
+    - claude
+    - codex
+  versions:
+    claude: "0.0.0-example"
+    codex: "0.0.0-example"
+  concurrency:
+    global: 2
+    per_provider:
+      claude: 1
+      codex: 1
+
+sandbox:
+  root: /var/lib/munibot/worktrees
+  session_timeout: 1h
+
+# Job policy: none (run without approval), plan (approve the plan first), or
+# plan_and_publish (approve the plan and the publish step). MuniBot opens draft
+# PRs only and never merges.
+policy:
+  default: none
+
+projects:
+  - name: example-app
+    repo: example-org/example-app
+    base_branch: main
+    allowed_branches:
+      - main
+    policy: plan
