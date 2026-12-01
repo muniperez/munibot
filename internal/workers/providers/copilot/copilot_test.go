@@ -1,0 +1,168 @@
+package copilot
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/muniperez/munibot/internal/workers"
+	"github.com/muniperez/munibot/internal/workers/acp/acptest"
+)
+
+const testRef workers.CredentialRef = "test-account"
+
+// versionLauncher answers `version` with canned output and sends everything
+// else to the fake ACP peer.
+type versionLauncher struct {
+	peer    *acptest.Peer
+	version string
+	mu      sync.Mutex
+	probes  []workers.LaunchRequest
+}
+
+func (l *versionLauncher) Start(ctx context.Context, req workers.LaunchRequest) (workers.Process, error) {
+	if len(req.Args) == 1 && req.Args[0] == "version" {
+		l.mu.Lock()
+		l.probes = append(l.probes, req)
+		l.mu.Unlock()
+		return &textProcess{out: l.version}, nil
+	}
+	return l.peer.Start(ctx, req)
+}
+
+type textProcess struct{ out string }
+
+type nopWriteCloser struct{ io.Writer }
+
+func (nopWriteCloser) Close() error { return nil }
+
+func (p *textProcess) Stdin() io.WriteCloser { return nopWriteCloser{io.Discard} }
+func (p *textProcess) Stdout() io.ReadCloser { return io.NopCloser(bytes.NewReader([]byte(p.out))) }
+func (p *textProcess) Stderr() io.ReadCloser { return io.NopCloser(bytes.NewReader(nil)) }
+func (p *textProcess) Kill() error           { return nil }
+func (p *textProcess) Wait() error           { return nil }
+
+func newWorker(t *testing.T, version string, verify AccountVerifier) (workers.Worker, *versionLauncher) {
+	t.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := &versionLauncher{peer: acptest.New(acptest.Options{AgentVersion: "1.0.117"}), version: version}
+	w, err := New(Config{
+		Executable: "/synthetic/copilot", CredentialRef: testRef, VerifyAccount: verify,
+		SessionIDKey: []byte("synthetic-session-id-key-32-bytes!"),
+		Models:       []workers.ModelCapability{{ID: "gpt-5.6-sol", Authoritative: true}},
+		ProbeDir:     dir, Launcher: l, Logger: slog.New(slog.DiscardHandler),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w, l
+}
+
+func signedIn(context.Context, workers.CredentialRef) (bool, error) { return true, nil }
+
+func TestCapabilities(t *testing.T) {
+	tests := []struct {
+		name      string
+		version   string
+		verify    AccountVerifier
+		wantErr   workers.ErrorKind
+		wantAuth  workers.Support
+		wantTrans workers.Support
+	}{
+		{name: "verified and signed in", version: "GitHub Copilot CLI 1.0.117.\nRun 'copilot update'", verify: signedIn, wantAuth: workers.Supported, wantTrans: workers.Supported},
+		{name: "unpinned version is unverified", version: "GitHub Copilot CLI 9.9.9", verify: signedIn, wantAuth: workers.Supported, wantTrans: workers.Unknown},
+		{name: "no verifier fails closed", version: "GitHub Copilot CLI 1.0.117", wantAuth: workers.Unknown, wantTrans: workers.Supported},
+		{name: "signed out", version: "GitHub Copilot CLI 1.0.117", verify: func(context.Context, workers.CredentialRef) (bool, error) { return false, nil }, wantErr: workers.ErrAuthenticationRequired},
+		{name: "verifier error", version: "GitHub Copilot CLI 1.0.117", verify: func(context.Context, workers.CredentialRef) (bool, error) { return false, errors.New("boom") }, wantErr: workers.ErrAuthenticationRequired},
+		{name: "garbled version", version: "not copilot", verify: signedIn, wantErr: workers.ErrProviderUnavailable},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w, _ := newWorker(t, tt.version, tt.verify)
+			caps, err := w.Capabilities(context.Background())
+			if tt.wantErr != "" {
+				var got *workers.Error
+				if !errors.As(err, &got) || got.Kind != tt.wantErr {
+					t.Fatalf("error = %v, want %s", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if caps.Authentication != tt.wantAuth {
+				t.Errorf("authentication = %q, want %q", caps.Authentication, tt.wantAuth)
+			}
+			if caps.Transports[workers.ACP] != tt.wantTrans {
+				t.Errorf("ACP transport = %q, want %q", caps.Transports[workers.ACP], tt.wantTrans)
+			}
+		})
+	}
+}
+
+func TestRegistrySelectsVerifiedWorker(t *testing.T) {
+	w, _ := newWorker(t, "GitHub Copilot CLI 1.0.117", signedIn)
+	reg, err := workers.NewRegistry(workers.Registration{Transport: workers.ACP, Worker: w})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Select(context.Background(), workers.SelectionRequest{
+		Provider: workers.ProviderCopilot, CredentialRef: testRef,
+	}); err != nil {
+		t.Fatalf("Select() error = %v", err)
+	}
+}
+
+func TestStartLaunchesACPWithModelAndNoSecrets(t *testing.T) {
+	w, l := newWorker(t, "GitHub Copilot CLI 1.0.117", signedIn)
+	dir, _ := os.Getwd()
+	s, err := w.Start(context.Background(), workers.StartRequest{
+		Provider: workers.ProviderCopilot, Transport: workers.ACP, Model: "gpt-5.6-sol",
+		WorkspaceID: "workspace", TaskID: "task", AttemptID: "attempt", WorkingDir: dir,
+		Prompt: "synthetic prompt", CredentialRef: testRef,
+		EnvAllowlist: []string{"COPILOT_GITHUB_TOKEN"},
+		Policy:       workers.PolicyContext{Role: workers.RoleDelegated, ApprovalMode: workers.ApprovalNone},
+	})
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	for range s.Events() {
+	}
+	_ = s.Close()
+	var found bool
+	for _, launch := range l.peer.Launches() {
+		got := strings.Join(launch.Args, " ")
+		if got == "--acp --stdio --no-auto-update --model gpt-5.6-sol" {
+			found = true
+		}
+		if strings.Contains(got, "synthetic prompt") {
+			t.Errorf("prompt leaked into args: %q", got)
+		}
+	}
+	if !found {
+		t.Fatalf("no ACP launch with model flag: %+v", l.peer.Launches())
+	}
+}
+
+func TestRequestArgs(t *testing.T) {
+	for model, want := range map[string]string{"": "", "auto": "", "claude-sonnet-5.5": "--model claude-sonnet-5.5"} {
+		got, err := requestArgs(workers.StartRequest{Model: model})
+		if err != nil || strings.Join(got, " ") != want {
+			t.Errorf("requestArgs(%q) = %v, %v; want %q", model, got, err, want)
+		}
+	}
+	for _, bad := range []string{"--allow-all", "-m", "a b", "x\ny"} {
+		if _, err := requestArgs(workers.StartRequest{Model: bad}); err == nil {
+			t.Errorf("requestArgs(%q) accepted", bad)
+		}
+	}
+}
