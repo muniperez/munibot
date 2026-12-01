@@ -360,3 +360,34 @@ func TestSessionModelIsPassedToCLI(t *testing.T) {
 		t.Fatal("flag-like model accepted")
 	}
 }
+
+// In a sandbox the account's host home_dir is mounted at credential_mount and
+// the adapter's ProviderHome is that mount, which need not exist on the host
+// or equal home_dir. HOME must be exactly the configured mount path.
+func TestSandboxProviderHomeDiffersFromHostHome(t *testing.T) {
+	const mount = "/run/munibot/credentials/gemini"
+	if mount == providerHome(t) {
+		t.Fatal("fixture must differ from the host home")
+	}
+	peer := acptest.New(acptest.Options{AgentVersion: version})
+	c := config(t, peer)
+	c.ProviderHome = mount
+	w, err := gemini.New(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := w.Start(t.Context(), request(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+	launches := peer.Launches()
+	if len(launches) == 0 {
+		t.Fatal("no launch")
+	}
+	for _, l := range launches {
+		if !slices.Equal(l.Args, []string{"HOME=" + mount, executable, "--approval-mode", "default", "--acp"}) {
+			t.Errorf("unexpected launch: %+v", l)
+		}
+	}
+}
