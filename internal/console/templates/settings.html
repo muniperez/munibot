@@ -1,0 +1,92 @@
+{{define "title"}}Settings{{end}}
+{{define "content"}}{{with .Data}}<h1>Settings</h1>
+{{if .Saved}}<p role="status">Saved {{.Saved}} settings.</p>{{end}}
+{{if .Issues}}<div role="alert"><p>Changes were not saved:</p><ul>{{range .Issues}}<li><code>{{.Path}}</code>: {{.Message}}</li>{{end}}</ul></div>{{end}}
+
+<section aria-labelledby="settings-instance"><h2 id="settings-instance">Instance</h2>
+<form method="post" action="/settings/instance">
+<input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+<input type="hidden" name="revision" value="{{$.Data.Revision}}">
+<p><label>Tailnet hostname <input name="hostname" value="{{.Hostname}}"></label></p>
+<p><label>Session timeout <input name="session_timeout" value="{{.Timeout}}"></label></p>
+<p><label><input type="checkbox" name="discord_enabled"{{if .Discord}} checked{{end}}> Discord enabled</label></p>
+<p><label>Allowed Discord channel IDs (one per line)<br><textarea name="discord_channels" rows="3">{{.Channels}}</textarea></label></p>
+<p><label>GitHub App ID <input name="github_app_id" value="{{.AppID}}" inputmode="numeric"></label></p>
+<p><label>GitHub installation ID <input name="github_installation_id" value="{{.InstallID}}" inputmode="numeric"></label></p>
+<p><button type="submit">Save instance</button></p>
+</form></section>
+
+<section aria-labelledby="settings-providers"><h2 id="settings-providers">Providers and capacity</h2>
+<form method="post" action="/settings/providers">
+<input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+<input type="hidden" name="revision" value="{{$.Data.Revision}}">
+{{range .Providers}}<p><label><input type="checkbox" name="enabled" value="{{.Name}}"{{if .Enabled}} checked{{end}}> {{.Name}}</label>
+<label>version <input name="version_{{.Name}}" value="{{.Version}}"></label></p>
+{{end}}
+<h3>Work pool</h3>
+<p><label>Global <input name="work_global" value="{{.Work.Global}}" inputmode="numeric"></label>
+<label>Workspace <input name="work_workspace" value="{{.Work.Workspace}}" inputmode="numeric"></label>
+<label>Provider <input name="work_provider" value="{{.Work.Provider}}" inputmode="numeric"></label>
+<label>Account <input name="work_account" value="{{.Work.Account}}" inputmode="numeric"></label></p>
+<h3>Chat pool</h3>
+<p><label>Global <input name="chat_global" value="{{.Chat.Global}}" inputmode="numeric"></label>
+<label>Workspace <input name="chat_workspace" value="{{.Chat.Workspace}}" inputmode="numeric"></label>
+<label>Provider <input name="chat_provider" value="{{.Chat.Provider}}" inputmode="numeric"></label>
+<label>Account <input name="chat_account" value="{{.Chat.Account}}" inputmode="numeric"></label></p>
+<p><button type="submit">Save providers</button></p>
+</form></section>
+
+<section aria-labelledby="settings-policy"><h2 id="settings-policy">Policy</h2>
+<form method="post" action="/settings/policy">
+<input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+<input type="hidden" name="revision" value="{{$.Data.Revision}}">
+<p><label>Default policy mode <select name="default">{{$cur := .Policy}}{{range .Policies}}<option value="{{.}}"{{if eq . $cur}} selected{{end}}>{{.}}</option>{{end}}</select></label></p>
+<p class="muted">none runs jobs without approval; plan requires plan approval; plan_and_publish also requires approval before publishing. MuniBot opens draft PRs only and never merges.</p>
+<p><button type="submit">Save policy</button></p>
+</form></section>
+
+<section aria-labelledby="settings-projects"><h2 id="settings-projects">Projects</h2>
+{{$pols := .Policies}}
+{{range .Projects}}<form method="post" action="/settings/projects/update">
+<input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+<input type="hidden" name="revision" value="{{$.Data.Revision}}">
+<input type="hidden" name="original_name" value="{{.Name}}">
+<p><label>Name <input name="name" value="{{.Name}}"></label>
+<label>Repository <input name="repo" value="{{.Repo}}"></label>
+<label>Base branch <input name="base_branch" value="{{.Base}}"></label></p>
+<p><label>Allowed branches (one per line)<br><textarea name="allowed_branches" rows="2">{{.Branches}}</textarea></label></p>
+<p><label>Policy override {{$cur := .Policy}}<select name="policy"><option value="">default</option>{{range $pols}}<option value="{{.}}"{{if eq . $cur}} selected{{end}}>{{.}}</option>{{end}}</select></label></p>
+<p><button type="submit">Save project</button></p>
+</form>
+<form method="post" action="/settings/projects/delete">
+<input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+<input type="hidden" name="revision" value="{{$.Data.Revision}}">
+<input type="hidden" name="name" value="{{.Name}}">
+<p><button type="submit">Remove {{.Name}}</button></p>
+</form>
+{{else}}<p class="muted">No projects configured.</p>{{end}}
+<h3>Add project</h3>
+<form method="post" action="/settings/projects">
+<input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+<input type="hidden" name="revision" value="{{$.Data.Revision}}">
+<p><label>Name <input name="name"></label>
+<label>Repository (owner/name) <input name="repo"></label>
+<label>Base branch <input name="base_branch" placeholder="main"></label></p>
+<p><label>Allowed branches (one per line)<br><textarea name="allowed_branches" rows="2"></textarea></label></p>
+<p><label>Policy override <select name="policy"><option value="">default</option>{{range .Policies}}<option value="{{.}}">{{.}}</option>{{end}}</select></label></p>
+<p><button type="submit">Add project</button></p>
+</form></section>
+
+<section aria-labelledby="settings-secrets"><h2 id="settings-secrets">Secrets</h2>
+<p class="muted">Secrets are configured as references; values are never shown.</p>
+<table><thead><tr><th>Secret</th><th>Reference</th><th>Status</th></tr></thead><tbody>
+{{range .Secrets}}<tr><td>{{.Name}}</td><td>{{if .Ref}}<code>{{.Ref}}</code>{{else}}none{{end}}</td>
+<td>{{if .Set}}set{{else if .Status}}{{.Status}}{{else}}unset{{end}}</td></tr>
+{{end}}</tbody></table>
+{{if .CanSecret}}<form method="post" action="/settings/secrets" autocomplete="off">
+<input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+<p><label>Secret <select name="name">{{range .Secrets}}<option value="{{.Name}}">{{.Name}}</option>{{end}}</select></label>
+<label>New value <input type="password" name="value" autocomplete="off"></label></p>
+<p><button type="submit">Replace secret</button></p>
+</form>{{end}}
+</section>{{end}}{{end}}
