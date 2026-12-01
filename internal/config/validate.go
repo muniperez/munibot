@@ -58,9 +58,7 @@ func (c *Config) Validate() error {
 	v.absPath("tailscale.state_dir", c.Tailscale.StateDir)
 	v.secret("tailscale.auth_key", c.Tailscale.AuthKey, false)
 
-	if c.Discord.Enabled {
-		v.secret("discord.bot_token", c.Discord.BotToken, true)
-	}
+	v.secret("discord.bot_token", c.Discord.BotToken, c.Discord.Enabled)
 	for i, id := range c.Discord.AllowedChannelIDs {
 		if strings.TrimSpace(id) == "" {
 			v.add(fmt.Sprintf("discord.allowed_channel_ids[%d]", i), "must not be empty")
@@ -173,16 +171,23 @@ func (v *validator) workers(w Workers) {
 		}
 	}
 
-	if w.Concurrency.Global < 1 {
-		v.add("workers.concurrency.global", "must be at least 1")
+	v.pool("workers.capacity.work", w.Capacity.Work)
+	v.pool("workers.capacity.chat", w.Capacity.Chat)
+}
+
+func (v *validator) pool(path string, p Pool) {
+	limits := []struct {
+		name  string
+		value int
+	}{
+		{"global", p.Global},
+		{"workspace", p.Workspace},
+		{"provider", p.Provider},
+		{"account", p.Account},
 	}
-	for name, limit := range w.Concurrency.PerProvider {
-		path := "workers.concurrency.per_provider." + name
-		if !knownProviders[name] {
-			v.add(path, "unknown provider %q", name)
-		}
-		if limit < 1 {
-			v.add(path, "must be at least 1")
+	for _, limit := range limits {
+		if limit.value < 1 {
+			v.add(path+"."+limit.name, "must be at least 1")
 		}
 	}
 }

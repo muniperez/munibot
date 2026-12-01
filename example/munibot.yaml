@@ -5,8 +5,10 @@
 # to a protected file) or `env` (an environment variable name). Never put a
 # secret value in this file.
 #
-# Any key can also be set with a MUNIBOT_ environment variable, using "__" for
-# nesting, for example MUNIBOT_GITHUB__APP_ID=123456.
+# Scalar settings and map entries can also be set with MUNIBOT_ environment
+# variables, using "__" for nesting, for example MUNIBOT_GITHUB__APP_ID=123456.
+# The projects list is YAML-only. MUNIBOT_SMOKE is a test switch, not a
+# configuration key.
 
 database:
   url:
@@ -35,11 +37,19 @@ workers:
   versions:
     claude: "0.0.0-example"
     codex: "0.0.0-example"
-  concurrency:
-    global: 2
-    per_provider:
-      claude: 1
-      codex: 1
+  # Session caps. Work and chat pools are separate; chat slots are never
+  # loaned to work. These values are the defaults from docs/specs/orchestration.md.
+  capacity:
+    work:
+      global: 4
+      workspace: 2
+      provider: 4
+      account: 2
+    chat:
+      global: 1
+      workspace: 1
+      provider: 1
+      account: 1
 
 sandbox:
   root: /var/lib/munibot/worktrees
