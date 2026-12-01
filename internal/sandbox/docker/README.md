@@ -18,7 +18,8 @@ exec with stdio attached (no shell, no TTY). Build the engine with
   `Options.DefaultLimits` (2 CPUs, 4096 MiB, 1024 PIDs); limits are never
   unbounded.
 - The task worktree bind-mounted read-write at `/workspace` (read-only when
-  `SandboxSpec.ReadOnly`). It is the only writable host path.
+  `SandboxSpec.ReadOnly`). It is the only writable host path. Bind mounts keep
+  host ownership, so the worktree must be writable by the sandbox uid/gid.
 - Network `none` by default. `allowlist` requires `Options.Egress.Network`: a
   pre-created network whose only way out is an allowlisting proxy. Docker
   cannot filter by host name, so the proxy enforces `AllowedHosts` (exposed

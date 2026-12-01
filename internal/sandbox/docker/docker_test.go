@@ -79,6 +79,11 @@ func TestDockerSandboxIsolation(t *testing.T) {
 	m, _ := dockerManager(t)
 	ctx := context.Background()
 	worktree := realDir(t)
+	// The sandbox user must be able to write the worktree; on Linux, bind
+	// mounts keep host ownership and t.TempDir is private to the test user.
+	if err := os.Chmod(worktree, 0o777); err != nil {
+		t.Fatal(err)
+	}
 	credRoot := realDir(t)
 	acct := filepath.Join(credRoot, "acct")
 	if err := os.Mkdir(acct, 0o755); err != nil {
