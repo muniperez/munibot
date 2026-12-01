@@ -72,7 +72,7 @@ func TestE2ELabeledIssueReachesDraftPR(t *testing.T) {
 		NewQueue: func(h queue.Handler) (QueueRunner, error) {
 			return queue.New(db, queue.Options{Handler: h, Logger: log})
 		},
-		Sandboxes: sbx, Registrations: []routing.Registration{fakeRegistration(sbx.worker)},
+		Sandboxes: sbx, Registrations: []routing.Registration{fakeRegistration(sbx.worker)}, Intents: postgres.NewLaunchIntentStore(db),
 		GitHubEndpoints: GitHubEndpoints{APIURL: gh.URL + "/", GitURL: remotes, AllowLocalRemotes: true},
 		Logger:          log,
 	})

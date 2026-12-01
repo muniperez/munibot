@@ -112,6 +112,7 @@ func Run(ctx context.Context, opts Options) error {
 		Config: cfg, ConfigPath: opts.ConfigPath, StateDir: opts.StateDir, HealthAddr: opts.HealthAddr,
 		Store: store, Slots: store.Slots(),
 		DiscordStatus: postgres.NewDiscordStatusStore(db, console.InitialWorkspaceID(), cfg.Discord.AllowedChannelIDs),
+		Intents:       postgres.NewLaunchIntentStore(db),
 		NewQueue: func(h queue.Handler) (QueueRunner, error) {
 			return queue.New(db, queue.Options{Handler: h, Logger: log.With(slog.String("component", "queue"))})
 		},
@@ -176,6 +177,9 @@ type Deps struct {
 	// DiscordStatus stores Discord status threads; required when Discord is
 	// enabled.
 	DiscordStatus DiscordStatus
+	// Intents persists sandbox launch intents so startup recovery can
+	// reclaim sandboxes launched before a crash; nil disables it.
+	Intents hosts.LaunchIntents
 	// Engine is the Docker engine; nil connects to the local daemon.
 	Engine docker.Engine
 	// Sandboxes overrides the Docker sandbox manager (tests).
@@ -388,7 +392,7 @@ func Build(ctx context.Context, d Deps) (*Graph, error) {
 	g.routing = rt
 	h, err := hosts.New(hosts.Dependencies{
 		Store: store, Worktrees: wt, Preserver: wt, Sandboxes: sbx, Router: rt, Binder: rt, Limits: rt.WorkLimits,
-		Clock: clock, IDs: ids, Logger: named("hosts"),
+		Intents: d.Intents, Clock: clock, IDs: ids, Logger: named("hosts"),
 	}, hosts.Options{Sandbox: ports.SandboxSpec{Image: image}, WorkingDir: sandboxWorkDir, SessionLimits: limits})
 	if err != nil {
 		return nil, fmt.Errorf("hosts: %w", err)
