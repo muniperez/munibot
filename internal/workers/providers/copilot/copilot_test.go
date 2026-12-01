@@ -223,7 +223,7 @@ func TestPromptVerifierUsesIsolatedCopilotAccount(t *testing.T) {
 		{"signed in", `echo 'MUNIBOT_AUTH_OK'`, true},
 		{"tolerant reply", "printf ' \"MUNIBOT_AUTH_OK\".\\n\\n'", true},
 		{"symbol before token is not a match", `echo '🚫 MUNIBOT_AUTH_OK'`, false},
-		{"lowercase is not a match", `echo munibot_auth_ok`, false},
+		{"lowercase matches", `echo munibot_auth_ok`, true},
 		{"signed out", `echo 'Run copilot login'`, false},
 		{"failed command cannot authenticate", `echo 'MUNIBOT_AUTH_OK'; exit 1`, false},
 	} {

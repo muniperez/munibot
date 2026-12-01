@@ -284,7 +284,7 @@ func normalizeReply(s string) string {
 	s = strings.TrimSpace(s)
 	s = strings.TrimRight(s, ".!\"'`")
 	s = strings.TrimLeft(s, "\"'`")
-	return strings.TrimSpace(s)
+	return strings.ToUpper(strings.TrimSpace(s))
 }
 
 func (p *prober) capture(ctx context.Context, dir string, args ...string) (string, error) {

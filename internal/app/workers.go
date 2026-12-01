@@ -109,7 +109,9 @@ func buildRegistrations(cfg config.Workers, log *slog.Logger) ([]routing.Registr
 		}
 		box := accountWorker{Account: a, auth: auth, authScope: scope, executable: filepath.Join(sandboxCLIDir, providerSpecs[a.Provider].bin), home: a.CredentialMount, probeDir: sandboxWorkDir, verifiedAt: verifiedAt, models: models}
 		if box.home == "" {
-			box.home = sandboxHome
+			// The sandbox runs with an empty tmpfs home, not the probed one,
+			// so it must not reuse (or feed) the host's sign-in verdict.
+			box.home, box.auth = sandboxHome, nil
 		}
 		regs = append(regs, routing.Registration{
 			Account: a.ID, Transport: providerSpecs[a.Provider].transport, Probe: probe,
