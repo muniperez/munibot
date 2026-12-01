@@ -1,0 +1,9 @@
+┌  Credentials ~/.local/share/opencode/auth.json
+│
+│  Fixture Provider api
+└  1 credentials
+
+┌  Environment
+│
+│  Other Provider OTHER_PROVIDER_KEY
+└  1 environment variable
