@@ -158,6 +158,7 @@ workspace or permission to read secrets. An action not listed is denied.
 | Action | Owner | Operator | Viewer |
 |---|---:|---:|---:|
 | Read workspace records, job status, and non-secret results | Allow | Allow | Allow |
+| Use manager chat and read own conversation history | Allow | Allow | Deny |
 | Create a request or job; inspect, cancel, or retry a job | Allow | Allow | Deny |
 | Approve or reject a plan or requested side effect | Allow* | Allow* | Deny |
 | Publish a result or perform an authorized GitHub write | Allow* | Allow* | Deny |
@@ -177,7 +178,9 @@ adapters when needed, never returned as a workspace record.
 in-scope record according to their role even when another user owns it; a
 non-member cannot access it merely by knowing its ID. Ownership is used for
 stable attribution and future per-owner policy, not as a shortcut around
-workspace isolation.
+workspace isolation. The general workspace read grant does not include
+manager chat transcripts: a caller must have the manager chat grant and own
+the conversation in that workspace.
 
 ## Request authorization flow
 

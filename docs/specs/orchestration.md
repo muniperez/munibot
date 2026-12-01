@@ -27,6 +27,12 @@ message text, issue content, or worker output.
 | Chat | Conversation scope and user message | One turn per source key and a durable assistant response or failure |
 | Read status | Job ID or bound job-thread reference | Current version, stage, safe reason/next step, open gate and result links as authorized |
 
+Optional issue context is an authorized same-project GitHub issue reference
+(repository ID, issue ID/number and URL). For GitHub intake it also carries
+the verified label-time title/body snapshot below; for Discord or console
+work the link is reference-only and does not fetch issue content. No source
+includes issue comments or later issue edits in planner input.
+
 Every business record below carries `workspace_id` and `owner_id`. New requests
 are owned by their requesting user; job records inherit ownership. Preserve the
 initiating user and principal separately from any approver or retry actor.
@@ -72,9 +78,26 @@ events from issue snapshots.
   bot or unauthorized actors; audit a definitive denial once for that event,
   requiring a fresh authorized add to try again. A transient auth outage does
   not consume the event.
+- Before admitting the candidate, verify that the poll-time title and body
+  are the versions visible at the `labeled` event. Compare the most recent
+  title change (`renamed` timeline event) and body last-edit time (for
+  example, GitHub GraphQL `Issue.lastEditedAt`) with the label event's
+  timestamp and ordering. Use an authoritative no-edit result for an
+  unchanged field; general `updated_at` is not a content-edit timestamp.
+  Require a consistent content, edit-metadata and active-label read; recheck
+  on concurrent changes or temporary read failures. Read title and body with
+  their edit evidence, then confirm the same active label epoch and content
+  revision before saving the snapshot. Reject and audit the
+  epoch if either field was edited after labeling, including edits by the
+  labeler: v1 does not reconstruct earlier content. Require remove/re-add by
+  an authorized actor to accept the changed text. If metadata is unavailable
+  or edit order is ambiguous (e.g. tied timestamps without authoritative
+  ordering), do not admit; retry transient failures, otherwise require
+  verifiable evidence or a fresh label. Never treat missing data as no edit.
 - Dedup key: `(workspace_id, github, repository_id, issue_number,
   labeled_event_id)`. Persist issue ID/number/URL, repository and installation
-  IDs, actor subject, event ID/time, and a bounded snapshot of issue title/body.
+  IDs, actor subject, event ID/time, content edit-verification metadata and
+  the bounded, immutable, verified label-time title/body snapshot.
   Record the accepted or definitively denied event with its outcome; commit
   accepted dedup state with request, job and wake-up. Issue edits do not revise
   an accepted request.
@@ -135,6 +158,11 @@ events from issue snapshots.
   sessions have no checkout or repository mutation, publication, approval or
   dispatch tools. A provider failure leaves a visible failed turn and never
   creates a job; replaying the source event returns the existing turn.
+  Authorize history reads by both `workspace_id` and the caller's `owner_id`;
+  membership or the workspace `owner` role does not grant another member's
+  transcript. Deliver Discord chat replies only to the caller's bound DM or
+  verified owner-only channel, never a shared status thread or channel. If
+  there is no private reply destination, do not accept the turn.
 
 ## Lifecycle and gates
 
@@ -154,7 +182,7 @@ weaken the gates of existing jobs.
 | `running` | Dispatch and integrate subtasks; all integrated → `validating`. |
 | `validating` | Checks and review pass → `awaiting_approval` for `plan_and_publish`, otherwise `publishing`; bounded corrective tasks → `running`. |
 | `publishing` | Reconcile push and draft PR; verified delivery → `completed`. |
-| `blocked` | Nonterminal operator action required (e.g. unknown quota reset, provider config, integration conflict); authorized retry goes through `queued` to saved phase, after rechecking prerequisites. |
+| `blocked` | Nonterminal operator action required (e.g. unknown quota reset, provider config, integration conflict); authorized retry goes through `queued` to saved phase, after rechecking prerequisites. Refuse retry if cancellation is pending. |
 | `completed`, `rejected`, `failed`, `cancelled` | Terminal. `failed` means permanent work failure or exhaustion of the applicable bounded retries; new work requires a fresh request. |
 
 Any nonterminal state can take cancellation; active phases can enter `blocked`
@@ -169,6 +197,14 @@ Changing any bound input invalidates the gate. Progress messages/comments are
 not publication and do not require a publish gate. Cancellation is a separately
 authorized action, not a gate. Merge is not a supported action under any policy.
 
+Gates do not expire by default. An optional positive gate timeout in the job's
+policy snapshot gives each opened gate a durable `expires_at` and scheduled
+wake-up. At or after that time, reject new decisions and revision requests
+against the gate, invalidate it and record a policy-driven cancellation with
+reason `approval_timeout`; use normal cleanup to reach `cancelled`. Serialize
+expiry and decisions against the same gate/version using database time.
+A gate closed before its deadline is unaffected by a stale timeout wake-up.
+
 ## Planner contract
 
 The manager starts a distinct planning session via [workers](workers.md) with
@@ -177,8 +213,10 @@ with request/source snapshot, project and base SHA, repository guidance,
 allowed paths/operations, configured checks and verified provider/role
 options, applicable gates, resource limits, and the schema below. Previous
 revisions and redacted validation errors are input for a correction, not mutable
-session authority. Treat issue/repository text as untrusted task data. Read the
-final answer, not tool logs or partial streaming output.
+session authority. The only GitHub issue text allowed is the persisted
+label-time title and body, as untrusted task data; do not re-fetch them or
+include comments, even from mapped users. Treat repository text as untrusted
+too. Read the final answer, not tool logs or partial streaming output.
 
 Accept exactly one UTF-8 JSON object, up to 128 KiB, with no prose, code
 fences, trailing value, duplicate keys or unknown properties. This JSON Schema
@@ -244,6 +282,17 @@ or a directory containing a file) must have a dependency path ordering them.
 Check both sides of renames against ownership. Plans cannot grant permission or
 modify project checks, policy, base, or limits.
 
+CI configuration is protected by default. Deny ownership and changes to
+`.github/workflows/**` and other CI config paths (including `.circleci/**`,
+`.buildkite/**`, `.gitlab-ci.yml`, `.travis.yml`, `azure-pipelines.yml`,
+`Jenkinsfile`, and any additional paths designated by the project). This
+includes owning a parent directory covering a protected path. Allow only
+protected paths explicitly opted in by trusted project policy; enforce this
+in planning, permission checks, corrective tasks and integration. The GitHub
+App does not request the `workflows` permission unless a project policy
+explicitly allows workflow-file changes. Do not grant that permission to
+delivery tokens for projects without that opt-in.
+
 Persist schema version, parsed plan, assigned revision (starting at 1),
 request/base references, planner attempt, and safe validation outcome. Only
 validated candidates get immutable revisions. Allow one correction attempt per
@@ -271,10 +320,25 @@ ensures integrated dependencies are present; tasks may start from different
 heads. Use isolated worktrees/containers for every task; at most one live
 attempt owns a task worktree. Reserve global, workspace, provider and credential
 account slots atomically before worker start and release on confirmed stop.
-Default caps are one at each scope unless explicitly configured above one;
-never exceed verified CLI/account concurrency. Apply to planner, delegated
-workers, reviewer and chat. If capacity is unavailable, wait without starting
-a session or charging an attempt and wake on slot release or a periodic scan.
+
+| Pool | Sessions | Global cap | Workspace cap | Provider cap | Credential-account cap |
+|---|---|---:|---:|---:|---:|
+| Work | Planner, delegated workers, reviewer | 4 | 2 | 4 | 2 |
+| Chat | Manager conversation | 1 | 1 | 1 | 1 |
+
+These are configurable defaults, not claims about CLI capabilities. Chat
+slots are reserved for chat and never loaned to work. At each shared provider
+and account boundary, enforce the verified combined concurrency limit and
+reserve capacity for the configured chat route before computing effective work
+capacity. A shared account verified for only one session cannot host work if
+it is reserved for chat; use a separately configured eligible route/account
+or surface the configuration blocker rather than queueing indefinitely or
+silently switching. Work saturation does not delay a chat start, but the
+chat pool's own occupancy, provider unavailability and quota can. Parallel
+subtasks require effective capacity greater than one at every scope they
+share, including the account when they share one. If temporarily out of
+capacity, wait without starting a session or charging an attempt and wake
+on slot release or a periodic scan.
 
 Resolve the requested route from project/workspace configuration, considering
 the allowed suggestion only if the configured routing permits it. Apply
@@ -425,7 +489,8 @@ use a separate budget and report exhausted delivery independently.
   process is confirmed stopped or safely reattached.
 - At startup and every 30s by default, scan outstanding wake-ups, expired
   leases, resource intents and uncertain external effects. Restore missing
-  wake-ups from durable checkpoints without waking gates. Reconcile only
+  wake-ups from durable checkpoints, including configured gate expiry
+  deadlines; otherwise do not wake gates. Reconcile only
   resources tied to matching workspace/job/attempt records. Verify observed
   sandbox identity, ref and checkpoint before resuming the exact session with
   [verified resume](workers.md#concurrency-cancellation-and-recovery). When
@@ -437,9 +502,11 @@ use a separate budget and report exhausted delivery independently.
   retention is satisfied; never delete active or unrecorded worktrees.
 - Store cancellation intent, actor, source and time independently of job
   state. The first accepted intent stops claims, retries and new publication
-  effects (terminal job cancellation is a no-op). Signal runs, wait up to the
-  configured grace period (default 10s), terminate the process group/container
-  if needed, and confirm local stop before marking `cancelled`. Preserve
+  effects (terminal job cancellation is a no-op). Refuse retry requests once
+  cancellation is pending, including when cleanup leaves the job `blocked`.
+  Signal runs, wait up to the configured grace period (default 10s), terminate
+  the process group/container if needed, and confirm local stop before
+  marking `cancelled`. Preserve
   requested, policy-safe evidence before cleanup; if local stop cannot be
   confirmed, show `blocked` with cancellation pending and keep reconciling,
   never dispatch new work. Provider-side cancellation/billing may be unverified
@@ -458,10 +525,12 @@ boundaries without live accounts:
 | Owner | Observable scenario |
 |---|---|
 | GitHub intake | A mapped label-event actor (not author/assignee) starts one job across repeated scans; absent history, an unmapped actor, or an assignment alone does not. A mapped unlabel cancels even between polls, and a new authorized add runs once after the old job stops. Incomplete reads do not synthesize removals. |
-| Discord/chat | Plain text never creates work; replay of `/work` yields one job/thread even across timeouts. Console and Discord continue only the caller's workspace history; stale/foreign gate actions and unknown users do not mutate it or a job. |
-| Lifecycle | `none` skips both gates; `plan` gates dispatch only; `plan_and_publish` gates both. Rejection, a stale token after replan, or revoked authorization cannot publish. Duplicate wake-ups do not repeat transitions. |
-| Planner | Valid JSON yields an immutable revision; extra keys, duplicate keys/IDs, out-of-scope paths, cycles, or unordered path overlap never dispatch. An authorized pre-dispatch revision invalidates the former gate. |
-| Dispatcher | Independent tasks claim distinct sandboxes under all four limits; dependents wait for integrated commits. Out-of-scope changes or permissions are refused; missing required provider capabilities do not switch routes. |
+| GitHub edit race | After a mapped user labels an issue, a second user edits its title or body before the poll. Neither version is admitted from that epoch; a fresh authorized relabel admits the updated snapshot once. Unverifiable edit order also prevents admission. |
+| Discord/chat | Plain text never creates work; replay of `/work` yields one job/thread even across timeouts. Console and Discord share history only for the same `(workspace_id, owner_id)`. A second member in the same workspace cannot read the first member's transcript by ID, via chat, or in a shared Discord thread. |
+| Lifecycle | `none` skips both gates; `plan` gates dispatch only; `plan_and_publish` gates both. Gates remain open indefinitely by default; a configured timeout cancels with no further dispatch/publication, rejects late decisions, and refuses retry while cleanup is pending. Rejection, stale tokens, or revoked authorization cannot publish. Duplicate wake-ups do not repeat transitions. |
+| Planner input | For a labeled issue with comments, including one by a mapped user, the planner gets only the immutable label-time title/body and issue reference; later edits and comments are absent. An explicit Discord issue link contains reference metadata only. |
+| Planner | Valid JSON yields an immutable revision; extra keys, duplicate keys/IDs, out-of-scope paths, cycles, or unordered path overlap never dispatch. An authorized pre-dispatch revision invalidates the former gate. Owning a workflow, a protected CI config, or its parent fails without opt-in; the App does not request `workflows` permission without a project opt-in. |
+| Dispatcher | With default work caps `4/2/4/2`, default chat caps `1/1/1/1` and a shared provider/account verified for three sessions, two independent tasks in one workspace use distinct sandboxes and a chat turn starts in the reserved slot. A third task waits; a dependent waits until its predecessor is integrated. Missing capabilities do not switch routes; out-of-scope changes or permissions are refused. |
 | Validator/publisher | A failed check or review cannot publish; fixes rerun full validation and stop after two rounds. A lost push/PR/comment response is reconciled to one draft and one issue comment; no operation merges or writes the base ref. |
 | Quota | Reported reset survives restart without consuming attempts; unknown reset blocks; only an explicit eligible native alternate starts, with reason and intact history. |
 | Recovery | Crash after claiming or integrating work cannot cause double execution or stale commits. Unsupported resume starts a new attempt from a checkpoint. Cancellation with an uncertain PR response records any existing draft and prevents new publishing. Cleanup leaves active and unattributed resources intact. |
