@@ -115,20 +115,20 @@ func (f *framedReader) violated() bool {
 	return f.violation
 }
 
-// trackedWriter records whether any write to the agent failed, so a reply
-// the agent may never have received cannot be reported as delivered. A write
-// that fails after ctx ended is a consequence of cancellation, not a failure
-// that preceded it, so only earlier failures are recorded.
+// trackedWriter reports any failed write to the agent to the owning session's
+// first-error latch, so a reply the agent may never have received cannot be
+// reported as delivered. Ordering against cancellation is decided by the latch.
 type trackedWriter struct {
 	w      io.WriteCloser
-	ctx    context.Context
-	failed atomic.Bool
+	onFail atomic.Pointer[func()]
 }
 
 func (t *trackedWriter) Write(b []byte) (int, error) {
 	n, err := t.w.Write(b)
-	if err != nil && t.ctx.Err() == nil {
-		t.failed.Store(true)
+	if err != nil {
+		if f := t.onFail.Load(); f != nil {
+			(*f)()
+		}
 	}
 	return n, err
 }
@@ -166,7 +166,7 @@ func (w *Worker) dial(procCtx context.Context, cancel context.CancelFunc, dir st
 		return nil, w.failure(workers.ErrProviderUnavailable, "launch ACP CLI", err)
 	}
 	c := &conn{
-		proc: proc, stdin: &trackedWriter{w: proc.Stdin(), ctx: procCtx}, client: &client{}, stderrDone: make(chan struct{}),
+		proc: proc, stdin: &trackedWriter{w: proc.Stdin()}, client: &client{}, stderrDone: make(chan struct{}),
 		ctx: procCtx, cancel: cancel, teardown: w.cfg.TeardownTimeout, reaped: make(chan struct{}),
 	}
 	c.framed = newFramedReader(proc.Stdout(), w.cfg.MaxMessageBytes)
