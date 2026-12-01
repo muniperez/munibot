@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"regexp"
 	"strings"
 	"time"
@@ -30,7 +31,12 @@ const (
 // rather than configuration keys. They are ignored by Load.
 var reservedEnv = map[string]bool{
 	"MUNIBOT_SMOKE": true,
+	EnvConfigPath:   true,
 }
+
+// EnvConfigPath names the environment variable that supplies the config file
+// path when no explicit path (such as --config) is given.
+const EnvConfigPath = "MUNIBOT_CONFIG"
 
 // Config is the validated MuniBot configuration.
 type Config struct {
@@ -78,12 +84,29 @@ type GitHub struct {
 	AppID          int64     `koanf:"app_id"`
 	InstallationID int64     `koanf:"installation_id"`
 	PrivateKey     SecretRef `koanf:"private_key"`
+
+	// BotID and BotLogin identify the App's bot user for delivery. Both are
+	// optional; when unset, delivery resolves "<slug>[bot]" lazily. Set both or
+	// neither.
+	BotID    int64  `koanf:"bot_id"`
+	BotLogin string `koanf:"bot_login"`
+	// OAuthClientID is the public GitHub OAuth client ID used for device-flow
+	// linking. It is not a secret and no client secret is configured. Empty
+	// disables GitHub device linking.
+	OAuthClientID string `koanf:"oauth_client_id"`
 }
 
 type Workers struct {
 	Enabled  []string          `koanf:"enabled"`
 	Versions map[string]string `koanf:"versions"`
 	Capacity Capacity          `koanf:"capacity"`
+	// Accounts are the isolated provider accounts workers run under.
+	Accounts []Account `koanf:"accounts"`
+	// Attestations record verified provider, version, account and transport
+	// combinations; only attested combinations are selectable.
+	Attestations []Attestation `koanf:"attestations"`
+	// Routes choose ordered worker candidates per role.
+	Routes Routes `koanf:"routes"`
 }
 
 // Capacity holds the separate work and chat session pools. Chat slots are
@@ -140,13 +163,18 @@ var defaults = map[string]any{
 	"workers.capacity.chat.account":   1,
 	"sandbox.session_timeout":         "1h",
 	"policy.default":                  PolicyNone,
+
+	"workers.routes.reviewer_distinct_provider": true,
 }
 
-// Load reads configuration from the YAML file at path, when path is non-empty,
-// then applies MUNIBOT_* environment variables on top. The returned error wraps
-// *ValidationError when the configuration is invalid. Errors never include
+// Load reads configuration from the YAML file at path, then applies MUNIBOT_* environment variables on top. The returned error wraps
+// *ValidationError when the configuration is invalid. An empty path falls back
+// to the MUNIBOT_CONFIG environment variable, so an explicit path wins. Errors never include
 // configuration values, because those may be secret.
 func Load(path string) (*Config, error) {
+	if path == "" {
+		path = os.Getenv(EnvConfigPath)
+	}
 	k := koanf.New(".")
 
 	if err := k.Load(confmap.Provider(defaults, "."), nil); err != nil {
@@ -183,6 +211,7 @@ func Load(path string) (*Config, error) {
 			// secret-looking keys fail loudly instead of being ignored.
 			ErrorUnused: true,
 			DecodeHook: mapstructure.ComposeDecodeHookFunc(
+				timeToStringHook,
 				mapstructure.StringToTimeDurationHookFunc(),
 				mapstructure.StringToSliceHookFunc(","),
 			),
@@ -193,6 +222,7 @@ func Load(path string) (*Config, error) {
 	}
 
 	applyProjectDefaults(cfg.Projects)
+	applyWorkerDefaults(&cfg)
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("config: %w", err)
 	}
@@ -305,4 +335,18 @@ func applyProjectDefaults(projects []Project) {
 			projects[i].AllowedBranches = []string{projects[i].BaseBranch}
 		}
 	}
+}
+
+// timeToStringHook renders YAML timestamps (an unquoted 2026-01-02 parses as a
+// time) back to the string a string field expects: a bare date when it is
+// midnight UTC, otherwise RFC 3339.
+func timeToStringHook(from, to reflect.Type, data any) (any, error) {
+	t, ok := data.(time.Time)
+	if !ok || to.Kind() != reflect.String {
+		return data, nil
+	}
+	if t.Location() == time.UTC && t.Equal(t.Truncate(24*time.Hour)) {
+		return t.Format(time.DateOnly), nil
+	}
+	return t.Format(time.RFC3339), nil
 }

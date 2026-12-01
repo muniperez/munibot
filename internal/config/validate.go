@@ -135,6 +135,15 @@ func (v *validator) policyMode(path, mode string) {
 
 // gitHub is optional. Once any field is set, the App identity is required in full.
 func (v *validator) gitHub(g GitHub) {
+	if (g.BotID != 0) != (g.BotLogin != "") {
+		v.add("github.bot_id", "bot_id and bot_login must be set together")
+	}
+	if g.BotID < 0 {
+		v.add("github.bot_id", "must be a positive integer")
+	}
+	if strings.ContainsAny(g.OAuthClientID, " \t\n") {
+		v.add("github.oauth_client_id", "must not contain whitespace")
+	}
 	if g.AppID == 0 && g.InstallationID == 0 && !g.PrivateKey.IsSet() {
 		return
 	}
@@ -171,6 +180,7 @@ func (v *validator) workers(w Workers) {
 		}
 	}
 
+	v.workerConfig(w)
 	v.pool("workers.capacity.work", w.Capacity.Work)
 	v.pool("workers.capacity.chat", w.Capacity.Chat)
 }
