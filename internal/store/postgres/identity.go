@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/muniperez/munibot/internal/auth/link"
 	"github.com/muniperez/munibot/internal/domain"
 	"github.com/muniperez/munibot/internal/ports"
 )
@@ -43,6 +44,7 @@ type CodeStore struct{ db *DB }
 var (
 	_ ports.UserRepository       = (*UserStore)(nil)
 	_ ports.PrincipalRepository  = (*PrincipalStore)(nil)
+	_ link.PrincipalDisabler     = (*PrincipalStore)(nil)
 	_ ports.WorkspaceRepository  = (*WorkspaceStore)(nil)
 	_ ports.MembershipRepository = (*MembershipStore)(nil)
 	_ ports.AuditRepository      = (*AuditStore)(nil)
@@ -183,6 +185,20 @@ func (s *PrincipalStore) PrincipalByExternal(ctx context.Context, provider domai
 		return domain.Principal{}, mapErr("principal by external", err)
 	}
 	return p, nil
+}
+
+// DisablePrincipal marks an identity disabled without releasing its external
+// subject or changing an existing disable timestamp.
+func (s *PrincipalStore) DisablePrincipal(ctx context.Context, id domain.PrincipalID, at time.Time) error {
+	tag, err := s.db.Querier(ctx).Exec(ctx,
+		`UPDATE principals SET disabled_at = COALESCE(disabled_at, $2, now()) WHERE id = $1`, id, nullTime(at))
+	if err != nil {
+		return mapErr("disable principal", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return notFound()
+	}
+	return nil
 }
 
 // ListPrincipals returns the user's principals, oldest first.
