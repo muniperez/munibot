@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -269,4 +271,54 @@ type disabler struct {
 func (d disabler) DisablePrincipal(_ context.Context, id domain.PrincipalID, at time.Time) error {
 	d.disabled[id] = at
 	return nil
+}
+
+func TestDiscordConcurrentIssuanceLeavesOneCode(t *testing.T) {
+	f := newFixture(t, nil)
+	ctx := context.Background()
+	codes := make([]string, perKeyAttempts)
+	var wg sync.WaitGroup
+	for i := range codes {
+		wg.Go(func() { codes[i] = f.issue(t, f.a) })
+	}
+	wg.Wait()
+	ok := 0
+	for i, c := range codes {
+		if f.svc.RedeemLinkCode(ctx, discordID("c"+strconv.Itoa(i)), c) == nil {
+			ok++
+		}
+	}
+	if ok != 1 {
+		t.Fatalf("%d usable codes after concurrent issuance", ok)
+	}
+}
+
+func TestDiscordIssuanceTakesOwnerLock(t *testing.T) {
+	f := newFixture(t, nil)
+	ctx := context.Background()
+	key := domain.LeaseKey{WorkspaceID: f.ws, Kind: issueLockKind, ID: f.a.UserID.String()}
+	l, err := f.store.AcquireLease(ctx, key, f.a.UserID, "other", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.IssueDiscordCode(ctx, f.a); !errors.Is(err, domain.ErrUnavailable) {
+		t.Fatalf("issue while locked: %v", err)
+	}
+	if err := f.store.ReleaseLease(ctx, key, l.Token); err != nil {
+		t.Fatal(err)
+	}
+	f.issue(t, f.a)
+}
+
+func TestDiscordPerCodeLimit(t *testing.T) {
+	f := newFixture(t, nil)
+	ctx := context.Background()
+	for i := range perKeyAttempts {
+		if err := f.svc.RedeemLinkCode(ctx, discordID("x"+strconv.Itoa(i)), "1111-2222-3333"); !errors.Is(err, ErrInvalidCode) {
+			t.Fatal(err)
+		}
+	}
+	if err := f.svc.RedeemLinkCode(ctx, discordID("fresh"), "1111-2222-3333"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("per-code limit: %v", err)
+	}
 }

@@ -20,6 +20,8 @@ type fakeGitHub struct {
 	mu        sync.Mutex
 	responses []map[string]any
 	polls     int
+	pollTimes []time.Time
+	expiresIn int
 }
 
 const fakeToken = "gho_synthetic_test_token"
@@ -30,8 +32,14 @@ func (g *fakeGitHub) handler() http.Handler {
 		if r.FormValue("client_id") != "Iv1.synthetic" || r.FormValue("client_secret") != "" {
 			g.t.Errorf("device code form = %v", r.Form)
 		}
+		g.mu.Lock()
+		exp := g.expiresIn
+		g.mu.Unlock()
+		if exp == 0 {
+			exp = 900
+		}
 		writeJSON(w, map[string]any{"device_code": "dev-1", "user_code": "WDJB-MJHT",
-			"verification_uri": "https://github.com/login/device", "expires_in": 900, "interval": 1})
+			"verification_uri": "https://github.com/login/device", "expires_in": exp, "interval": 1})
 	})
 	mux.HandleFunc("POST /login/oauth/access_token", func(w http.ResponseWriter, r *http.Request) {
 		if r.FormValue("device_code") != "dev-1" || r.FormValue("client_id") != "Iv1.synthetic" || r.FormValue("client_secret") != "" {
@@ -40,6 +48,7 @@ func (g *fakeGitHub) handler() http.Handler {
 		g.mu.Lock()
 		resp := g.responses[min(g.polls, len(g.responses)-1)]
 		g.polls++
+		g.pollTimes = append(g.pollTimes, time.Now())
 		g.mu.Unlock()
 		writeJSON(w, resp) // GitHub reports device flow errors with 200
 	})
@@ -66,7 +75,12 @@ var (
 
 func newGitHubFixture(t *testing.T, responses ...map[string]any) (*fixture, *fakeGitHub) {
 	t.Helper()
-	gh := &fakeGitHub{t: t, responses: responses}
+	return newGitHubFixtureExp(t, 0, responses...)
+}
+
+func newGitHubFixtureExp(t *testing.T, expiresIn int, responses ...map[string]any) (*fixture, *fakeGitHub) {
+	t.Helper()
+	gh := &fakeGitHub{t: t, responses: responses, expiresIn: expiresIn}
 	srv := httptest.NewServer(gh.handler())
 	t.Cleanup(srv.Close)
 	f := newFixture(t, func(c *Config) {
@@ -104,11 +118,13 @@ func TestGitHubDeviceFlow(t *testing.T) {
 		responses []map[string]any
 		want      GitHubStatus
 		minPolls  int
+		// minGap is the minimum wait before the second poll.
+		minGap time.Duration
 	}{
-		{"pending then success", []map[string]any{pending, granted}, GitHubLinked, 2},
-		{"slow_down then success", []map[string]any{slowDown, granted}, GitHubLinked, 2},
-		{"denied", []map[string]any{pending, {"error": "access_denied"}}, GitHubDenied, 2},
-		{"expired", []map[string]any{{"error": "expired_token"}}, GitHubExpired, 1},
+		{"pending then success", []map[string]any{pending, granted}, GitHubLinked, 2, time.Second},
+		{"slow_down then success", []map[string]any{slowDown, granted}, GitHubLinked, 2, 6 * time.Second},
+		{"denied", []map[string]any{pending, {"error": "access_denied"}}, GitHubDenied, 2, 0},
+		{"expired", []map[string]any{{"error": "expired_token"}}, GitHubExpired, 1, 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -119,10 +135,14 @@ func TestGitHubDeviceFlow(t *testing.T) {
 				t.Fatalf("state = %+v, want %s", st, tc.want)
 			}
 			gh.mu.Lock()
-			polls := gh.polls
+			polls, times := gh.polls, gh.pollTimes
 			gh.mu.Unlock()
 			if polls < tc.minPolls {
 				t.Fatalf("polls = %d", polls)
+			}
+			// slow_down must add 5 s to the 1 s interval (RFC 8628 3.5).
+			if tc.minGap > 0 && times[1].Sub(times[0]) < tc.minGap-100*time.Millisecond {
+				t.Fatalf("second poll after %v, want >= %v", times[1].Sub(times[0]), tc.minGap)
 			}
 			owner := f.owner(t, domain.ProviderGitHub, "4242")
 			if tc.want == GitHubLinked {
@@ -160,5 +180,29 @@ func TestGitHubDisabledWithoutClientID(t *testing.T) {
 	f := newFixture(t, nil)
 	if _, err := f.svc.StartGitHub(context.Background(), f.a); !errors.Is(err, ErrGitHubOff) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestGitHubHardDeadline(t *testing.T) {
+	t.Parallel()
+	f, _ := newGitHubFixtureExp(t, 2, pending)
+	start := time.Now()
+	if st := f.runGitHub(t, f.a); st.Status != GitHubExpired {
+		t.Fatalf("state = %+v", st)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("polled for %v past a 2 s expiry", d)
+	}
+}
+
+func TestGitHubStartAfterCloseRefused(t *testing.T) {
+	t.Parallel()
+	f, _ := newGitHubFixture(t, pending)
+	f.svc.Close()
+	if _, err := f.svc.StartGitHub(context.Background(), f.a); !errors.Is(err, domain.ErrUnavailable) {
+		t.Fatalf("err = %v", err)
+	}
+	if st := f.svc.GitHubStatus(f.a.UserID); st.Status != GitHubNone {
+		t.Fatalf("state = %+v", st)
 	}
 }

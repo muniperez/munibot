@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +21,9 @@ import (
 const (
 	codeAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 	codeLen      = 12
+
+	issueLockKind = "discord_link_issue"
+	issueLockTTL  = 30 * time.Second
 )
 
 // DiscordCode is a freshly issued link code. Code is shown once and never
@@ -53,11 +57,24 @@ func (s *Service) IssueDiscordCode(ctx context.Context, actor domain.Actor) (Dis
 		ExpiresAt:   now.Add(s.cfg.CodeTTL),
 	}
 	err = s.cfg.Store.InTx(ctx, func(ctx context.Context) error {
+		// The lease row is the per-user issuance lock: concurrent issuers
+		// block on it, so revoke+insert never leaves two usable codes.
+		key := domain.LeaseKey{WorkspaceID: actor.WorkspaceID, Kind: issueLockKind, ID: actor.UserID.String()}
+		lease, err := s.cfg.Store.Leases().AcquireLease(ctx, key, actor.UserID, "auth.link", issueLockTTL)
+		if errors.Is(err, domain.ErrConflict) {
+			return domain.Transient(domain.KindUnavailable, "link_code_busy", "another link code is being issued; try again", err)
+		}
+		if err != nil {
+			return fmt.Errorf("lock link code issuance: %w", err)
+		}
 		if _, err := s.cfg.Store.Codes().RevokeCodes(ctx, domain.CodeDiscordLink, actor.UserID); err != nil {
 			return fmt.Errorf("revoke link codes: %w", err)
 		}
 		if err := s.cfg.Store.Codes().CreateCode(ctx, c); err != nil {
 			return fmt.Errorf("create link code: %w", err)
+		}
+		if err := s.cfg.Store.Leases().ReleaseLease(ctx, key, lease.Token); err != nil {
+			return fmt.Errorf("unlock link code issuance: %w", err)
 		}
 		return nil
 	})
@@ -130,6 +147,11 @@ func (s *Service) RedeemLinkCode(ctx context.Context, id domain.ExternalIdentity
 		return ErrInvalidCode
 	}
 	want := domain.HashCode(norm)
+	// Bound attempts against any one code value, across identities.
+	if !s.codeLimits.allow(hex.EncodeToString(want[:])) {
+		s.auditDenial(ctx, domain.Actor{}, ErrRateLimited, src)
+		return ErrRateLimited
+	}
 	var actor domain.Actor
 	err := s.cfg.Store.InTx(ctx, func(ctx context.Context) error {
 		c, err := s.cfg.Store.Codes().ConsumeCode(ctx, domain.CodeDiscordLink, want)

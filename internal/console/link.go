@@ -75,7 +75,9 @@ func (m *LinkModule) page(w http.ResponseWriter, req *http.Request, status int, 
 	actor, _ := sessionActor(req)
 	ps, err := m.Links.Principals(req.Context(), actor.UserID)
 	if err != nil {
-		m.fail(w, req, err)
+		// Terminal: fail renders this page, so it must not be called here.
+		m.Logger.WarnContext(req.Context(), "list principals failed", "error", err)
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		return
 	}
 	for _, p := range ps {

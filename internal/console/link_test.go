@@ -12,6 +12,7 @@ import (
 
 	"github.com/muniperez/munibot/internal/auth/link"
 	"github.com/muniperez/munibot/internal/domain"
+	"github.com/muniperez/munibot/internal/ports"
 	"github.com/muniperez/munibot/internal/ports/portstest"
 )
 
@@ -107,5 +108,39 @@ func TestLinkGitHubPendingStatus(t *testing.T) {
 	w := f.do("GET", "/link/github/status", nil, "")
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "ABCD-1234") || !strings.Contains(w.Body.String(), `hx-trigger="every 3s"`) {
 		t.Fatalf("pending status: %d %s", w.Code, w.Body)
+	}
+}
+
+type failingPrincipals struct{ *portstest.Store }
+
+func (failingPrincipals) ListPrincipals(context.Context, domain.UserID) ([]domain.Principal, error) {
+	return nil, domain.Transient(domain.KindUnavailable, "db_down", "down", nil)
+}
+
+type failingStore struct{ *portstest.Store }
+
+func (s failingStore) Principals() ports.PrincipalRepository { return failingPrincipals(s) }
+
+func TestLinkPageFailureIsTerminal(t *testing.T) {
+	f := newFixture(t, true, nil)
+	f.authz.Allow(f.user.ID, f.ws, domain.ActionRead)
+	store := portstest.NewStore(nil)
+	if err := store.CreateUser(context.Background(), f.user); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := link.New(link.Config{Store: failingStore{store}, Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(svc.Close)
+	f.srv.Register(&LinkModule{Links: svc, Logger: slog.New(slog.DiscardHandler)})
+	body := url.Values{"csrf_token": {f.srv.csrfToken(f.user.ID)}}.Encode()
+	hdr := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
+	// A failing POST renders the page, whose principal lookup also fails.
+	if w := f.do("POST", "/link/unlink/not-an-id", hdr, body); w.Code != http.StatusInternalServerError {
+		t.Fatalf("got %d", w.Code)
+	}
+	if w := f.do("GET", "/link", nil, ""); w.Code != http.StatusInternalServerError {
+		t.Fatalf("get: %d", w.Code)
 	}
 }

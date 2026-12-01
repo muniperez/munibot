@@ -61,6 +61,8 @@ type Store interface {
 	Principals() ports.PrincipalRepository
 	Audit() ports.AuditRepository
 	Codes() ports.CodeRepository
+	// Leases serializes code issuance per user across processes.
+	Leases() ports.LeaseRepository
 }
 
 // PrincipalDisabler is the optional store capability used by
@@ -105,11 +107,13 @@ type Service struct {
 	issueLimits  *limiter
 	redeemLimits *limiter
 	redeemGlobal *rate.Limiter
+	codeLimits   *limiter
 	githubLimits *limiter
 
 	gh      *githubFlow
 	mu      sync.Mutex
 	pending map[domain.UserID]*deviceLink
+	closed  bool // guarded by mu; no device flow starts after Close
 	ctx     context.Context
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
@@ -141,6 +145,7 @@ func New(cfg Config) (*Service, error) {
 		redeemLimits: newLimiter(cfg.Clock),
 		redeemGlobal: rate.NewLimiter(rate.Every(limiterWindow/globalAttempts), globalAttempts),
 		githubLimits: newLimiter(cfg.Clock),
+		codeLimits:   newLimiter(cfg.Clock),
 		pending:      map[domain.UserID]*deviceLink{},
 		ctx:          ctx,
 		cancel:       cancel,
@@ -151,9 +156,13 @@ func New(cfg Config) (*Service, error) {
 	return s, nil
 }
 
-// Close cancels in-flight device flows and waits for them to stop.
+// Close cancels in-flight device flows and waits for them to stop. Starts
+// after Close are refused.
 func (s *Service) Close() {
+	s.mu.Lock()
+	s.closed = true
 	s.cancel()
+	s.mu.Unlock()
 	s.wg.Wait()
 }
 

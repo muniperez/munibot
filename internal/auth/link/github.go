@@ -40,6 +40,9 @@ type GitHubState struct {
 	Login string
 }
 
+// maxDeviceLifetime caps a device flow (GitHub issues 15-minute codes).
+const maxDeviceLifetime = 15 * time.Minute
+
 type deviceLink struct {
 	state GitHubState
 	done  chan struct{}
@@ -104,13 +107,18 @@ func (s *Service) StartGitHub(ctx context.Context, actor domain.Actor) (GitHubSt
 	if err != nil {
 		return GitHubState{}, domain.Transient(domain.KindUnavailable, "github_unavailable", "GitHub is unavailable", err)
 	}
+	// Hard deadline: never poll past the server's expiry or maxDeviceLifetime,
+	// whichever is first, even if expires_in is missing or excessive.
+	if limit := time.Now().Add(maxDeviceLifetime); da.Expiry.IsZero() || da.Expiry.After(limit) {
+		da.Expiry = limit
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if dl, ok := s.pending[actor.UserID]; ok && dl.state.Status == GitHubPending {
 		return dl.state, nil // a concurrent start won
 	}
-	if err := s.ctx.Err(); err != nil {
-		return GitHubState{}, domain.Transient(domain.KindUnavailable, "link_closed", "linking is shutting down", err)
+	if s.closed {
+		return GitHubState{}, domain.Transient(domain.KindUnavailable, "link_closed", "linking is shutting down", nil)
 	}
 	dl := &deviceLink{
 		state: GitHubState{Status: GitHubPending, UserCode: da.UserCode, VerificationURI: da.VerificationURI, ExpiresAt: da.Expiry},
@@ -135,7 +143,8 @@ func (s *Service) GitHubStatus(user domain.UserID) GitHubState {
 func (s *Service) runGitHub(actor domain.Actor, da *oauth2.DeviceAuthResponse, dl *deviceLink) {
 	defer s.wg.Done()
 	defer close(dl.done)
-	ctx := s.gh.ctx(s.ctx)
+	ctx, cancel := context.WithDeadline(s.gh.ctx(s.ctx), da.Expiry.Add(time.Minute))
+	defer cancel()
 	status, login := s.completeGitHub(ctx, actor, da)
 	s.mu.Lock()
 	dl.state.Status, dl.state.Login = status, login
@@ -145,6 +154,9 @@ func (s *Service) runGitHub(actor domain.Actor, da *oauth2.DeviceAuthResponse, d
 
 func (s *Service) completeGitHub(ctx context.Context, actor domain.Actor, da *oauth2.DeviceAuthResponse) (GitHubStatus, string) {
 	src := domain.SourceRef{Source: domain.SourceConsole, Key: "github_device"}
+	// x/oauth2 implements RFC 8628 polling: it waits Interval between
+	// polls, keeps waiting on authorization_pending, adds 5 s to the interval
+	// on every slow_down, and stops at da.Expiry.
 	tok, err := s.gh.oauth.DeviceAccessToken(ctx, da)
 	if err != nil {
 		status := deviceErrorStatus(err)
