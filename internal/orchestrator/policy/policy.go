@@ -3,12 +3,22 @@
 // refuses them. Unknown operations, missing IDs, expired requests, and
 // unrecognized policy values all fail closed. See docs/specs/orchestration.md
 // (dispatch and permission policy) and docs/specs/workers.md.
+//
+// This package is a policy gate, not an isolation boundary. Shell command
+// forms are screened lexically, so the sandbox (#44) with its filesystem,
+// process, and network controls remains the real enforcement boundary.
+//
+// Local Git resources have the form "<absolute checkout> refs/heads/<task
+// branch>". Shell resources are a single simple command line.
 package policy
 
 import (
 	"log/slog"
+	"net"
 	"net/url"
 	"path"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -66,15 +76,22 @@ func (d Decision) FailsAttempt() bool {
 	return d.Verdict != VerdictAllow && d.Required
 }
 
-// ProjectPolicy holds trusted, operator-configured opt-ins. Plans cannot
-// widen it.
+// ProjectPolicy holds trusted, operator-configured rules. Plans cannot widen
+// it. Path patterns accept a trailing "/" for a subtree, a "dir/**" subtree,
+// a path.Match glob, or an exact path. Protected-path matching is
+// case-insensitive.
 type ProjectPolicy struct {
-	// AllowedProtectedPaths opts in CI configuration paths for writes, using
-	// the owned-path grammar.
+	// ProtectedPaths adds project CI or policy paths to the built-in set.
+	ProtectedPaths []string
+	// AllowedProtectedPaths opts protected paths (built-in or configured) in
+	// for writes. Protected paths are denied without a matching entry.
 	AllowedProtectedPaths []string
-	// AllowedNetworkHosts lists exact hosts or "*.suffix" wildcards.
+	// AllowedNetworkHosts lists exact hosts, IP literals, or "*.suffix"
+	// wildcards. IP literals match only exact entries.
 	AllowedNetworkHosts []string
-	// AllowedShellCommands lists bare executable names for ordinary local checks.
+	// AllowedShellCommands lists command forms as whitespace-separated token
+	// prefixes, for example "go test" or "gofmt -l". Remaining arguments are
+	// still screened.
 	AllowedShellCommands []string
 }
 
@@ -86,7 +103,9 @@ type TaskScope struct {
 	// OwnedPaths uses the orchestration format: a trailing "/" is a subtree,
 	// otherwise the entry names one file.
 	OwnedPaths []string
-	// TaskBranch is the only branch a delegated worker may write locally.
+	// TaskBranch is the short name of the attempt's task branch, for example
+	// "munibot/task/<job-id>/<task-id>". It is the only ref a delegated worker
+	// may write locally. Local Git resources name the checkout and full ref.
 	TaskBranch string
 }
 
@@ -211,15 +230,17 @@ func parseOperation(s string) (Operation, bool) {
 }
 
 func checkFileRead(req Request, resource string) verdict {
-	rel, err := resolveInWorktree(req.Task.WorktreeRoot, resource)
+	p, err := resolveInWorktree(req.Task.WorktreeRoot, resource)
 	if err != nil {
 		return refuse("read outside worktree refused: " + err.Error())
 	}
-	if hasGitComponent(rel) {
-		return refuse("reads of Git internals are refused")
-	}
-	if isSecretLike(rel) {
-		return refuse("secret-like file read refused")
+	for _, rel := range p.paths() {
+		if hasGitComponent(rel) {
+			return refuse("reads of Git internals are refused")
+		}
+		if isSecretLike(rel) {
+			return refuse("secret-like file read refused")
+		}
 	}
 	return allow("read inside worktree")
 }
@@ -228,35 +249,66 @@ func checkFileWrite(req Request, resource string) verdict {
 	if req.Policy.Role != workers.RoleDelegated {
 		return refuse("planner and reviewer sessions are read-only")
 	}
-	rel, err := resolveInWorktree(req.Task.WorktreeRoot, resource)
+	p, err := resolveInWorktree(req.Task.WorktreeRoot, resource)
 	if err != nil {
 		return refuse("write outside worktree refused: " + err.Error())
 	}
-	if hasGitComponent(rel) {
-		return refuse("writes to Git internals are refused")
-	}
-	if isProtected(rel) && !ownedBy(rel, req.Project.AllowedProtectedPaths) {
-		return refuse("CI configuration is protected by default")
-	}
-	if !ownedBy(rel, req.Task.OwnedPaths) {
-		return refuse("write outside owned paths")
+	// Ownership and protection apply to the alias and the resolved target, so
+	// an in-worktree symlink cannot launder a write into an unowned or
+	// protected path.
+	for _, rel := range p.paths() {
+		if hasGitComponent(rel) {
+			return refuse("writes to Git internals are refused")
+		}
+		if isProtected(rel, req.Project.ProtectedPaths) && !permitted(rel, req.Project.AllowedProtectedPaths) {
+			return refuse("protected path (CI or project policy) is not opted in")
+		}
+		if !ownedBy(rel, req.Task.OwnedPaths) {
+			return refuse("write outside owned paths")
+		}
 	}
 	return allow("write to owned path")
 }
 
-func checkGitLocalWrite(req Request, ref string) verdict {
+// checkGitLocalWrite requires the resource "<checkout> <full ref>", where the
+// checkout is the assigned worktree and the ref is refs/heads/<task branch>.
+func checkGitLocalWrite(req Request, resource string) verdict {
 	if req.Policy.Role != workers.RoleDelegated {
 		return refuse("planner and reviewer sessions cannot write Git refs")
 	}
-	if req.Task.TaskBranch == "" || ref != req.Task.TaskBranch {
-		return refuse("local Git writes are limited to the task branch")
+	fields := strings.Fields(resource)
+	if len(fields) != 2 {
+		return refuse("local Git write must name the checkout and the full task ref")
 	}
-	return allow("local write to task branch")
+	if !filepath.IsAbs(fields[0]) || filepath.Clean(fields[0]) != filepath.Clean(req.Task.WorktreeRoot) {
+		return refuse("local Git write is not for the assigned checkout")
+	}
+	if !validTaskBranch(req.Task.TaskBranch) || fields[1] != "refs/heads/"+req.Task.TaskBranch {
+		return refuse("local Git writes are limited to the assigned task ref")
+	}
+	return allow("local write to assigned task ref")
+}
+
+// validTaskBranch accepts only munibot task branch names with no ref-unsafe
+// components.
+func validTaskBranch(name string) bool {
+	if !strings.HasPrefix(name, "munibot/task/") || strings.HasSuffix(name, "/") || strings.HasSuffix(name, ".lock") {
+		return false
+	}
+	if strings.Contains(name, "..") || strings.Contains(name, "//") {
+		return false
+	}
+	for _, r := range name {
+		if r <= ' ' || r == 0x7f || strings.ContainsRune("~^:?*[\\", r) {
+			return false
+		}
+	}
+	return true
 }
 
 func checkNetwork(req Request, target string) verdict {
-	host := hostOf(target)
-	if host == "" {
+	host, ok := hostOf(target)
+	if !ok {
 		return refuse("network target unparseable")
 	}
 	if !hostAllowed(host, req.Project.AllowedNetworkHosts) {
@@ -266,22 +318,26 @@ func checkNetwork(req Request, target string) verdict {
 }
 
 func checkShell(req Request, command string) verdict {
-	fields, ok := splitSimpleCommand(command)
+	argv, ok := splitSimpleCommand(command)
 	if !ok {
 		return refuse("ambiguous shell syntax refused")
 	}
-	exe := fields[0]
+	exe := argv[0]
 	switch {
+	case strings.ContainsRune(exe, '='):
+		return refuse("environment assignments are refused")
 	case strings.Contains(exe, "/"):
 		return refuse("executables by path are refused")
-	case destructiveCommands[exe]:
+	case destructiveCommands[exe] || hasAnyArg(argv[1:], destructiveArgs):
 		return ask("destructive command requires approval")
 	case networkCommands[exe]:
 		return refuse("network tools require a network permission")
 	case exe == "git":
 		return refuse("git operations use Git permissions")
+	case hasAnyArg(argv[1:], escapeFlags):
+		return refuse("flags that run other programs or change directory are refused")
 	}
-	for _, arg := range fields[1:] {
+	for _, arg := range argv[1:] {
 		if strings.HasPrefix(arg, "~") || hasParentComponent(arg) {
 			return refuse("argument may reference outside the worktree")
 		}
@@ -291,11 +347,43 @@ func checkShell(req Request, command string) verdict {
 			}
 		}
 	}
-	if !containsString(req.Project.AllowedShellCommands, exe) {
-		return refuse("command not in project allowlist")
+	if !matchesCommandForm(argv, req.Project.AllowedShellCommands) {
+		return refuse("command form not in project allowlist")
 	}
-	return allow("allowlisted local command")
+	return allow("allowlisted command form")
 }
+
+// matchesCommandForm reports whether argv begins with the tokens of an
+// allowlisted form. Malformed forms never match.
+func matchesCommandForm(argv []string, forms []string) bool {
+	for _, form := range forms {
+		tokens, ok := splitSimpleCommand(form)
+		if !ok || len(tokens) > len(argv) || strings.ContainsRune(tokens[0], '=') {
+			continue
+		}
+		if slices.Equal(tokens, argv[:len(tokens)]) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAnyArg(args []string, set []string) bool {
+	for _, arg := range args {
+		for _, flag := range set {
+			if arg == flag || strings.HasPrefix(arg, flag+"=") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// escapeFlags let a permitted tool run another program or change directory.
+var escapeFlags = []string{"-exec", "--exec", "-toolexec", "--toolexec", "-overlay", "-modfile", "-C", "--upload-pack"}
+
+// destructiveArgs mark forms that discard or rewrite data.
+var destructiveArgs = []string{"-rf", "-fr", "--force", "--hard", "-delete", "--delete"}
 
 // destructiveCommands always need a human decision, never inference.
 var destructiveCommands = map[string]bool{
@@ -320,40 +408,68 @@ func splitSimpleCommand(command string) ([]string, bool) {
 	return fields, len(fields) > 0
 }
 
-// hostOf extracts a lowercase host from a URL or bare host[:port].
-func hostOf(target string) string {
+// hostOf extracts a lowercase host from a URL, host:port, bracketed IPv6, or
+// a bare host or IPv6 literal. It reports false for malformed targets.
+func hostOf(target string) (string, bool) {
 	target = strings.TrimSpace(target)
-	if strings.Contains(target, "://") {
+	if target == "" {
+		return "", false
+	}
+	var host string
+	switch {
+	case strings.Contains(target, "://"):
 		u, err := url.Parse(target)
-		if err != nil {
-			return ""
+		if err != nil || u.User != nil {
+			return "", false
 		}
-		return strings.ToLower(u.Hostname())
+		host = u.Hostname()
+	case strings.HasPrefix(target, "[") || strings.Count(target, ":") == 1:
+		h, _, err := net.SplitHostPort(target)
+		if err != nil {
+			return "", false
+		}
+		host = h
+	default:
+		// A bare hostname, or an unbracketed IPv6 literal (several colons).
+		host = target
 	}
-	if h, _, found := strings.Cut(target, ":"); found {
-		target = h
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if host == "" || strings.ContainsAny(host, "/@% \t\r\n\\") {
+		return "", false
 	}
-	return strings.ToLower(strings.TrimSuffix(target, "."))
+	return host, true
 }
 
+// hostAllowed matches an exact host or IP literal, or a "*.suffix" wildcard for
+// subdomains only. IP literals never match wildcards.
 func hostAllowed(host string, allowed []string) bool {
+	ip := net.ParseIP(host)
 	for _, entry := range allowed {
 		entry = strings.ToLower(strings.TrimSpace(entry))
-		switch {
-		case entry == "":
-		case strings.HasPrefix(entry, "*."):
-			if strings.HasSuffix(host, entry[1:]) && host != entry[2:] {
+		if entry == "" {
+			continue
+		}
+		if ip != nil {
+			if entryIP := net.ParseIP(entry); entryIP != nil && entryIP.Equal(ip) {
 				return true
 			}
-		case host == entry:
+			continue
+		}
+		if suffix, ok := strings.CutPrefix(entry, "*."); ok {
+			if suffix != "" && !strings.ContainsAny(suffix, "*") && strings.HasSuffix(host, "."+suffix) {
+				return true
+			}
+			continue
+		}
+		if !strings.ContainsAny(entry, "*") && host == entry {
 			return true
 		}
 	}
 	return false
 }
 
-// protectedDirs and protectedFiles are CI configuration that workers may not
-// write unless the project opts in. Matching is case-insensitive.
+// protectedDirs and protectedFiles are built-in CI configuration that workers
+// may not write unless the project opts in. Matching is case-insensitive.
 var protectedDirs = []string{".github/workflows", ".circleci", ".buildkite"}
 
 var protectedFiles = map[string]bool{
@@ -363,14 +479,51 @@ var protectedFiles = map[string]bool{
 	"jenkinsfile":         true,
 }
 
-func isProtected(rel string) bool {
+// isProtected reports whether rel matches built-in CI configuration or a
+// project-configured protected pattern.
+func isProtected(rel string, projectPatterns []string) bool {
 	lower := strings.ToLower(rel)
 	for _, dir := range protectedDirs {
 		if lower == dir || strings.HasPrefix(lower, dir+"/") {
 			return true
 		}
 	}
-	return protectedFiles[path.Base(lower)]
+	if protectedFiles[path.Base(lower)] {
+		return true
+	}
+	return permitted(rel, projectPatterns)
+}
+
+// permitted reports whether rel matches any pattern, case-insensitively.
+// Supported patterns: a trailing "/" or "/**" for a subtree, a path.Match glob,
+// or an exact path.
+func permitted(rel string, patterns []string) bool {
+	lower := strings.ToLower(rel)
+	for _, pattern := range patterns {
+		pattern = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(pattern), "./"))
+		if pattern == "" {
+			continue
+		}
+		if dir, ok := strings.CutSuffix(pattern, "/**"); ok {
+			pattern = dir + "/"
+		}
+		if strings.HasSuffix(pattern, "/") {
+			if lower == strings.TrimSuffix(pattern, "/") || strings.HasPrefix(lower, pattern) {
+				return true
+			}
+			continue
+		}
+		if strings.ContainsAny(pattern, "*?[") {
+			if ok, err := path.Match(pattern, lower); err == nil && ok {
+				return true
+			}
+			continue
+		}
+		if lower == pattern {
+			return true
+		}
+	}
+	return false
 }
 
 // isSecretLike is a conservative name check for credential files.
@@ -403,15 +556,6 @@ func ownedBy(rel string, entries []string) bool {
 			continue
 		}
 		if rel == entry {
-			return true
-		}
-	}
-	return false
-}
-
-func containsString(list []string, s string) bool {
-	for _, v := range list {
-		if v == s {
 			return true
 		}
 	}
