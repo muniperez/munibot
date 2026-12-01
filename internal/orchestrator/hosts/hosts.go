@@ -154,25 +154,32 @@ type Hosts struct {
 	// launches tracks in-process sandbox creations per job, so
 	// ConfirmStopped never confirms while one could still appear.
 	launches map[jobKey]*launchCount
-	// chatLaunches counts in-process chat sandbox creations per chat run.
-	chatLaunches map[domain.RunID]int
 }
 
+// jobKey keys the in-process launch registry. run is set only for jobless
+// chat launches, which are tracked per chat run.
 type jobKey struct {
 	ws  domain.WorkspaceID
 	job domain.JobID
+	run domain.RunID
 }
 
 type launchCount struct {
 	// inflight counts creations in progress; begun counts every creation
 	// ever started.
 	inflight, begun int
+	// watchers counts stop scans observing the entry; an idle entry nobody
+	// watches is retired so the registry stays bounded.
+	watchers int
 }
 
 // launching registers a sandbox creation for the job; the returned func
 // unregisters it once CreateSandbox has returned.
 func (h *Hosts) launching(ws domain.WorkspaceID, job domain.JobID) func() {
-	k := jobKey{ws, job}
+	return h.launchingKey(jobKey{ws: ws, job: job})
+}
+
+func (h *Hosts) launchingKey(k jobKey) func() {
 	h.mu.Lock()
 	c := h.launches[k]
 	if c == nil {
@@ -186,15 +193,47 @@ func (h *Hosts) launching(ws domain.WorkspaceID, job domain.JobID) func() {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		c.inflight--
+		h.retire(k, c)
+	}
+}
+
+// watch keeps the key's registry entry alive, so begun cannot reset under a
+// stop scan, until the returned func is called. Take it before the first
+// launchState snapshot.
+func (h *Hosts) watch(k jobKey) func() {
+	h.mu.Lock()
+	c := h.launches[k]
+	if c == nil {
+		c = &launchCount{}
+		h.launches[k] = c
+	}
+	c.watchers++
+	h.mu.Unlock()
+	return func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		c.watchers--
+		h.retire(k, c)
+	}
+}
+
+// retire drops an idle, unwatched entry. h.mu must be held.
+func (h *Hosts) retire(k jobKey, c *launchCount) {
+	if c.inflight <= 0 && c.watchers <= 0 && h.launches[k] == c {
+		delete(h.launches, k)
 	}
 }
 
 // launchState reports the job's in-flight creations and how many were ever
 // started.
 func (h *Hosts) launchState(ws domain.WorkspaceID, job domain.JobID) (inflight, begun int) {
+	return h.launchStateKey(jobKey{ws: ws, job: job})
+}
+
+func (h *Hosts) launchStateKey(k jobKey) (inflight, begun int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if c := h.launches[jobKey{ws, job}]; c != nil {
+	if c := h.launches[k]; c != nil {
 		return c.inflight, c.begun
 	}
 	return 0, 0
@@ -247,7 +286,7 @@ func New(d Dependencies, o Options) (*Hosts, error) {
 	if o.LeaseTTL < 0 || o.StopGrace < 0 || o.CapacityRetry < 0 || o.CleanupTimeout < 0 || o.LaunchTimeout < 0 {
 		return nil, invalid("host durations cannot be negative")
 	}
-	return &Hosts{d: d, o: o, boot: d.Clock.Now(), launches: map[jobKey]*launchCount{}, chatLaunches: map[domain.RunID]int{}}, nil
+	return &Hosts{d: d, o: o, boot: d.Clock.Now(), launches: map[jobKey]*launchCount{}}, nil
 }
 
 func precondition(code, msg string) error {

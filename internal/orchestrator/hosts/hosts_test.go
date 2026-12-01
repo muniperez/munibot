@@ -99,6 +99,8 @@ type fakeBoxes struct {
 	boxes   map[string]ports.Sandbox
 	stopped map[string]bool
 	stopErr error
+	// createErr, when set, fails CreateSandbox after the launch guard.
+	createErr error
 	// creating, when set, is called after the launch guard passes, while
 	// the creation is in flight.
 	creating func()
@@ -115,6 +117,9 @@ func (f *fakeBoxes) CreateSandbox(ctx context.Context, spec ports.SandboxSpec) (
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.createErr != nil {
+		return ports.Sandbox{}, f.createErr
+	}
 	b := ports.Sandbox{ID: fmt.Sprintf("box-%d", len(f.specs)), Owner: spec.Owner}
 	f.specs[b.ID], f.boxes[b.ID] = spec, b
 	return b, nil
@@ -922,14 +927,23 @@ type memIntents struct {
 func (m *memIntents) RecordLaunch(_ context.Context, in LaunchIntent) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	o := in.Owner
+	if in.ID == uuid.Nil || o.WorkspaceID.IsZero() || (o.JobID.IsZero() && o.RunID.IsZero()) {
+		return errors.New("launch intent incomplete")
+	}
+	if _, dup := m.m[in.ID]; dup {
+		return nil // ON CONFLICT DO NOTHING
+	}
 	m.m[in.ID] = in
 	return nil
 }
 
-func (m *memIntents) SettleLaunch(_ context.Context, _ domain.WorkspaceID, id uuid.UUID) error {
+func (m *memIntents) SettleLaunch(_ context.Context, ws domain.WorkspaceID, id uuid.UUID) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.m, id)
+	if in, ok := m.m[id]; ok && in.Owner.WorkspaceID == ws {
+		delete(m.m, id)
+	}
 	return nil
 }
 
@@ -939,6 +953,18 @@ func (m *memIntents) ListLaunches(_ context.Context, ws domain.WorkspaceID, job 
 	var out []LaunchIntent
 	for _, in := range m.m {
 		if in.Owner.WorkspaceID == ws && in.Owner.JobID == job {
+			out = append(out, in)
+		}
+	}
+	return out, nil
+}
+
+func (m *memIntents) ListChatLaunches(_ context.Context, ws domain.WorkspaceID, run domain.RunID) ([]LaunchIntent, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []LaunchIntent
+	for _, in := range m.m {
+		if in.Owner.WorkspaceID == ws && in.Owner.JobID.IsZero() && in.Owner.RunID == run {
 			out = append(out, in)
 		}
 	}
@@ -1050,7 +1076,7 @@ func TestLaunchIntentKeptWhileAnInProcessLaunchIsInFlight(t *testing.T) {
 	}()
 	<-entered
 	match := func(o ports.ResourceOwner) bool { return o.JobID == f.job.ID }
-	if err := f.h.reconcileLaunches(f.ctx, f.job.WorkspaceID, f.job.ID, match); domain.CodeOf(err) != "launch_unsettled" {
+	if err := f.h.reconcileLaunches(f.ctx, jobKey{ws: f.job.WorkspaceID, job: f.job.ID}, match); domain.CodeOf(err) != "launch_unsettled" {
 		t.Fatalf("in-flight launch reconciled: %v", err)
 	}
 	if intents.len() != 1 {
@@ -1067,13 +1093,13 @@ func TestLaunchIntentKeptWhileAnInProcessLaunchIsInFlight(t *testing.T) {
 	f.clock.Advance(24 * time.Hour)
 	old := LaunchIntent{ID: uuid.New(), Owner: owner, CreatedAt: f.h.d.Clock.Now().Add(-time.Hour)}
 	f.must(intents.RecordLaunch(f.ctx, old))
-	f.h.launches[jobKey{owner.WorkspaceID, owner.JobID}] = &launchCount{inflight: 1, begun: 1}
-	if err := f.h.reconcileLaunches(f.ctx, f.job.WorkspaceID, f.job.ID, match); domain.CodeOf(err) != "launch_unsettled" || intents.len() != 1 {
+	f.h.launches[jobKey{ws: owner.WorkspaceID, job: owner.JobID}] = &launchCount{inflight: 1, begun: 1}
+	if err := f.h.reconcileLaunches(f.ctx, jobKey{ws: f.job.WorkspaceID, job: f.job.ID}, match); domain.CodeOf(err) != "launch_unsettled" || intents.len() != 1 {
 		t.Fatalf("registered launch aged out: %v, %d", err, intents.len())
 	}
 	// Once unregistered, an intent older than LaunchTimeout is reconciled.
-	f.h.launches[jobKey{owner.WorkspaceID, owner.JobID}].inflight = 0
-	f.must(f.h.reconcileLaunches(f.ctx, f.job.WorkspaceID, f.job.ID, match))
+	f.h.launches[jobKey{ws: owner.WorkspaceID, job: owner.JobID}].inflight = 0
+	f.must(f.h.reconcileLaunches(f.ctx, jobKey{ws: f.job.WorkspaceID, job: f.job.ID}, match))
 	if intents.len() != 0 || !f.boxes.stopped["box-0"] {
 		t.Fatalf("old intent not reconciled: %d %v", intents.len(), f.boxes.stopped)
 	}

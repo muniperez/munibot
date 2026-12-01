@@ -110,4 +110,30 @@ func TestLaunchIntentStore(t *testing.T) {
 	if err != nil || len(got) != 1 || !got[0].Owner.RunID.IsZero() {
 		t.Fatalf("after settle = %+v, %v", got, err)
 	}
+
+	chatRun := newID[domain.RunID]()
+	chat := hosts.LaunchIntent{ID: uuid.New(), CreatedAt: time.Now().UTC(),
+		Owner: ports.ResourceOwner{WorkspaceID: ws, RunID: chatRun}}
+	if err := store.RecordLaunch(ctx, chat); err != nil {
+		t.Fatalf("jobless chat intent: %v", err)
+	}
+	if got, err := store.ListChatLaunches(ctx, ws, chatRun); err != nil || len(got) != 1 || got[0].Owner != chat.Owner {
+		t.Fatalf("chat list = %+v, %v", got, err)
+	}
+	if got, _ := store.ListLaunches(ctx, ws, job); len(got) != 1 {
+		t.Fatalf("chat intent leaked into a job listing: %+v", got)
+	}
+	if other, _ := store.ListChatLaunches(ctx, ws, newID[domain.RunID]()); len(other) != 0 {
+		t.Fatalf("other chat run saw intents: %+v", other)
+	}
+	ownerless := hosts.LaunchIntent{ID: uuid.New(), CreatedAt: time.Now().UTC(), Owner: ports.ResourceOwner{WorkspaceID: ws}}
+	if err := store.RecordLaunch(ctx, ownerless); err == nil {
+		t.Fatal("intent without job or run accepted")
+	}
+	if err := store.SettleLaunch(ctx, ws, chat.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := store.ListChatLaunches(ctx, ws, chatRun); len(got) != 0 {
+		t.Fatalf("chat intent not settled: %+v", got)
+	}
 }

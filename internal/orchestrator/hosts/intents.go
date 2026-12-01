@@ -31,6 +31,8 @@ type LaunchIntents interface {
 	SettleLaunch(ctx context.Context, ws domain.WorkspaceID, id uuid.UUID) error
 	// ListLaunches returns the job's unsettled intents.
 	ListLaunches(ctx context.Context, ws domain.WorkspaceID, job domain.JobID) ([]LaunchIntent, error)
+	// ListChatLaunches returns the unsettled intents of a jobless chat run.
+	ListChatLaunches(ctx context.Context, ws domain.WorkspaceID, run domain.RunID) ([]LaunchIntent, error)
 }
 
 // beginLaunch registers a sandbox creation in process and, when intents are
@@ -39,7 +41,7 @@ type LaunchIntents interface {
 // nothing was sent). An ambiguous failure keeps its intent for
 // ConfirmStopped to reconcile.
 func (h *Hosts) beginLaunch(ctx context.Context, o ports.ResourceOwner) (func(settled bool), error) {
-	end := h.launching(o.WorkspaceID, o.JobID)
+	end := h.launchingKey(ownerKey(o))
 	if h.d.Intents == nil {
 		return func(bool) { end() }, nil
 	}
@@ -57,9 +59,18 @@ func (h *Hosts) beginLaunch(ctx context.Context, o ports.ResourceOwner) (func(se
 		defer cancel()
 		if err := h.d.Intents.SettleLaunch(cctx, o.WorkspaceID, in.ID); err != nil {
 			h.d.Logger.Warn("launch intent not settled; reconciled at next stop confirmation",
-				"job_id", o.JobID.String(), "error", err)
+				"job_id", o.JobID.String(), "run_id", o.RunID.String(), "error", err)
 		}
 	}, nil
+}
+
+// ownerKey keys an owner in the launch registry: by job, or by run for a
+// jobless chat owner.
+func ownerKey(o ports.ResourceOwner) jobKey {
+	if o.JobID.IsZero() {
+		return chatKey(o)
+	}
+	return jobKey{ws: o.WorkspaceID, job: o.JobID}
 }
 
 // errLaunchUnsettled asks the caller to retry the stop confirmation later.
@@ -79,11 +90,19 @@ func errLaunchUnsettled(msg string) error {
 // lost. A Docker listing is only a snapshot, so the matching sandboxes are
 // listed and stopped again right before deleting, and a launch that began
 // meanwhile also yields the retryable error.
-func (h *Hosts) reconcileLaunches(ctx context.Context, ws domain.WorkspaceID, job domain.JobID, match func(ports.ResourceOwner) bool) error {
+func (h *Hosts) reconcileLaunches(ctx context.Context, key jobKey, match func(ports.ResourceOwner) bool) error {
 	if h.d.Intents == nil {
 		return nil
 	}
-	intents, err := h.d.Intents.ListLaunches(ctx, ws, job)
+	defer h.watch(key)()
+	ws := key.ws
+	var intents []LaunchIntent
+	var err error
+	if key.job.IsZero() {
+		intents, err = h.d.Intents.ListChatLaunches(ctx, ws, key.run)
+	} else {
+		intents, err = h.d.Intents.ListLaunches(ctx, ws, key.job)
+	}
 	if err != nil {
 		return err
 	}
@@ -96,7 +115,7 @@ func (h *Hosts) reconcileLaunches(ctx context.Context, ws domain.WorkspaceID, jo
 	if len(settle) == 0 {
 		return nil
 	}
-	inflight, begun := h.launchState(ws, job)
+	inflight, begun := h.launchStateKey(key)
 	if inflight > 0 {
 		return errLaunchUnsettled("a sandbox creation is still in flight")
 	}
@@ -113,7 +132,7 @@ func (h *Hosts) reconcileLaunches(ctx context.Context, ws domain.WorkspaceID, jo
 	if err := h.stopAll(ctx, match); err != nil {
 		return err
 	}
-	if after, begunNow := h.launchState(ws, job); after > 0 || begunNow != begun {
+	if after, begunNow := h.launchStateKey(key); after > 0 || begunNow != begun {
 		return errLaunchUnsettled("a sandbox creation raced the reconciliation")
 	}
 	for _, in := range settle {

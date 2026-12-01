@@ -30,6 +30,7 @@ func (h *Hosts) ConfirmStopped(ctx context.Context, j domain.Job, f domain.Fence
 	if err := h.checkFence(ctx, j, f); err != nil {
 		return false, err
 	}
+	defer h.watch(jobKey{ws: j.WorkspaceID, job: j.ID})()
 	inflight, begun := h.launchState(j.WorkspaceID, j.ID)
 	if inflight > 0 {
 		return false, nil
@@ -43,8 +44,12 @@ func (h *Hosts) ConfirmStopped(ctx context.Context, j domain.Job, f domain.Fence
 		// listed.
 		return false, nil
 	}
-	if err := h.reconcileLaunches(ctx, j.WorkspaceID, j.ID, job); err != nil {
+	if err := h.reconcileLaunches(ctx, jobKey{ws: j.WorkspaceID, job: j.ID}, job); err != nil {
 		return false, fmt.Errorf("reconcile launch intents: %w", err)
+	}
+	if inflight, after := h.launchState(j.WorkspaceID, j.ID); inflight > 0 || after != begun {
+		// A creation began and settled while intents were listed.
+		return false, nil
 	}
 	if h.d.Preserver != nil {
 		trees, err := h.d.Worktrees.ListWorktrees(ctx)
@@ -104,25 +109,30 @@ func (s sessionStopper) ConfirmStopped(ctx context.Context, run domain.Run) erro
 		return domain.Permanent(domain.KindInvalid, "run_invalid", "stop requires an attributed run", nil)
 	}
 	match := func(o ports.ResourceOwner) bool { return o.WorkspaceID == run.WorkspaceID && o.RunID == run.ID }
-	if run.JobID.IsZero() && s.h.chatInflight(run.ID) {
-		return errLaunchUnsettled("a chat sandbox creation is in flight")
-	}
 	// With durable intents, a launch that settled and deleted its intent
 	// during the scan must not read as quiescent: snapshot the registry
 	// before the first scan and recheck after the last.
 	track := s.h.d.Intents != nil
-	startInflight, begun := s.h.launchState(run.WorkspaceID, run.JobID)
+	key := ownerKey(ports.ResourceOwner{WorkspaceID: run.WorkspaceID, JobID: run.JobID, RunID: run.ID})
+	defer s.h.watch(key)()
+	startInflight, begun := s.h.launchStateKey(key)
+	if run.JobID.IsZero() && startInflight > 0 {
+		return errLaunchUnsettled("a chat sandbox creation is in flight")
+	}
 	if track && startInflight > 0 {
 		return errLaunchUnsettled("a sandbox creation is in flight")
 	}
 	if err := s.h.stopAll(ctx, match); err != nil {
 		return err
 	}
-	if inflight, after := s.h.launchState(run.WorkspaceID, run.JobID); track && (inflight > 0 || after != begun) {
+	if inflight, after := s.h.launchStateKey(key); track && (inflight > 0 || after != begun) {
 		return errLaunchUnsettled("a sandbox creation raced the stop")
 	}
-	if err := s.h.reconcileLaunches(ctx, run.WorkspaceID, run.JobID, match); err != nil {
+	if err := s.h.reconcileLaunches(ctx, key, match); err != nil {
 		return fmt.Errorf("reconcile launch intents: %w", err)
+	}
+	if inflight, after := s.h.launchStateKey(key); track && (inflight > 0 || after != begun) {
+		return errLaunchUnsettled("a sandbox creation raced the intent reconciliation")
 	}
 	return nil
 }
