@@ -31,6 +31,10 @@ func (p *pass) attribution(ctx context.Context, owner ports.ResourceOwner, requi
 	if !owner.RunID.IsZero() {
 		run, err := p.r.Store.Runs().GetRun(ctx, owner.WorkspaceID, owner.RunID)
 		switch {
+		case isNotFound(err) && chatOwned(owner):
+			// A chat sandbox is created only after its run is recorded, so
+			// one without a run record is an orphan.
+			return inactive, time.Time{}, nil
 		case isNotFound(err):
 			// The run record may never have been written (e.g. a check
 			// sandbox); fall back to the job.
@@ -64,12 +68,20 @@ func (p *pass) attribution(ctx context.Context, owner ports.ResourceOwner, requi
 	return inactive, finished, nil
 }
 
+// chatOwned reports whether owner attributes a chat turn's sandbox, which
+// belongs to a chat run and no job.
+func chatOwned(owner ports.ResourceOwner) bool {
+	return owner.JobID.IsZero() && owner.SubtaskID.IsZero() && !owner.RunID.IsZero()
+}
+
 func (p *pass) retained(finished time.Time) bool {
 	return p.r.Clock.Now().Before(finished.Add(p.r.opts.Retention))
 }
 
 // sandboxes stops sandboxes of terminal records and removes them after the
-// retention period. Active, unattributed, and unrecorded sandboxes are kept.
+// retention period. Chat sandboxes of terminal or missing chat runs are
+// removed at once. Active, unattributed, and other unrecorded sandboxes are
+// kept.
 func (p *pass) sandboxes(ctx context.Context, boxes []ports.Sandbox) error {
 	var errs []error
 	for _, b := range boxes {
@@ -88,7 +100,9 @@ func (p *pass) sandboxes(ctx context.Context, boxes []ports.Sandbox) error {
 			continue
 		}
 		p.rep.SandboxesStopped++
-		if p.retained(finished) {
+		// A chat sandbox mounts no repository and holds no evidence, so it
+		// is removed as soon as it is stopped.
+		if !chatOwned(b.Owner) && p.retained(finished) {
 			p.rep.ResourcesKept++
 			continue
 		}

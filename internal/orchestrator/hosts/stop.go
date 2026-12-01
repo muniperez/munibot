@@ -92,9 +92,9 @@ func (h *Hosts) stopAll(ctx context.Context, match func(ports.ResourceOwner) boo
 	return precondition("stop_unsettled", "attributed sandboxes kept appearing while stopping")
 }
 
-// Sessions returns the recovery.SessionStopper for planner and reviewer
-// runs. Their sessions execute only inside the run's sandbox, so confirming
-// the sandbox stop confirms the session stop.
+// Sessions returns the recovery.SessionStopper for planner, reviewer and
+// sandboxed chat runs. Their sessions execute only inside the run's
+// sandbox, so confirming the sandbox stop confirms the session stop.
 func (h *Hosts) Sessions() recovery.SessionStopper { return sessionStopper{h} }
 
 type sessionStopper struct{ h *Hosts }
@@ -104,6 +104,9 @@ func (s sessionStopper) ConfirmStopped(ctx context.Context, run domain.Run) erro
 		return domain.Permanent(domain.KindInvalid, "run_invalid", "stop requires an attributed run", nil)
 	}
 	match := func(o ports.ResourceOwner) bool { return o.WorkspaceID == run.WorkspaceID && o.RunID == run.ID }
+	if run.JobID.IsZero() && s.h.chatInflight(run.ID) {
+		return errLaunchUnsettled("a chat sandbox creation is in flight")
+	}
 	// With durable intents, a launch that settled and deleted its intent
 	// during the scan must not read as quiescent: snapshot the registry
 	// before the first scan and recheck after the last.

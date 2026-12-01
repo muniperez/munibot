@@ -408,7 +408,7 @@ func Build(ctx context.Context, d Deps) (*Graph, error) {
 	broker := newChatBroker()
 	notif := &notifier{console: broker, discordEnabled: cfg.Discord.Enabled}
 	chatSvc, err := chat.New(chat.Deps{
-		Store: store, Queue: q, Authorizer: policy, Notifier: notif, Router: rt,
+		Store: store, Queue: q, Authorizer: policy, Notifier: notif, Router: rt, Sandbox: h,
 		Clock: clock, IDs: ids, Logger: named("chat"), Redact: d.Secrets.redact, Holder: holder("chat"),
 	})
 	if err != nil {

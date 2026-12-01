@@ -164,6 +164,13 @@ func TestBuildCreateRejectsUnsafeSpecs(t *testing.T) {
 		{"tag image", func(s *ports.SandboxSpec) { s.Image = "munibot-worker:latest" }, domain.ErrInvalid},
 		{"short digest", func(s *ports.SandboxSpec) { s.Image = "munibot-worker@sha256:abc" }, domain.ErrInvalid},
 		{"missing owner", func(s *ports.SandboxSpec) { s.Owner = ports.ResourceOwner{} }, domain.ErrInvalid},
+		{"jobless owner without run", func(s *ports.SandboxSpec) { s.Owner = ports.ResourceOwner{WorkspaceID: s.Owner.WorkspaceID} }, domain.ErrInvalid},
+		{"jobless owner with subtask", func(s *ports.SandboxSpec) {
+			s.Owner = ports.ResourceOwner{WorkspaceID: s.Owner.WorkspaceID, RunID: s.Owner.RunID, SubtaskID: domain.IDFromUUID[domain.SubtaskID](uuid.New())}
+		}, domain.ErrInvalid},
+		{"chat sandbox with repository", func(s *ports.SandboxSpec) {
+			s.Owner = ports.ResourceOwner{WorkspaceID: s.Owner.WorkspaceID, RunID: s.Owner.RunID}
+		}, domain.ErrInvalid},
 		{"relative worktree", func(s *ports.SandboxSpec) { s.WorktreePath = "repo" }, domain.ErrInvalid},
 		{"missing worktree", func(s *ports.SandboxSpec) { s.WorktreePath = filepath.Join(worktree, "nope") }, domain.ErrNotFound},
 		{"host root", func(s *ports.SandboxSpec) { s.WorktreePath = "/" }, domain.ErrPermissionDenied},
@@ -460,6 +467,42 @@ func TestImportGitFastForwardsTaskBranchOnly(t *testing.T) {
 	}
 	if mirrorRef("refs/heads/munibot/task/x") != head {
 		t.Fatal("refused import changed the mirror")
+	}
+}
+
+func TestBuildCreateChatSandbox(t *testing.T) {
+	credRoot := realDir(t)
+	subdir(t, credRoot, "acct1")
+	m := newTestManager(t, nopEngine{}, Options{
+		Credentials: map[string]CredentialHome{"claude": {Root: credRoot, Target: "/home/worker/.claude"}},
+	})
+	full := testOwner()
+	owner := ports.ResourceOwner{WorkspaceID: full.WorkspaceID, RunID: full.RunID}
+	got, err := m.buildCreate(ports.SandboxSpec{Owner: owner, Image: testImageRef, Provider: "claude", CredentialRef: "acct1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hc, cfg := got.HostConfig, got.Config
+	if len(hc.Mounts) != 1 || hc.Mounts[0].Target != "/home/worker/.claude" || !hc.Mounts[0].ReadOnly {
+		t.Fatalf("chat sandbox must mount only the credential home read-only: %+v", hc.Mounts)
+	}
+	if _, ok := hc.Tmpfs["/workspace"]; !ok {
+		t.Fatalf("chat working directory is not scratch tmpfs: %v", hc.Tmpfs)
+	}
+	if cfg.Labels[LabelOwnerKind] != OwnerKindChat || cfg.Labels[LabelJob] != "" {
+		t.Fatalf("labels = %v", cfg.Labels)
+	}
+	if o, ok := ownerFromLabels(cfg.Labels); !ok || o != owner {
+		t.Fatalf("owner = %+v, %v", o, ok)
+	}
+	for name, labels := range map[string]map[string]string{
+		"chat with job":    {LabelOwnerKind: OwnerKindChat, LabelWorkspace: owner.WorkspaceID.String(), LabelRun: owner.RunID.String(), LabelJob: full.JobID.String()},
+		"chat without run": {LabelOwnerKind: OwnerKindChat, LabelWorkspace: owner.WorkspaceID.String()},
+		"unknown kind":     {LabelOwnerKind: "other", LabelWorkspace: owner.WorkspaceID.String(), LabelRun: owner.RunID.String()},
+	} {
+		if _, ok := ownerFromLabels(labels); ok {
+			t.Errorf("%s: malformed attribution accepted", name)
+		}
 	}
 }
 

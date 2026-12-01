@@ -92,7 +92,9 @@ exec with stdio attached (no shell, no TTY). Build the engine with
   empty allowlist denies all egress.
 - `io.munibot.*` labels (instance, workspace, job, subtask, run) used by
   `ListSandboxes` for orphan reconciliation. Lifecycle calls refuse
-  containers that lack this instance's labels.
+  containers that lack this instance's labels. A chat turn's sandbox has no
+  job: it carries `io.munibot.owner-kind=chat` and a run label, mounts no
+  repository, and gets a private tmpfs as its working directory.
 
 ## Mount sources
 

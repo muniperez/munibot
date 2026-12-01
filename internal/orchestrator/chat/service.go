@@ -91,6 +91,19 @@ type Router interface {
 	ChatTarget(ctx context.Context, ws domain.WorkspaceID) (Target, error)
 }
 
+// Sandbox runs a chat turn's session in an isolated sandbox attributed to
+// the turn's chat run (internal/orchestrator/hosts). It serves routes that
+// cannot mediate permissions on the host, such as headless CLIs, when the
+// workspace policy lets the sandbox be the boundary.
+type Sandbox interface {
+	// StartChat creates the run's sandbox, binds the run's recorded route to
+	// it and starts the session there.
+	StartChat(ctx context.Context, run domain.Run, req workers.StartRequest) (workers.Session, error)
+	// ReleaseChat stops and removes every sandbox attributed to run; it
+	// returns nil only once that is confirmed.
+	ReleaseChat(ctx context.Context, run domain.Run) error
+}
+
 // Deps are the service dependencies.
 type Deps struct {
 	Store      ports.Store
@@ -98,9 +111,14 @@ type Deps struct {
 	Authorizer ports.Authorizer
 	Notifier   ports.Notifier
 	Router     Router
-	Clock      ports.Clock
-	IDs        ports.IDGenerator
-	Logger     *slog.Logger
+	// Sandbox optionally hosts turns whose route cannot mediate
+	// permissions on the host. Without it such turns fail closed.
+	Sandbox Sandbox
+	// SandboxCleanupTimeout bounds sandbox release after a turn; default 1m.
+	SandboxCleanupTimeout time.Duration
+	Clock                 ports.Clock
+	IDs                   ports.IDGenerator
+	Logger                *slog.Logger
 	// Redact adds operator-specific scrubbing after [DefaultRedact], which
 	// is always applied before persistence; nil adds nothing.
 	Redact func(string) string
@@ -135,6 +153,9 @@ func New(d Deps) (Service, error) {
 	}
 	if d.Holder == "" {
 		d.Holder = "munibot"
+	}
+	if d.SandboxCleanupTimeout <= 0 {
+		d.SandboxCleanupTimeout = time.Minute
 	}
 	if d.TurnTimeout <= 0 {
 		d.TurnTimeout = defaultTurnTimeout

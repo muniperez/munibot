@@ -51,7 +51,14 @@ const (
 	// LabelGit names a writable sandbox's per-sandbox Git metadata, whose
 	// task-branch commits are imported into the mirror on stop.
 	LabelGit = "io.munibot.git"
+	// LabelOwnerKind distinguishes sandboxes that belong to no job. It is
+	// absent on job sandboxes; OwnerKindChat marks a chat turn's sandbox,
+	// attributed to its workspace and chat run only.
+	LabelOwnerKind = "io.munibot.owner-kind"
 )
+
+// OwnerKindChat is the LabelOwnerKind value of a chat turn's sandbox.
+const OwnerKindChat = "chat"
 
 // CredentialHome locates one provider's isolated per-account credential
 // homes. The account home for CredentialRef r is Root/r on the host and is
@@ -375,8 +382,16 @@ func (m *Manager) buildCreate(spec ports.SandboxSpec) (client.ContainerCreateOpt
 	if !digestRef.MatchString(spec.Image) {
 		return zero, fmt.Errorf("sandbox image must be pinned by digest (name@sha256:...): %w", domain.ErrInvalid)
 	}
-	if spec.Owner.WorkspaceID.IsZero() || spec.Owner.JobID.IsZero() {
-		return zero, fmt.Errorf("sandbox owner needs workspace and job IDs: %w", domain.ErrInvalid)
+	// A jobless owner is a chat turn's sandbox: it is
+	// attributed to its chat run and mounts no repository.
+	chat := spec.Owner.JobID.IsZero()
+	switch {
+	case spec.Owner.WorkspaceID.IsZero():
+		return zero, fmt.Errorf("sandbox owner needs a workspace ID: %w", domain.ErrInvalid)
+	case chat && (spec.Owner.RunID.IsZero() || !spec.Owner.SubtaskID.IsZero()):
+		return zero, fmt.Errorf("sandbox owner needs a job ID, or only a run ID for a chat sandbox: %w", domain.ErrInvalid)
+	case chat && spec.WorktreePath != "":
+		return zero, fmt.Errorf("chat sandboxes mount no repository: %w", domain.ErrInvalid)
 	}
 	if spec.Limits.CPUs < 0 || spec.Limits.MemoryMiB < 0 || spec.Limits.PIDs < 0 {
 		return zero, fmt.Errorf("sandbox limits must not be negative: %w", domain.ErrInvalid)
@@ -385,24 +400,32 @@ func (m *Manager) buildCreate(spec ports.SandboxSpec) (client.ContainerCreateOpt
 	if err := validateLimits(limits); err != nil {
 		return zero, err
 	}
-	worktree, err := m.hostDir(spec.WorktreePath, m.res.worktreeRoot)
-	if err != nil {
-		return zero, fmt.Errorf("sandbox worktree: %w", err)
+	var mounts []mount.Mount
+	var linked *linkedGit
+	if !chat {
+		worktree, err := m.hostDir(spec.WorktreePath, m.res.worktreeRoot)
+		if err != nil {
+			return zero, fmt.Errorf("sandbox worktree: %w", err)
+		}
+		mounts = append(mounts, bind(worktree, o.WorkspaceDir, spec.ReadOnly))
+		gitMounts, l, err := m.gitMounts(worktree)
+		if err != nil {
+			return zero, fmt.Errorf("sandbox worktree git metadata: %w", err)
+		}
+		mounts, linked = append(mounts, gitMounts...), l
 	}
-	mounts := []mount.Mount{bind(worktree, o.WorkspaceDir, spec.ReadOnly)}
-	gitMounts, linked, err := m.gitMounts(worktree)
-	if err != nil {
-		return zero, fmt.Errorf("sandbox worktree git metadata: %w", err)
-	}
-	mounts = append(mounts, gitMounts...)
 	name := "munibot-" + newSuffix()
 
 	labels := map[string]string{
 		LabelManaged:   "true",
 		LabelInstance:  o.Instance,
 		LabelWorkspace: spec.Owner.WorkspaceID.String(),
-		LabelJob:       spec.Owner.JobID.String(),
 		LabelNetwork:   string(ports.NetworkNone),
+	}
+	if chat {
+		labels[LabelOwnerKind] = OwnerKindChat
+	} else {
+		labels[LabelJob] = spec.Owner.JobID.String()
 	}
 	if !spec.Owner.SubtaskID.IsZero() {
 		labels[LabelSubtask] = spec.Owner.SubtaskID.String()
@@ -508,6 +531,14 @@ func (m *Manager) buildCreate(spec ports.SandboxSpec) (client.ContainerCreateOpt
 	stopTimeout := 10
 	tmpfsOpts := "rw,nosuid,nodev,size=" + o.TmpfsSize
 	ug := m.res.ids
+	tmpfs := map[string]string{
+		"/tmp":    tmpfsOpts + ",mode=1777",
+		o.HomeDir: fmt.Sprintf("%s,mode=0700,uid=%d,gid=%d", tmpfsOpts, ug.uid, ug.gid),
+	}
+	if chat {
+		// A chat sandbox's working directory is private scratch.
+		tmpfs[o.WorkspaceDir] = fmt.Sprintf("%s,mode=0700,uid=%d,gid=%d", tmpfsOpts, ug.uid, ug.gid)
+	}
 
 	return client.ContainerCreateOptions{
 		Name: name,
@@ -530,13 +561,10 @@ func (m *Manager) buildCreate(spec ports.SandboxSpec) (client.ContainerCreateOpt
 			ReadonlyRootfs: true,
 			IpcMode:        container.IPCModePrivate,
 			Init:           &init,
-			Tmpfs: map[string]string{
-				"/tmp":    tmpfsOpts + ",mode=1777",
-				o.HomeDir: fmt.Sprintf("%s,mode=0700,uid=%d,gid=%d", tmpfsOpts, ug.uid, ug.gid),
-			},
-			DNS:       dns,
-			DNSSearch: dnsSearch,
-			Sysctls:   sysctls,
+			Tmpfs:          tmpfs,
+			DNS:            dns,
+			DNSSearch:      dnsSearch,
+			Sysctls:        sysctls,
 			Resources: container.Resources{
 				NanoCPUs:   int64(math.Round(limits.CPUs * 1e9)),
 				Memory:     memory,
@@ -754,14 +782,23 @@ func within(p, dir string) bool {
 func overlaps(a, b string) bool { return within(a, b) || within(b, a) }
 
 // ownerFromLabels parses the attribution labels, reporting false when they
-// are missing or malformed.
+// are missing or malformed. A chat sandbox's owner has no job ID.
 func ownerFromLabels(labels map[string]string) (ports.ResourceOwner, bool) {
 	var owner ports.ResourceOwner
 	var err error
 	if owner.WorkspaceID, err = domain.ParseID[domain.WorkspaceID](labels[LabelWorkspace]); err != nil {
 		return owner, false
 	}
-	if owner.JobID, err = domain.ParseID[domain.JobID](labels[LabelJob]); err != nil {
+	switch labels[LabelOwnerKind] {
+	case "":
+		if owner.JobID, err = domain.ParseID[domain.JobID](labels[LabelJob]); err != nil {
+			return owner, false
+		}
+	case OwnerKindChat:
+		if labels[LabelJob] != "" || labels[LabelSubtask] != "" || labels[LabelRun] == "" {
+			return owner, false
+		}
+	default:
 		return owner, false
 	}
 	if v := labels[LabelSubtask]; v != "" {

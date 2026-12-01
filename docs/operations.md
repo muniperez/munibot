@@ -25,7 +25,7 @@ Rules that apply everywhere:
 | `sandbox` | `root`, `session_timeout`, `image` | `root` absolute; timeout default `1h`. `image` is the digest-pinned worker image (`name@sha256:...`, built from `deploy/worker-image`); required once any route is configured. |
 | `sandbox.egress` | `network`, `proxy_url`, `allowed_hosts`, `deny_cidrs` | Restricted provider egress for planner, implementer, and reviewer sandboxes; required once any route is configured. See [Sandbox egress](#sandbox-egress). |
 | `policy` | `default` | `none` (default), `plan`, or `plan_and_publish`. |
-| `policy` | `permission_mediation` | Workspace-wide. `sandbox` (default) permits headless CLIs in Docker; `required` only selects transports with verified permission visibility and pause. Independent of plan and publish approvals. Host chat still requires verified mediation and cannot start on a headless route. Set this key in YAML or via `MUNIBOT_POLICY__PERMISSION_MEDIATION`. |
+| `policy` | `permission_mediation` | Workspace-wide. `sandbox` (default) permits headless CLIs in Docker; `required` only selects transports with verified permission visibility and pause. Independent of plan and publish approvals. Under `sandbox`, headless chat turns run in per-turn Docker sandboxes (see [Chat sandboxes](#chat-sandboxes)); under `required`, chat cannot start on a headless route. Set this key in YAML or via `MUNIBOT_POLICY__PERMISSION_MEDIATION`. |
 | `projects[]` | `name`, `repo`, `base_branch`, `allowed_branches`, `policy` | `repo` is `owner/name`. `base_branch` defaults to `main`; `allowed_branches` defaults to the base branch; `policy` overrides `policy.default` for that project. |
 
 ### Provider accounts, attestations, routes
@@ -111,6 +111,12 @@ sandbox:
 - **Logs.** The proxy logs each denial as JSON with the client address, destination `host:port`, and any TLS server name, never paths, queries, or headers. Read them with `docker logs munibot-<instance>-egress-proxy`. If an agent fails to reach a host it needs, add the host to `allowed_hosts` and restart MuniBot.
 - **Docker version.** Requires Docker Engine 25 or newer; tested with Docker Engine 29. MuniBot must run on the Docker host: with egress configured, it refuses to start against a remote Engine (a `DOCKER_HOST` other than a unix socket or local named pipe), because it denies the host's addresses by reading its own interfaces.
 - **Migrating from an earlier setup.** Remove any proxy container you ran yourself. The internal network you created for egress is no longer used and can be removed with `docker network rm`.
+
+### Chat sandboxes
+
+With `policy.permission_mediation: sandbox` (the default), a chat turn on a headless route (Claude, Codex, Grok, Muse) runs in its own Docker sandbox. MuniBot creates the sandbox when the turn starts, then stops and removes it when the turn ends. A chat sandbox uses the same image, limits, and egress as work sandboxes, so it reaches only `allowed_hosts`. It mounts no repository. Its working directory is a private tmpfs at `/workspace`, and it mounts only the selected account's credential home, read-only. Chat sandboxes are labeled `io.munibot.owner-kind=chat` and `io.munibot.run`, with no job label.
+
+The turn's chat run record is written before the sandbox is created. If MuniBot cannot confirm that a chat sandbox was removed, the run stays open and its chat slot stays held. Recovery then stops and removes the sandbox and releases the slot. Recovery also removes chat sandboxes whose run is finished or missing, with no evidence retention. With `required`, headless chat routes are rejected, and only routes with verified permission mediation can serve chat.
 
 ### Sandbox commits
 
