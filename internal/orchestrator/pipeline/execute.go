@@ -136,18 +136,3 @@ func (p *Pipeline) cancel(ctx context.Context, j domain.Job, f domain.Fence) err
 		return p.transition(ctx, fresh, f, domain.JobCancelled, "cancel_requested")
 	})
 }
-
-func (p *Pipeline) reconcilePublication(ctx context.Context, j domain.Job, f domain.Fence) error {
-	if j.Cancellation == nil {
-		return nil
-	}
-	_, err := p.d.Store.Deliveries().GetDelivery(ctx, j.WorkspaceID, j.ID, domain.EffectPushBranch)
-	if errors.Is(err, domain.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("load possible publication effect: %w", err)
-	}
-	_, err = p.d.Phases.Publish(ctx, f)
-	return err
-}

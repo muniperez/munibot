@@ -18,6 +18,7 @@ import (
 
 	"github.com/muniperez/munibot/internal/domain"
 	"github.com/muniperez/munibot/internal/ports"
+	"github.com/muniperez/munibot/internal/sandbox/launchguard"
 	"github.com/muniperez/munibot/internal/workers"
 )
 
@@ -229,6 +230,29 @@ func TestCreateSandboxRequiresInternalEgressNetwork(t *testing.T) {
 	}
 }
 
+func TestSandboxRechecksFenceBeforeCreateAndStart(t *testing.T) {
+	root := realDir(t)
+	spec := ports.SandboxSpec{Owner: testOwner(), Image: testImageRef, WorktreePath: subdir(t, root, "w"), Network: ports.NetworkNone}
+	lost := errors.New("lease taken over")
+	for _, loseAt := range []int{1, 2} {
+		e := &createEngine{}
+		m := newTestManager(t, e, Options{WorktreeRoot: root})
+		checks := 0
+		ctx := launchguard.WithCheck(t.Context(), func(context.Context) error {
+			checks++
+			if checks == loseAt {
+				return lost
+			}
+			return nil
+		})
+		_, err := m.CreateSandbox(ctx, spec)
+		if !errors.Is(err, lost) || checks != loseAt || e.created != (loseAt == 2) ||
+			e.started || e.removed != (loseAt == 2) {
+			t.Fatalf("fence lost at check %d: checks=%d err=%v engine=%+v", loseAt, checks, err, e)
+		}
+	}
+}
+
 func TestNewManagerRejectsUnsafeOptions(t *testing.T) {
 	root := realDir(t)
 	proxy := "http://proxy:3128"
@@ -425,6 +449,7 @@ func (e *listEngine) ContainerInspect(context.Context, string, client.ContainerI
 type createEngine struct {
 	Engine
 	internal, managed, created bool
+	started, removed           bool
 	attachErr, inspectErr      error
 	killErr                    error
 	kills                      int
@@ -440,7 +465,13 @@ func (e *createEngine) ContainerCreate(context.Context, client.ContainerCreateOp
 }
 
 func (e *createEngine) ContainerStart(context.Context, string, client.ContainerStartOptions) (client.ContainerStartResult, error) {
+	e.started = true
 	return client.ContainerStartResult{}, nil
+}
+
+func (e *createEngine) ContainerRemove(context.Context, string, client.ContainerRemoveOptions) (client.ContainerRemoveResult, error) {
+	e.removed = true
+	return client.ContainerRemoveResult{}, nil
 }
 
 func (e *createEngine) ContainerInspect(context.Context, string, client.ContainerInspectOptions) (client.ContainerInspectResult, error) {

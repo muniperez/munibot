@@ -9,6 +9,7 @@ import (
 
 	"github.com/muniperez/munibot/internal/domain"
 	"github.com/muniperez/munibot/internal/ports"
+	"github.com/muniperez/munibot/internal/sandbox/launchguard"
 	"github.com/muniperez/munibot/internal/workers"
 )
 
@@ -46,7 +47,10 @@ func (d *Dispatcher) execute(j *jobRun, a attempt) error {
 		if err := d.authorize(ctx, j, &a, false); err != nil {
 			return err
 		}
-		tree, err := d.Worktrees.CreateWorktree(ctx, ports.WorktreeSpec{
+		treeCtx := launchguard.WithCheck(ctx, func(ctx context.Context) error {
+			return d.authorize(ctx, j, &a, false)
+		})
+		tree, err := d.Worktrees.CreateWorktree(treeCtx, ports.WorktreeSpec{
 			Owner: owner, Repository: a.project.Repository, Branch: a.run.Branch, StartSHA: a.task.ParentSHA,
 		})
 		if err != nil {
@@ -65,7 +69,10 @@ func (d *Dispatcher) execute(j *jobRun, a attempt) error {
 		spec.Owner, spec.WorktreePath, spec.ReadOnly = owner, tree.Path, false
 		spec.Provider, spec.CredentialRef = a.run.Selected.Provider, a.run.Selected.AccountRef
 		sandboxAttempted = true
-		sandbox, err = d.Sandboxes.CreateSandbox(ctx, spec)
+		sandboxCtx := launchguard.WithCheck(ctx, func(ctx context.Context) error {
+			return d.authorize(ctx, j, &a, true)
+		})
+		sandbox, err = d.Sandboxes.CreateSandbox(sandboxCtx, spec)
 		if err != nil {
 			return fmt.Errorf("create task sandbox: %w", err)
 		}

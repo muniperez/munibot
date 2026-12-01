@@ -8,6 +8,7 @@ import (
 
 	"github.com/muniperez/munibot/internal/domain"
 	"github.com/muniperez/munibot/internal/ports"
+	"github.com/muniperez/munibot/internal/sandbox/launchguard"
 )
 
 type leaseContextKey struct{}
@@ -39,7 +40,8 @@ func (p *Pipeline) withLease(ctx context.Context, j domain.Job, kind ports.Wakeu
 		return fmt.Errorf("acquire job lease: %w", err)
 	}
 	guard := leaseGuard{repo: repo, fence: lease.Fence(), ttl: p.o.LeaseTTL}
-	leaseCtx, cancel := context.WithCancelCause(context.WithValue(ctx, leaseContextKey{}, guard))
+	ctx = context.WithValue(ctx, leaseContextKey{}, guard)
+	leaseCtx, cancel := context.WithCancelCause(launchguard.WithCheck(ctx, guard.renew))
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

@@ -13,6 +13,7 @@ import (
 
 	"github.com/muniperez/munibot/internal/domain"
 	"github.com/muniperez/munibot/internal/ports"
+	"github.com/muniperez/munibot/internal/sandbox/launchguard"
 )
 
 func run(t *testing.T, dir string, args ...string) string {
@@ -68,6 +69,23 @@ func spec(f fixture, sha string) ports.WorktreeSpec {
 		Repository: f.repo,
 		Branch:     "munibot/task/j/t",
 		StartSHA:   sha,
+	}
+}
+
+func TestWorktreeRechecksFenceBeforeCheckout(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	sha, err := f.m.FetchBase(ctx, f.repo, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lost := errors.New("lease taken over")
+	guarded := launchguard.WithCheck(ctx, func(context.Context) error { return lost })
+	if _, err := f.m.CreateWorktree(guarded, spec(f, sha)); !errors.Is(err, lost) {
+		t.Fatalf("create = %v, want lost lease", err)
+	}
+	if list, err := f.m.ListWorktrees(ctx); err != nil || len(list) != 0 {
+		t.Fatalf("fenced launch left a checkout: %+v %v", list, err)
 	}
 }
 

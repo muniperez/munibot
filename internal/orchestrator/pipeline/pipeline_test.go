@@ -135,12 +135,16 @@ func (f *fixture) gate(kind domain.GateKind, decision domain.GateDecision) {
 type stages struct {
 	f                     *fixture
 	planErr               error
+	publishErr            error
+	reconcileErr          error
 	planUncertain         bool
 	quota                 quota.Decision
 	beforePlan            func(context.Context)
 	planCalls, fetchCalls int
 	dispatchCalls         int
 	publishCalls          int
+	reconcileCalls        int
+	statusCalls           int
 	allowStop             bool
 }
 
@@ -233,12 +237,50 @@ func (s *stages) Validate(ctx context.Context, f domain.Fence) (domain.Job, erro
 func (s *stages) Publish(ctx context.Context, f domain.Fence) (domain.Job, error) {
 	j := s.f.state(domain.JobPublishing)
 	s.publishCalls++
+	if s.publishErr != nil {
+		return j, s.publishErr
+	}
 	return j, s.f.p.transition(ctx, j, f, domain.JobCompleted, "draft_verified")
 }
 
-func (*stages) SyncIssueStatus(context.Context, domain.Fence) error { return nil }
+func (s *stages) SyncIssueStatus(context.Context, domain.Fence) error {
+	s.statusCalls++
+	return nil
+}
+func (s *stages) ReconcileDeliveries(ctx context.Context, f domain.Fence) (domain.Job, error) {
+	s.reconcileCalls++
+	if g, ok := ctx.Value(leaseContextKey{}).(leaseGuard); !ok || g.fence != f {
+		s.f.t.Fatalf("reconcile handler missing lease for %v", f)
+	}
+	return s.f.job(), s.reconcileErr
+}
 func (s *stages) stop(context.Context, domain.Job, domain.Fence) (bool, error) {
 	return s.allowStop, nil
+}
+
+func TestUncertainPublicationUsesLookupOnlyWakeup(t *testing.T) {
+	f := newFixture(t, domain.PolicySnapshot{Approval: domain.PolicyPlanAndPublish})
+	f.run()
+	f.gate(domain.GatePlan, domain.GateApprove)
+	f.run()
+	f.gate(domain.GatePublish, domain.GateApprove)
+	waiting := domain.Transient(domain.KindUnavailable, "delivery_unconfirmed", "not yet visible", nil)
+	f.fakes.publishErr, f.fakes.reconcileErr = waiting, waiting
+	f.run()
+	j := f.state(domain.JobPublishing)
+	if j.TransientRetries != 0 || f.fakes.publishCalls != 1 {
+		t.Fatalf("uncertain publication charged a job retry: %+v", j)
+	}
+	wakeups := f.store.TakeWakeups()
+	if len(wakeups) != 1 || wakeups[0].Kind != ports.WakeDeliveryReconcile ||
+		wakeups[0].TargetID != j.ID.String() || !wakeups[0].RunAt.After(f.clock.Now()) {
+		t.Fatalf("expected one delayed lookup: %+v", wakeups)
+	}
+	statusCalls := f.fakes.statusCalls
+	err := f.p.Handle(f.ctx, wakeups[0])
+	if !domain.IsRetryable(err) || f.fakes.publishCalls != 1 || f.fakes.reconcileCalls != 1 || f.fakes.statusCalls != statusCalls {
+		t.Fatalf("reconcile should only perform a retryable lookup: error=%v fakes=%+v", err, f.fakes)
+	}
 }
 
 func (s *stages) Decide(context.Context, quota.Request) (quota.Decision, error) {

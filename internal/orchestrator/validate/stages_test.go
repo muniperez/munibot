@@ -239,6 +239,65 @@ func TestReconciliationWillNotReplaceClosedOrNonDraftPR(t *testing.T) {
 	}
 }
 
+func TestUncertainDraftLookupMissDoesNotCreateAnotherDraft(t *testing.T) {
+	for _, responseLost := range []bool{false, true} {
+		name := "known remote ID"
+		if responseLost {
+			name = "lost response"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, domain.PolicyNone)
+			f.integrate(t)
+			f.validate(t)
+			f.remote.loseDraft, f.remote.hideDraft = responseLost, true
+			ctx := t.Context()
+			if _, err := f.Publish(ctx, f.fence); !domain.IsRetryable(err) {
+				t.Fatalf("initial publication = %v, want uncertain", err)
+			}
+			lookups := f.remote.draftLookups
+			for _, attempt := range []func(context.Context, domain.Fence) (domain.Job, error){f.ReconcileDeliveries, f.Publish} {
+				if _, err := attempt(ctx, f.fence); !domain.IsRetryable(err) {
+					t.Fatalf("empty lookup = %v, want retryable", err)
+				}
+			}
+			if f.remote.drafts != 1 || f.remote.draftLookups != lookups+2 || f.remote.comments != 0 {
+				t.Fatalf("retries must only look up the draft: %+v", f.remote)
+			}
+			f.remote.hideDraft = false
+			job, err := f.ReconcileDeliveries(ctx, f.fence)
+			must(t, err)
+			d, err := f.db.Deliveries().GetDelivery(ctx, job.WorkspaceID, job.ID, domain.EffectDraftPR)
+			must(t, err)
+			if job.State != domain.JobCompleted || d.Status != domain.DeliveryConfirmed || d.Number != 9 || f.remote.drafts != 1 {
+				t.Fatalf("existing PR not adopted: state=%s delivery=%+v creates=%d", job.State, d, f.remote.drafts)
+			}
+		})
+	}
+}
+
+func TestUncertainCommentWithoutVisibleMarkerIsNeverReposted(t *testing.T) {
+	f := newFixture(t, domain.PolicyNone)
+	ctx := t.Context()
+	f.remote.loseComment, f.remote.hideComment = true, true
+	if err := f.SyncIssueStatus(ctx, f.fence); !errors.Is(err, errLost) {
+		t.Fatalf("initial comment = %v, want lost response", err)
+	}
+	if _, err := f.ReconcileDeliveries(ctx, f.fence); !domain.IsRetryable(err) {
+		t.Fatalf("reconcile = %v, want retryable", err)
+	}
+	if err := f.SyncIssueStatus(ctx, f.fence); !domain.IsRetryable(err) {
+		t.Fatalf("status sync = %v, want retryable", err)
+	}
+	f.remote.hideComment = false
+	_, err := f.ReconcileDeliveries(ctx, f.fence)
+	must(t, err)
+	d, err := f.db.Deliveries().GetDelivery(ctx, f.job.WorkspaceID, f.job.ID, domain.EffectIssueComment)
+	must(t, err)
+	if d.Status != domain.DeliveryConfirmed || d.RemoteID != "8" || f.remote.comments != 1 || f.remote.commentUpdates != 0 {
+		t.Fatalf("comment not adopted by lookup: %+v, remote %+v", d, f.remote)
+	}
+}
+
 func TestValidationCorrectionBudgetAndInfrastructure(t *testing.T) {
 	f := newFixture(t, domain.PolicyPlan)
 	f.integrate(t)
@@ -326,7 +385,9 @@ type fakeDelivery struct {
 	sha                                      string
 	pr                                       ports.PullRequest
 	pushes, drafts, comments, commentUpdates int
+	draftLookups                             int
 	losePush, loseDraft, loseComment         bool
+	hideDraft, hideComment                   bool
 	draftBody, commentBody                   string
 }
 
@@ -341,7 +402,8 @@ func (g *fakeDelivery) PushBranch(_ context.Context, req ports.PushRequest) erro
 	return nil
 }
 func (g *fakeDelivery) FindPullRequests(context.Context, domain.Repository, string, string, string) ([]ports.PullRequest, error) {
-	if g.drafts == 0 {
+	g.draftLookups++
+	if g.drafts == 0 || g.hideDraft {
 		return nil, nil
 	}
 	return []ports.PullRequest{g.pr}, nil
@@ -356,7 +418,7 @@ func (g *fakeDelivery) CreateDraftPullRequest(_ context.Context, r ports.DraftPR
 	return g.pr, nil
 }
 func (g *fakeDelivery) FindIssueComments(context.Context, domain.Repository, int, string) ([]ports.IssueComment, error) {
-	if g.comments == 0 {
+	if g.comments == 0 || g.hideComment {
 		return nil, nil
 	}
 	return []ports.IssueComment{{ID: 8}}, nil
