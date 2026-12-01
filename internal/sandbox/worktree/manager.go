@@ -10,11 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -37,6 +39,9 @@ type Config struct {
 	// Token returns an installation token for the repository, or "" for
 	// anonymous access. It may be nil.
 	Token func(ctx context.Context, repo domain.Repository) (string, error)
+	// AllowLocalRemotes permits file paths and file:// remotes. Intended for
+	// tests; production remotes must be https.
+	AllowLocalRemotes bool
 	// GitPath is the git executable; defaults to "git".
 	GitPath string
 	Logger  *slog.Logger
@@ -47,7 +52,7 @@ type Manager struct {
 	cfg   Config
 	log   *slog.Logger
 	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	locks map[int64]*sync.Mutex
 }
 
 var _ ports.WorktreeManager = (*Manager)(nil)
@@ -74,7 +79,7 @@ func New(cfg Config) (*Manager, error) {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Manager{cfg: cfg, log: log, locks: map[string]*sync.Mutex{}}, nil
+	return &Manager{cfg: cfg, log: log, locks: map[int64]*sync.Mutex{}}, nil
 }
 
 // record is the persisted attribution of a worktree.
@@ -84,6 +89,9 @@ type record struct {
 	Repository  domain.Repository `json:"repository"`
 	StartSHA    string            `json:"start_sha"`
 	PreservedAs string            `json:"preserved_patch_sha256,omitempty"`
+	// Creating is set before `git worktree add` and cleared once it succeeds,
+	// so a crash in between leaves an attributed record to reconcile.
+	Creating bool `json:"creating,omitempty"`
 }
 
 type recordWorktree struct {
@@ -98,7 +106,7 @@ type recordWorktree struct {
 func (m *Manager) repoLock(repo domain.Repository) *sync.Mutex {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	k := repo.FullName()
+	k := repo.ID
 	l, ok := m.locks[k]
 	if !ok {
 		l = &sync.Mutex{}
@@ -108,6 +116,11 @@ func (m *Manager) repoLock(repo domain.Repository) *sync.Mutex {
 }
 
 func validateRepo(repo domain.Repository) error {
+	// The numeric ID keys mirrors and locks: names are case-insensitive on
+	// GitHub and change on rename, so they must not select filesystem paths.
+	if repo.ID <= 0 {
+		return domain.Permanent(domain.KindInvalid, "repository", "repository ID is required", nil)
+	}
 	for _, p := range []string{repo.Owner, repo.Name} {
 		if !namePattern.MatchString(p) || p == "." || p == ".." {
 			return domain.Permanent(domain.KindInvalid, "repository", "invalid repository owner or name", nil)
@@ -117,7 +130,7 @@ func validateRepo(repo domain.Repository) error {
 }
 
 func (m *Manager) mirrorPath(repo domain.Repository) string {
-	return filepath.Join(m.cfg.Root, "mirrors", repo.Owner, repo.Name+".git")
+	return filepath.Join(m.cfg.Root, "mirrors", strconv.FormatInt(repo.ID, 10)+".git")
 }
 
 // FetchBase updates the mirror and resolves ref to a commit SHA.
@@ -152,9 +165,13 @@ func (m *Manager) FetchBase(ctx context.Context, repo domain.Repository, ref str
 			return "", err
 		}
 	}
+	remote := m.cfg.RemoteURL(repo)
+	if err := m.validateRemote(remote); err != nil {
+		return "", err
+	}
 	fetchArgs := []string{
-		"fetch", "--quiet", "--prune", "--tags", "--force", m.cfg.RemoteURL(repo),
-		"+refs/heads/*:refs/remotes/origin/*",
+		"fetch", "--quiet", "--prune", "--tags", "--force", "--no-recurse-submodules", "--",
+		remote, "+refs/heads/*:refs/remotes/origin/*",
 	}
 	if _, err := m.git(ctx, mirror, authEnv(token), fetchArgs...); err != nil {
 		return "", redactErr(err, token)
@@ -190,13 +207,21 @@ func (m *Manager) CreateWorktree(ctx context.Context, spec ports.WorktreeSpec) (
 	path := filepath.Join(m.cfg.Root, "worktrees", id)
 	mirror := m.mirrorPath(spec.Repository)
 
-	if rec, err := m.readRecord(id); err == nil {
+	rec, err := m.readRecord(id)
+	switch {
+	case err == nil && !rec.Creating:
 		if _, serr := os.Stat(path); serr == nil {
 			return m.toWorktree(ctx, rec)
 		}
 		// Record without checkout: drop stale admin state and recreate.
 		_, _ = m.git(ctx, mirror, nil, "worktree", "prune")
-	} else if !errors.Is(err, os.ErrNotExist) {
+	case err == nil:
+		// An earlier attempt crashed mid-create. Nothing can have used the
+		// checkout yet, and the path is attributed, so discard it.
+		if err := m.discardCheckout(ctx, mirror, path); err != nil {
+			return ports.Worktree{}, err
+		}
+	case !errors.Is(err, os.ErrNotExist):
 		return ports.Worktree{}, err
 	}
 	if _, err := os.Stat(path); err == nil {
@@ -212,34 +237,41 @@ func (m *Manager) CreateWorktree(ctx context.Context, spec ports.WorktreeSpec) (
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return ports.Worktree{}, fmt.Errorf("create worktrees dir: %w", err)
 	}
-	args := []string{"worktree", "add", "--quiet", "-b", branch, path, sha}
-	if _, err := m.revParse(ctx, mirror, "refs/heads/"+branch); err == nil {
-		// Branch survives from an earlier attempt; resume from its durable state.
-		args = []string{"worktree", "add", "--quiet", path, branch}
-	}
-	if _, err := m.git(ctx, mirror, nil, args...); err != nil {
-		return ports.Worktree{}, domain.Permanent(domain.KindConflict, "worktree_add", "git worktree add failed", err)
-	}
-	rec := record{
+	rec = record{
 		ID: id, Repository: spec.Repository, StartSHA: sha,
 		Worktree: recordWorktree{
 			WorkspaceID: spec.Owner.WorkspaceID.String(), JobID: spec.Owner.JobID.String(),
 			SubtaskID: spec.Owner.SubtaskID.String(), RunID: spec.Owner.RunID.String(),
 			Path: path, Branch: branch,
 		},
+		Creating: true,
 	}
 	if err := m.writeRecord(rec); err != nil {
-		_, _ = m.git(ctx, mirror, nil, "worktree", "remove", "--force", path)
 		return ports.Worktree{}, err
 	}
-	m.log.Info("worktree created", "repo", spec.Repository.FullName(), "branch", branch, "path", path)
+	args := []string{"worktree", "add", "--quiet", "-b", branch, path, sha}
+	if _, err := m.revParse(ctx, mirror, "refs/heads/"+branch); err == nil {
+		// Branch survives from an earlier attempt; resume from its durable state.
+		args = []string{"worktree", "add", "--quiet", path, branch}
+	}
+	if _, err := m.git(ctx, mirror, nil, args...); err != nil {
+		_ = m.discardCheckout(ctx, mirror, path)
+		_ = os.Remove(m.recordPath(id))
+		return ports.Worktree{}, domain.Permanent(domain.KindConflict, "worktree_add", "git worktree add failed", err)
+	}
+	rec.Creating = false
+	if err := m.writeRecord(rec); err != nil {
+		return ports.Worktree{}, err
+	}
+	m.log.Info("worktree created", "repo_id", spec.Repository.ID, "branch", branch, "path", path)
 	return m.toWorktree(ctx, rec)
 }
 
-// PreserveChanges saves uncommitted and untracked changes of the worktree at
-// path as a patch under Root/preserved and records it so a later
-// RemoveWorktree without force succeeds. It returns the patch path, or ""
-// when the worktree is clean. The worktree's index is not modified.
+// PreserveChanges saves the worktree's staged changes and its unstaged and
+// untracked changes as separate patches (staged.patch, unstaged.patch) under
+// Root/preserved/<id> and records them so a later RemoveWorktree without
+// force succeeds. It returns that directory, or "" when the worktree is
+// clean. The worktree's own index and files are not modified.
 func (m *Manager) PreserveChanges(ctx context.Context, path string) (string, error) {
 	rec, err := m.recordForPath(path)
 	if err != nil {
@@ -249,26 +281,27 @@ func (m *Manager) PreserveChanges(ctx context.Context, path string) (string, err
 	l.Lock()
 	defer l.Unlock()
 
-	patch, err := m.snapshotPatch(ctx, rec)
+	snap, err := m.snapshot(ctx, rec)
 	if err != nil {
 		return "", err
 	}
-	if len(patch) == 0 {
+	if snap.empty() {
 		return "", nil
 	}
 	dir := filepath.Join(m.cfg.Root, "preserved", rec.ID)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return "", fmt.Errorf("create preserved dir: %w", err)
 	}
-	out := filepath.Join(dir, "changes.patch")
-	if err := os.WriteFile(out, patch, 0o600); err != nil {
-		return "", fmt.Errorf("write patch: %w", err)
+	for name, b := range map[string][]byte{"staged.patch": snap.staged, "unstaged.patch": snap.unstaged} {
+		if err := os.WriteFile(filepath.Join(dir, name), b, 0o600); err != nil {
+			return "", fmt.Errorf("write %s: %w", name, err)
+		}
 	}
-	rec.PreservedAs = hashHex(patch)
+	rec.PreservedAs = snap.hash()
 	if err := m.writeRecord(rec); err != nil {
 		return "", err
 	}
-	return out, nil
+	return dir, nil
 }
 
 // RemoveWorktree removes an attributed worktree. It refuses with
@@ -285,11 +318,11 @@ func (m *Manager) RemoveWorktree(ctx context.Context, path string, force bool) e
 
 	mirror := m.mirrorPath(rec.Repository)
 	if _, serr := os.Stat(rec.Worktree.Path); serr == nil && !force {
-		patch, err := m.snapshotPatch(ctx, rec)
+		snap, err := m.snapshot(ctx, rec)
 		if err != nil {
 			return err
 		}
-		if len(patch) > 0 && hashHex(patch) != rec.PreservedAs {
+		if !snap.empty() && snap.hash() != rec.PreservedAs {
 			return domain.Permanent(domain.KindFailedPrecondition, "unpreserved_changes",
 				"worktree has unpreserved changes", nil)
 		}
@@ -404,45 +437,119 @@ func (m *Manager) revParse(ctx context.Context, dir, rev string) (string, error)
 	return strings.TrimSpace(out), nil
 }
 
-// snapshotPatch renders all changes relative to HEAD, including untracked
-// files, using a throwaway index so the worktree is left untouched.
-func (m *Manager) snapshotPatch(ctx context.Context, rec record) ([]byte, error) {
-	if _, err := os.Stat(rec.Worktree.Path); err != nil {
-		return nil, nil
+type snapshot struct{ staged, unstaged []byte }
+
+func (s snapshot) empty() bool { return len(s.staged) == 0 && len(s.unstaged) == 0 }
+
+func (s snapshot) hash() string {
+	return hashHex(append(append(append([]byte{}, s.staged...), 0), s.unstaged...))
+}
+
+// snapshot renders staged changes (HEAD to index) and unstaged plus untracked
+// changes (index to working tree) as separate patches. It works on a copy of
+// the index so the worktree is left untouched.
+func (m *Manager) snapshot(ctx context.Context, rec record) (snapshot, error) {
+	wt := rec.Worktree.Path
+	if _, err := os.Stat(wt); err != nil {
+		return snapshot{}, nil
 	}
-	dir, err := os.MkdirTemp(filepath.Join(m.cfg.Root), ".snapshot-*")
+	dir, err := os.MkdirTemp(m.cfg.Root, ".snapshot-*")
 	if err != nil {
-		return nil, fmt.Errorf("create snapshot dir: %w", err)
+		return snapshot{}, fmt.Errorf("create snapshot dir: %w", err)
 	}
 	defer os.RemoveAll(dir)
-	env := []string{"GIT_INDEX_FILE=" + filepath.Join(dir, "index")}
-	wt := rec.Worktree.Path
-	if _, err := m.git(ctx, wt, env, "read-tree", "HEAD"); err != nil {
-		return nil, err
+
+	idx, err := m.git(ctx, wt, nil, "rev-parse", "--path-format=absolute", "--git-path", "index")
+	if err != nil {
+		return snapshot{}, err
+	}
+	data, err := os.ReadFile(strings.TrimSpace(idx))
+	if err != nil {
+		return snapshot{}, fmt.Errorf("read worktree index: %w", err)
+	}
+	tmpIdx := filepath.Join(dir, "index")
+	if err := os.WriteFile(tmpIdx, data, 0o600); err != nil {
+		return snapshot{}, fmt.Errorf("copy index: %w", err)
+	}
+	env := []string{"GIT_INDEX_FILE=" + tmpIdx}
+	diff := []string{"diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv"}
+
+	indexTree, err := m.git(ctx, wt, env, "write-tree")
+	if err != nil {
+		return snapshot{}, err
+	}
+	indexTree = strings.TrimSpace(indexTree)
+	staged, err := m.git(ctx, wt, env, append(diff, "HEAD", indexTree)...)
+	if err != nil {
+		return snapshot{}, err
 	}
 	if _, err := m.git(ctx, wt, env, "add", "-A", "--", "."); err != nil {
-		return nil, err
+		return snapshot{}, err
 	}
-	out, err := m.git(ctx, wt, env, "diff", "--cached", "--binary", "--no-color", "HEAD")
+	fullTree, err := m.git(ctx, wt, env, "write-tree")
 	if err != nil {
-		return nil, err
+		return snapshot{}, err
 	}
-	return []byte(out), nil
+	unstaged, err := m.git(ctx, wt, env, append(diff, indexTree, strings.TrimSpace(fullTree))...)
+	if err != nil {
+		return snapshot{}, err
+	}
+	return snapshot{staged: []byte(staged), unstaged: []byte(unstaged)}, nil
+}
+
+// discardCheckout removes an attributed checkout that never became usable.
+func (m *Manager) discardCheckout(ctx context.Context, mirror, path string) error {
+	if _, err := os.Lstat(path); err == nil {
+		_, _ = m.git(ctx, mirror, nil, "worktree", "remove", "--force", path)
+		if err := os.RemoveAll(path); err != nil {
+			return fmt.Errorf("discard incomplete worktree: %w", err)
+		}
+	}
+	_, _ = m.git(ctx, mirror, nil, "worktree", "prune")
+	return nil
+}
+
+func (m *Manager) validateRemote(remote string) error {
+	bad := func() error {
+		return domain.Permanent(domain.KindInvalid, "remote", "remote URL must be an https URL without credentials", nil)
+	}
+	if remote == "" || strings.HasPrefix(remote, "-") || strings.ContainsAny(remote, "\x00\n\r") {
+		return bad()
+	}
+	if m.cfg.AllowLocalRemotes && filepath.IsAbs(remote) {
+		return nil
+	}
+	u, err := url.Parse(remote)
+	if err != nil || u.Host == "" || u.User != nil {
+		return bad()
+	}
+	if u.Scheme == "https" || (m.cfg.AllowLocalRemotes && u.Scheme == "file") {
+		return nil
+	}
+	return bad()
+}
+
+func parseOptionalID[T domain.AnyID](s string) (T, error) {
+	var zero T
+	if s == "" {
+		return zero, nil
+	}
+	return domain.ParseID[T](s)
 }
 
 func (m *Manager) toWorktree(ctx context.Context, rec record) (ports.Worktree, error) {
 	owner := ports.ResourceOwner{}
 	var err error
-	if owner.WorkspaceID, err = domain.ParseID[domain.WorkspaceID](rec.Worktree.WorkspaceID); err != nil {
+	if owner.WorkspaceID, err = parseOptionalID[domain.WorkspaceID](rec.Worktree.WorkspaceID); err != nil {
 		return ports.Worktree{}, fmt.Errorf("worktree record %s: %w", rec.ID, err)
 	}
-	if owner.JobID, err = domain.ParseID[domain.JobID](rec.Worktree.JobID); err != nil {
+	if owner.JobID, err = parseOptionalID[domain.JobID](rec.Worktree.JobID); err != nil {
 		return ports.Worktree{}, fmt.Errorf("worktree record %s: %w", rec.ID, err)
 	}
-	if owner.SubtaskID, err = domain.ParseID[domain.SubtaskID](rec.Worktree.SubtaskID); err != nil {
+	if owner.SubtaskID, err = parseOptionalID[domain.SubtaskID](rec.Worktree.SubtaskID); err != nil {
 		return ports.Worktree{}, fmt.Errorf("worktree record %s: %w", rec.ID, err)
 	}
-	if owner.RunID, err = domain.ParseID[domain.RunID](rec.Worktree.RunID); err != nil {
+	if owner.RunID, err = parseOptionalID[domain.RunID](rec.Worktree.RunID); err != nil {
 		return ports.Worktree{}, fmt.Errorf("worktree record %s: %w", rec.ID, err)
 	}
 	head := rec.StartSHA
@@ -505,7 +612,7 @@ func (m *Manager) writeRecord(rec record) error {
 
 func worktreeID(o ports.ResourceOwner, repo domain.Repository, branch string) string {
 	h := sha256.New()
-	for _, p := range []string{o.WorkspaceID.String(), o.JobID.String(), o.SubtaskID.String(), o.RunID.String(), repo.FullName(), branch} {
+	for _, p := range []string{o.WorkspaceID.String(), o.JobID.String(), o.SubtaskID.String(), o.RunID.String(), strconv.FormatInt(repo.ID, 10), branch} {
 		h.Write([]byte(p))
 		h.Write([]byte{0})
 	}
@@ -542,10 +649,42 @@ func (e *gitError) Error() string {
 }
 func (e *gitError) Unwrap() error { return e.err }
 
+// passEnv lists the only inherited variables. Everything else, notably
+// GIT_* (GIT_TRACE*, GIT_CONFIG_*, GIT_EXEC_PATH, ...), is dropped so
+// ambient configuration cannot leak credentials or run host code.
+var passEnv = []string{
+	"PATH", "TMPDIR", "SYSTEMROOT", "SYSTEMDRIVE",
+	"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy",
+	"NO_PROXY", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR",
+}
+
+func (m *Manager) gitEnv() []string {
+	env := []string{
+		"HOME=" + m.cfg.Root, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull,
+		"GIT_ATTR_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C",
+	}
+	for _, k := range passEnv {
+		if v, ok := os.LookupEnv(k); ok {
+			env = append(env, k+"="+v)
+		}
+	}
+	return env
+}
+
 func (m *Manager) git(ctx context.Context, dir string, env []string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, m.cfg.GitPath, args...)
+	// Hooks, fsmonitor, repo attribute files, credential helpers and every
+	// transport except https (and file in tests) are disabled.
+	hardening := []string{
+		"-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false",
+		"-c", "core.attributesFile=" + os.DevNull, "-c", "credential.helper=",
+		"-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
+	}
+	if m.cfg.AllowLocalRemotes {
+		hardening = append(hardening, "-c", "protocol.file.allow=always")
+	}
+	cmd := exec.CommandContext(ctx, m.cfg.GitPath, append(hardening, args...)...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "LC_ALL=C")
+	cmd.Env = m.gitEnv()
 	if strings.HasSuffix(dir, ".git") {
 		// Explicit GIT_DIR keeps bare mirrors usable when safe.bareRepository=explicit.
 		cmd.Env = append(cmd.Env, "GIT_DIR="+dir)

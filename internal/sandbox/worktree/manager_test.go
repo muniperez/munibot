@@ -45,10 +45,11 @@ func newFixture(t *testing.T) fixture {
 	}
 	run(t, origin, "add", ".")
 	run(t, origin, "commit", "-q", "-m", "init")
-	repo := domain.Repository{Owner: "acme", Name: "widgets"}
+	repo := domain.Repository{ID: 42, Owner: "acme", Name: "widgets"}
 	m, err := New(Config{
-		Root:      t.TempDir(),
-		RemoteURL: func(domain.Repository) string { return origin },
+		Root:              t.TempDir(),
+		AllowLocalRemotes: true,
+		RemoteURL:         func(domain.Repository) string { return origin },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -110,12 +111,24 @@ func TestFetchAndWorktreeLifecycle(t *testing.T) {
 	if err := f.m.RemoveWorktree(ctx, wt.Path, false); !errors.Is(err, domain.ErrFailedPrecondition) {
 		t.Fatalf("dirty remove err = %v, want failed precondition", err)
 	}
-	patch, err := f.m.PreserveChanges(ctx, wt.Path)
-	if err != nil || patch == "" {
-		t.Fatalf("PreserveChanges = %q, %v", patch, err)
+	run(t, wt.Path, "add", "a.txt")
+	if err := os.WriteFile(filepath.Join(wt.Path, "a.txt"), []byte("three\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	if b, _ := os.ReadFile(patch); !strings.Contains(string(b), "new.txt") || !strings.Contains(string(b), "+two") {
-		t.Fatalf("patch missing changes:\n%s", b)
+	dir, err := f.m.PreserveChanges(ctx, wt.Path)
+	if err != nil || dir == "" {
+		t.Fatalf("PreserveChanges = %q, %v", dir, err)
+	}
+	staged, _ := os.ReadFile(filepath.Join(dir, "staged.patch"))
+	unstaged, _ := os.ReadFile(filepath.Join(dir, "unstaged.patch"))
+	if !strings.Contains(string(staged), "+two") || strings.Contains(string(staged), "new.txt") {
+		t.Fatalf("staged patch wrong:\n%s", staged)
+	}
+	if !strings.Contains(string(unstaged), "+three") || !strings.Contains(string(unstaged), "new.txt") {
+		t.Fatalf("unstaged patch wrong:\n%s", unstaged)
+	}
+	if got := run(t, wt.Path, "diff", "--cached", "--name-only"); got != "a.txt" {
+		t.Fatalf("index was modified: %q", got)
 	}
 	// Further edits after preservation are unpreserved again.
 	if err := os.WriteFile(filepath.Join(wt.Path, "late.txt"), []byte("x"), 0o644); err != nil {
@@ -206,7 +219,7 @@ func TestTokenNotInArgsOrConfig(t *testing.T) {
 func TestInvalidInputs(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t)
-	if _, err := f.m.FetchBase(ctx, domain.Repository{Owner: "..", Name: "x"}, "main"); !errors.Is(err, domain.ErrInvalid) {
+	if _, err := f.m.FetchBase(ctx, domain.Repository{ID: 1, Owner: "..", Name: "x"}, "main"); !errors.Is(err, domain.ErrInvalid) {
 		t.Fatalf("bad repo err = %v", err)
 	}
 	sha, _ := f.m.FetchBase(ctx, f.repo, "main")
@@ -214,5 +227,119 @@ func TestInvalidInputs(t *testing.T) {
 	s.Branch = "feature/x"
 	if _, err := f.m.CreateWorktree(ctx, s); !errors.Is(err, domain.ErrInvalid) {
 		t.Fatalf("bad branch err = %v", err)
+	}
+}
+
+func TestRemoteValidation(t *testing.T) {
+	m, err := New(Config{Root: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := domain.Repository{ID: 7, Owner: "acme", Name: "w"}
+	for _, u := range []string{"--upload-pack=touch x", "http://example.com/a.git", "ssh://example.com/a.git",
+		"https://user:pw@example.com/a.git", "/local/path", "file:///tmp/x"} {
+		m.cfg.RemoteURL = func(domain.Repository) string { return u }
+		if _, err := m.FetchBase(context.Background(), repo, "main"); !errors.Is(err, domain.ErrInvalid) {
+			t.Errorf("remote %q err = %v, want invalid", u, err)
+		}
+	}
+}
+
+func TestMirrorKeyedByRepositoryID(t *testing.T) {
+	f := newFixture(t)
+	other := f.repo
+	other.Owner, other.Name = "ACME", "Widgets"
+	if f.m.mirrorPath(f.repo) != f.m.mirrorPath(other) || f.m.repoLock(f.repo) != f.m.repoLock(other) {
+		t.Fatal("case variants must share mirror and lock")
+	}
+	other.ID = 43
+	if f.m.mirrorPath(f.repo) == f.m.mirrorPath(other) {
+		t.Fatal("distinct IDs must not share a mirror")
+	}
+}
+
+func TestHooksDoNotRunAndAmbientConfigIgnored(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	marker := filepath.Join(t.TempDir(), "ran")
+	hooks := t.TempDir()
+	hook := "#!/bin/sh\ntouch " + marker + "\n"
+	if err := os.WriteFile(filepath.Join(hooks, "post-checkout"), []byte(hook), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	global := filepath.Join(t.TempDir(), "gitconfig")
+	if err := os.WriteFile(global, []byte("[core]\n\thooksPath = "+hooks+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", global)
+	t.Setenv("GIT_TRACE", "1")
+	sha, err := f.m.FetchBase(ctx, f.repo, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.CreateWorktree(ctx, spec(f, sha)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("host hook executed")
+	}
+	for _, kv := range f.m.gitEnv() {
+		if strings.HasPrefix(kv, "GIT_TRACE") || strings.Contains(kv, global) {
+			t.Fatalf("ambient env leaked: %s", kv)
+		}
+	}
+}
+
+func TestCreateRecoversFromCrashAfterIntent(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	sha, err := f.m.FetchBase(ctx, f.repo, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := spec(f, sha)
+	// Simulate: intent persisted, checkout added, crash before completing the record.
+	if _, err := f.m.CreateWorktree(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	id := worktreeID(s.Owner, s.Repository, s.Branch)
+	rec, err := f.m.readRecord(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Creating = true
+	if err := f.m.writeRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+	list, err := f.m.ListWorktrees(ctx)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("pending checkout must be listed: %+v %v", list, err)
+	}
+	wt, err := f.m.CreateWorktree(ctx, s)
+	if err != nil || wt.HeadSHA != sha {
+		t.Fatalf("retry = %+v, %v", wt, err)
+	}
+	if rec, _ := f.m.readRecord(id); rec.Creating {
+		t.Fatal("record still pending after retry")
+	}
+	if got := run(t, wt.Path, "rev-parse", "--abbrev-ref", "HEAD"); got != s.Branch {
+		t.Fatalf("HEAD = %q", got)
+	}
+}
+
+func TestOptionalOwnerIDs(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	sha, _ := f.m.FetchBase(ctx, f.repo, "main")
+	s := spec(f, sha)
+	s.Owner.SubtaskID, s.Owner.RunID = domain.SubtaskID{}, domain.RunID{}
+	s.Branch = "munibot/job/j"
+	wt, err := f.m.CreateWorktree(ctx, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := f.m.ListWorktrees(ctx)
+	if err != nil || len(list) != 1 || list[0].Owner != s.Owner || list[0].Path != wt.Path {
+		t.Fatalf("list = %+v, %v", list, err)
 	}
 }
