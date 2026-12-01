@@ -1,0 +1,12 @@
+{
+  "name": "munibot-worker-clis",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Pinned provider CLIs for the worker image. Keep in sync with versions.env.",
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.333",
+    "@github/copilot": "1.0.117",
+    "@google/gemini-cli": "0.71.1",
+    "@openai/codex": "0.172.0"
+  }
+}
