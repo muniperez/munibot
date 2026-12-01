@@ -116,12 +116,12 @@ sandbox:
   # Digest-pinned worker image (deploy/worker-image); required with routes.
   image: ghcr.io/example-org/munibot-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000
   # Restricted egress for planner, implementer and reviewer sandboxes; required
-  # with routes. The network is created with `docker network create --internal`
-  # and its only route out is your proxy. MuniBot enforces
-  # allowed_hosts: it runs the proxy and configures it to allow only these
-  # hosts. Checks get no network.
+  # with routes. MuniBot creates a per-sandbox internal network named with the
+  # `network` prefix and runs the egress proxy that enforces allowed_hosts.
+  # Checks get no network.
   egress:
     network: munibot-egress
+    # Host name (becomes the proxy's alias on each sandbox network) and port.
     proxy_url: http://munibot-egress-proxy:3128
     allowed_hosts: [api.anthropic.com, api.openai.com, chatgpt.com]
     # deny_cidrs: extra IPv4/IPv6 prefixes the proxy refuses, for internal
