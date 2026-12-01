@@ -30,6 +30,8 @@ const (
 	// chatPendingTTL is how long a posted message waits for its stream.
 	chatPendingTTL = 2 * time.Minute
 	chatPendingMax = 256
+	// chatWriteTimeout bounds each SSE write.
+	chatWriteTimeout = 10 * time.Second
 )
 
 // ChatScope identifies whose conversation is read. The console is one
@@ -205,32 +207,50 @@ func (m *ChatModule) stream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rc := http.NewResponseController(w)
-	_ = rc.SetWriteDeadline(time.Time{})
 	_ = rc.SetReadDeadline(time.Time{})
+	// Each write gets a fresh deadline so a stalled client cannot hold the
+	// stream (and the Reply call) open forever.
+	write := func(event, data string) error {
+		_ = rc.SetWriteDeadline(time.Now().Add(chatWriteTimeout))
+		if err := writeSSE(w, event, data); err != nil {
+			return err
+		}
+		return rc.Flush()
+	}
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("X-Accel-Buffering", "no")
+	_ = rc.SetWriteDeadline(time.Now().Add(chatWriteTimeout))
 	w.WriteHeader(http.StatusOK)
-	_ = rc.Flush()
+	if err := rc.Flush(); err != nil {
+		return
+	}
 
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
 	req := ChatRequest{
 		WorkspaceID: scope.WorkspaceID,
 		UserID:      scope.UserID,
 		Source:      domain.SourceRef{Source: domain.SourceConsole, Key: fmt.Sprintf("user:%v", scope.UserID), EventID: newEventID()},
 		Text:        text,
 	}
-	err := m.svc.Reply(r.Context(), req, func(delta string) error {
-		if err := writeSSE(w, "delta", escapeChunk(delta)); err != nil {
+	err := m.svc.Reply(ctx, req, func(delta string) error {
+		if err := write("delta", escapeChunk(delta)); err != nil {
+			cancel()
 			return err
 		}
-		return rc.Flush()
+		return nil
 	})
-	if err != nil && r.Context().Err() == nil {
+	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		m.log.Error("console chat reply failed", slog.String("error_code", domain.CodeOf(err)), slog.Any("error", err))
-		_ = writeSSE(w, "delta", "<em class=\"error\">The manager could not answer. Try again.</em>")
+		if write("delta", "<em class=\"error\">The manager could not answer. Try again.</em>") != nil {
+			return
+		}
 	}
-	_ = writeSSE(w, "done", "done")
-	_ = rc.Flush()
+	_ = write("done", "done")
 }
 
 func newEventID() string {

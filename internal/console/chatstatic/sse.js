@@ -205,6 +205,17 @@ This extension adds support for Server Sent Events to htmx.  See /www/extensions
         return
       }
 
+      // MUNIBOT PATCH: one-shot streams (sse-once) never reconnect. Close
+      // the source and show the sse-once attribute text as the notice.
+      if (elt.hasAttribute('sse-once')) {
+        source.close()
+        var notice = document.createElement('em')
+        notice.className = 'error'
+        notice.textContent = elt.getAttribute('sse-once') || 'reply interrupted'
+        elt.appendChild(notice)
+        return
+      }
+
       // Otherwise, try to reconnect the EventSource
       if (source.readyState === EventSource.CLOSED) {
         retryCount = retryCount || 0

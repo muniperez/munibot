@@ -209,3 +209,32 @@ func TestChatRejectsBadInput(t *testing.T) {
 		}
 	}
 }
+
+type chatFailWriter struct{ *httptest.ResponseRecorder }
+
+func (chatFailWriter) Write([]byte) (int, error) { return 0, http.ErrHandlerTimeout }
+
+type chatCtxFake struct{ chatFake }
+
+func (f *chatCtxFake) Reply(ctx context.Context, _ ChatRequest, emit func(string) error) error {
+	if err := emit("x"); err == nil {
+		return nil
+	}
+	<-ctx.Done()
+	f.reqs = append(f.reqs, ChatRequest{})
+	return ctx.Err()
+}
+
+func TestChatWriteFailureCancelsReply(t *testing.T) {
+	e := newChatEnv(t, true)
+	fake := &chatCtxFake{}
+	m := NewChatModule(fake, nil)
+	id, _ := m.park(ChatScope{WorkspaceID: e.ws, UserID: e.user.ID}, "hi")
+	req := httptest.NewRequest("GET", "/chat/stream/"+id, nil)
+	req.SetPathValue("id", id)
+	req = req.WithContext(context.WithValue(req.Context(), sessionKey{}, Session{User: e.user, WorkspaceID: e.ws}))
+	m.stream(chatFailWriter{httptest.NewRecorder()}, req)
+	if len(fake.reqs) != 1 {
+		t.Fatal("Reply context was not canceled on write failure")
+	}
+}
