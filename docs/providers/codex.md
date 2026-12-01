@@ -1,0 +1,82 @@
+# Codex CLI worker
+
+MuniBot uses Codex CLI's documented headless `codex exec` interface (`codex-exec`
+transport), not ACP. The provider's public docs describe JSONL events and
+headless execution; this adapter makes no ACP compatibility claim.
+
+## Configuration and security
+
+Register `codex.New(codex.Config{...})` under the returned worker's
+`codex.Transport`. Set an absolute `Executable`, pin
+`CLIVersion: codex.VerifiedCLIVersion`, and provide an opaque `CredentialRef`.
+The current verified pin is `0.172.0`; every other version fails closed until
+the adapter is updated and verified.
+Optional `Models` entries are operator-declared model IDs and aliases to use
+with `--model`; add only models verified for the configured account. The
+adapter does not query the account's model catalog, and reports configured
+identities as non-authoritative. Without entries, registry selection works
+only when no explicit model was requested.
+
+`CODEX_HOME` is required in both the configured and per-request environment
+allowlists. Set it to a dedicated, isolated provider home containing the
+operator's login state. Credentials are not passed in arguments or task
+requests. The composer must mount that home with the narrowest feasible access
+and restrict network egress; a coding agent may read and exfiltrate credentials
+available to its process. Never mount a shared operator home into a task
+sandbox. `login status` must identify a ChatGPT login; API-key login is rejected
+to avoid silently using an API-billed route. This verifies only the local CLI
+mode and does not prove that account entitlements remain valid for a future run.
+`CODEX_API_KEY` and `OPENAI_API_KEY` are rejected from the environment
+allowlist.
+
+The adapter passes prompts through stdin and uses `--sandbox workspace-write`
+with `--ask-for-approval never`. It cannot pause for MuniBot permission
+decisions, so permission mediation is unsupported and policy requiring it
+prevents registry selection. Codex project configuration/MCP servers are not
+trusted by this adapter. The control plane and sandbox remain responsible for
+authorization and isolation.
+
+Codex resume is enabled only when the composer supplies an operator-held
+session-ID sealing key of at least 32 bytes. Keep the same isolated `CODEX_HOME`
+and worktree for resume. Without that key, resume is disabled. The key is not a
+provider credential and must not be stored in a repository or task prompt.
+
+## Capability verification
+
+| Capability | Status | Basis / limit |
+|---|---|---|
+| Headless JSONL events | Supported | `codex exec --json`; maps thread ID, agent messages, turn completion/failure, and token usage |
+| Workspace write sandbox | Supported | Uses documented `--sandbox workspace-write` |
+| Permission request/pause | Unsupported | Non-interactive command uses `--ask-for-approval never` |
+| Resume | Supported only with session key | `codex exec resume <thread-id> -`; continuation still requires the same CLI home and worktree |
+| Token usage | Supported when reported | Provider-reported `turn.completed` input/output token fields |
+| Quota and rate-limit details | Unknown | Not inferred from text or exit status |
+| Subscription billing, account entitlements, sandbox containment | Unknown | Not inferred from CLI login mode or these adapter tests |
+
+The verification entry pins the stable `0.172.0` release and documents/fixture
+checks the public command/event contract. No live CLI or account smoke run was
+performed for this change. The opt-in smoke test below checks only the real
+binary's version and local authentication status; it does not start a model
+session or establish billing, entitlement, or sandbox guarantees.
+
+## Official references
+
+- [Codex CLI command reference](https://learn.chatgpt.com/docs/cli/reference) — `codex login status`, `--sandbox`, and approval flags.
+- [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode) — `codex exec`, stdin prompts, JSONL event shape, token usage, authentication behavior, and resume syntax.
+- [Codex CLI releases](https://github.com/openai/codex/releases/tag/rust-v0.172.0) — pinned stable release.
+
+These are documentation-based facts, not a claim that OpenAI officially supports
+the adapter or ACP.
+
+## Opt-in smoke probe
+
+Install and authenticate the pinned Codex CLI in the isolated provider home,
+then run:
+
+```sh
+MUNIBOT_SMOKE=1 CODEX_EXECUTABLE=/absolute/path/to/codex \
+  go test ./internal/workers/providers/codex -run '^TestSmokeCodexProbe$'
+```
+
+The test calls only `codex --version` and `codex login status`; it does not send
+a prompt. Default tests use synthetic launcher fixtures and never invoke Codex.

@@ -1,0 +1,442 @@
+// Package codex adapts the Codex CLI's documented non-interactive exec mode.
+package codex
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/muniperez/munibot/internal/workers"
+	"github.com/muniperez/munibot/internal/workers/headless"
+)
+
+const (
+	Transport          workers.Transport = "codex-exec"
+	adapterVersion                       = "0.1.0"
+	VerifiedCLIVersion                   = "0.172.0"
+	probeArgs                            = "__munibot_codex_probe__"
+)
+
+var (
+	versionPattern = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`)
+	modelPattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$`)
+)
+
+// Config selects one installed Codex CLI and account. CLIVersion must be the
+// exact release this adapter has verified.
+type Config struct {
+	Executable    string
+	CLIVersion    string
+	CredentialRef workers.CredentialRef
+	Launcher      workers.Launcher
+	ProbeDir      string
+	EnvAllowlist  []string
+	SessionIDKey  []byte
+	Models        []workers.ModelCapability
+	Logger        *slog.Logger
+}
+
+// New configures a Codex headless worker. The version and authentication probe
+// uses the documented `codex --version` and `codex login status` commands.
+func New(cfg Config) (*headless.Worker, error) {
+	if cfg.CLIVersion != VerifiedCLIVersion {
+		return nil, &workers.Error{
+			Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderCodex,
+			Transport: Transport, Diagnostic: "pin the verified Codex CLI version " + VerifiedCLIVersion,
+		}
+	}
+	if cfg.CredentialRef == "" {
+		return nil, &workers.Error{
+			Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderCodex,
+			Transport: Transport, Diagnostic: "configure an opaque Codex account reference",
+		}
+	}
+	env := append([]string(nil), cfg.EnvAllowlist...)
+	if len(env) == 0 {
+		env = []string{"CODEX_HOME"}
+	}
+	if !slices.Contains(env, "CODEX_HOME") {
+		return nil, &workers.Error{
+			Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderCodex,
+			Transport: Transport, Diagnostic: "allowlist CODEX_HOME for an isolated Codex account",
+		}
+	}
+	for _, name := range env {
+		if name == "CODEX_API_KEY" || name == "OPENAI_API_KEY" {
+			return nil, &workers.Error{
+				Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderCodex,
+				Transport: Transport, Diagnostic: "API-key environment credentials are not supported; use an isolated Codex login home",
+			}
+		}
+	}
+	models, err := cloneModels(cfg.Models)
+	if err != nil {
+		return nil, err
+	}
+	var launcher workers.Launcher = cfg.Launcher
+	if launcher == nil {
+		launcher = workers.LocalLauncher{}
+	}
+	return headless.New(headless.Spec{
+		Provider:      workers.ProviderCodex,
+		Transport:     Transport,
+		CredentialRef: cfg.CredentialRef,
+		Executable:    cfg.Executable,
+		Launcher:      probeLauncher{next: launcher, allowedEnv: env},
+		ProbeDir:      cfg.ProbeDir,
+		EnvAllowlist:  env,
+		ProbeArgs:     []string{probeArgs},
+		ParseProbe: func(out headless.ProbeOutput) (headless.ProbeResult, error) {
+			result, err := parseProbe(out)
+			if err == nil {
+				result.Models = models
+			}
+			return result, err
+		},
+		AcceptVersion:  func(version string) bool { return version == cfg.CLIVersion },
+		BuildCommand:   buildCommand,
+		NewParser:      func() headless.Parser { return headless.NewJSONLParser(codexMapper) },
+		SupportsResume: len(cfg.SessionIDKey) >= 32,
+		SessionIDKey:   append([]byte(nil), cfg.SessionIDKey...),
+		Features: map[workers.Feature]workers.Support{
+			workers.FeaturePermissionRequests: workers.Unsupported,
+			workers.FeaturePermissionPause:    workers.Unsupported,
+			workers.FeatureResume:             resumeSupport(cfg.SessionIDKey),
+			workers.FeatureUsage:              workers.Supported,
+			workers.FeatureQuota:              workers.Unknown,
+			workers.FeatureRateLimit:          workers.Unknown,
+			workers.FeatureToolControls:       workers.Unknown,
+			workers.FeatureSandboxControls:    workers.Supported,
+		},
+		Events: map[workers.EventKind]workers.Support{
+			workers.EventAssistantMessage: workers.Supported,
+			workers.EventProgress:         workers.Supported,
+			workers.EventToolActivity:     workers.Supported,
+			workers.EventUsage:            workers.Supported,
+			workers.EventQuota:            workers.Unknown,
+			workers.EventRateLimited:      workers.Unknown,
+		},
+		UsageSignals:      []workers.SignalCapability{{Unit: "tokens", Source: "Codex CLI JSONL turn.completed event"}},
+		ControlLimits:     "Non-interactive mode does not mediate permission requests; execution uses the workspace-write sandbox and never approval.",
+		ResumeNote:        resumeNote(cfg.SessionIDKey),
+		AdapterVersion:    adapterVersion,
+		VerifiedAt:        time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC),
+		TestedRange:       VerifiedCLIVersion,
+		CancellationBound: 2 * time.Second,
+		Logger:            cfg.Logger,
+	})
+}
+
+func cloneModels(models []workers.ModelCapability) ([]workers.ModelCapability, error) {
+	out := make([]workers.ModelCapability, len(models))
+	for i, model := range models {
+		if !modelPattern.MatchString(model.ID) {
+			return nil, &workers.Error{
+				Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderCodex,
+				Transport: Transport, Diagnostic: "configured Codex model ID is invalid",
+			}
+		}
+		out[i] = model
+		out[i].Authoritative = false
+		out[i].Aliases = append([]string(nil), model.Aliases...)
+		for _, alias := range model.Aliases {
+			if !modelPattern.MatchString(alias) {
+				return nil, &workers.Error{
+					Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderCodex,
+					Transport: Transport, Diagnostic: "configured Codex model alias is invalid",
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+func resumeSupport(key []byte) workers.Support {
+	if len(key) >= 32 {
+		return workers.Supported
+	}
+	return workers.Unsupported
+}
+
+func resumeNote(key []byte) string {
+	if len(key) >= 32 {
+		return "Resume uses the native thread ID and requires the same isolated CODEX_HOME and worktree; session references are sealed with the configured session key."
+	}
+	return "Codex resume requires an operator-held session ID key of at least 32 bytes; without it, resume is disabled."
+}
+
+type probeStatus struct {
+	Version       string `json:"version"`
+	Authenticated *bool  `json:"authenticated"`
+}
+
+func parseProbe(out headless.ProbeOutput) (headless.ProbeResult, error) {
+	if out.Err != nil {
+		return headless.ProbeResult{}, &workers.Error{
+			Kind: workers.ErrProviderUnavailable, Provider: workers.ProviderCodex,
+			Transport: Transport, Diagnostic: "Codex authentication and version probe failed", Cause: out.Err,
+		}
+	}
+	var status probeStatus
+	if err := json.Unmarshal(bytes.TrimSpace(out.Stdout), &status); err != nil ||
+		status.Version == "" || status.Authenticated == nil {
+		if err == nil {
+			err = errors.New("probe response omitted required fields")
+		}
+		return headless.ProbeResult{}, &workers.Error{
+			Kind: workers.ErrProviderUnavailable, Provider: workers.ProviderCodex,
+			Transport: Transport, Diagnostic: "Codex version and authentication could not be verified",
+			Cause: fmt.Errorf("decode Codex probe response: %w", err),
+		}
+	}
+	if !*status.Authenticated {
+		return headless.ProbeResult{}, &workers.Error{
+			Kind: workers.ErrAuthenticationRequired, Provider: workers.ProviderCodex,
+			Transport: Transport, Diagnostic: "Codex is not authenticated for the configured account",
+		}
+	}
+	return headless.ProbeResult{CLIVersion: status.Version, Authentication: workers.Supported}, nil
+}
+
+// probeLauncher combines Codex's separate version and login-status commands
+// into the single probe interface expected by the provider-neutral adapter.
+type probeLauncher struct {
+	next       workers.Launcher
+	allowedEnv []string
+}
+
+func (l probeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (workers.Process, error) {
+	if !slices.Contains(req.EnvAllowlist, "CODEX_HOME") {
+		return nil, &workers.Error{
+			Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderCodex,
+			Transport: Transport, Diagnostic: "Codex process must use an explicitly configured CODEX_HOME",
+		}
+	}
+	for _, name := range req.EnvAllowlist {
+		if !slices.Contains(l.allowedEnv, name) {
+			return nil, &workers.Error{
+				Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderCodex,
+				Transport: Transport, Diagnostic: "Codex request includes an environment variable outside the configured allowlist",
+			}
+		}
+	}
+	if len(req.Args) != 1 || req.Args[0] != probeArgs {
+		return l.next.Start(ctx, req)
+	}
+	versionReq := req
+	versionReq.Args = []string{"--version"}
+	versionOut, err := captureProbe(ctx, l.next, versionReq)
+	if err != nil {
+		return nil, err
+	}
+	version, ok := parseVersion(versionOut.stdout)
+	if !ok || versionOut.waitErr != nil {
+		return nil, &workers.Error{
+			Kind: workers.ErrProviderUnavailable, Provider: workers.ProviderCodex,
+			Transport: Transport, Diagnostic: "Codex CLI version could not be verified",
+			Cause: versionOut.waitErr,
+		}
+	}
+	authReq := req
+	authReq.Args = []string{"login", "status"}
+	authOut, err := captureProbe(ctx, l.next, authReq)
+	if err != nil {
+		return nil, err
+	}
+	authenticated := authOut.waitErr == nil && isChatGPTLogin(authOut.stdout)
+	data, err := json.Marshal(probeStatus{Version: version, Authenticated: &authenticated})
+	if err != nil {
+		return nil, fmt.Errorf("encode Codex probe result: %w", err)
+	}
+	return &probeProcess{
+		stdin:  probeStdin{},
+		stdout: io.NopCloser(bytes.NewReader(data)),
+		stderr: io.NopCloser(bytes.NewReader(nil)),
+	}, nil
+}
+
+func isChatGPTLogin(output string) bool {
+	mode := strings.ToLower(strings.TrimSpace(output))
+	return strings.Contains(mode, "chatgpt") &&
+		!strings.Contains(mode, "api key") &&
+		!strings.Contains(mode, "api-key")
+}
+
+type probeCapture struct {
+	stdout  string
+	waitErr error
+}
+
+func captureProbe(ctx context.Context, launcher workers.Launcher, req workers.LaunchRequest) (probeCapture, error) {
+	proc, err := launcher.Start(ctx, req)
+	if err != nil {
+		return probeCapture{}, err
+	}
+	_ = proc.Stdin().Close()
+	var stdout, stderr boundedCapture
+	var wg sync.WaitGroup
+	for _, pair := range []struct {
+		reader io.Reader
+		writer io.Writer
+	}{{proc.Stdout(), &stdout}, {proc.Stderr(), &stderr}} {
+		wg.Add(1)
+		go func(reader io.Reader, writer io.Writer) {
+			defer wg.Done()
+			_, _ = io.Copy(writer, reader)
+		}(pair.reader, pair.writer)
+	}
+	wg.Wait()
+	waitErr := proc.Wait()
+	if err := ctx.Err(); err != nil {
+		_ = proc.Kill()
+		return probeCapture{}, err
+	}
+	return probeCapture{stdout: stdout.String(), waitErr: waitErr}, nil
+}
+
+type boundedCapture struct{ bytes.Buffer }
+
+func (b *boundedCapture) Write(p []byte) (int, error) {
+	const limit = 64 << 10
+	if room := limit - b.Len(); room > 0 {
+		_, _ = b.Buffer.Write(p[:min(len(p), room)])
+	}
+	return len(p), nil
+}
+
+func (b *boundedCapture) String() string { return b.Buffer.String() }
+
+func parseVersion(output string) (string, bool) {
+	for _, field := range strings.Fields(output) {
+		field = strings.TrimPrefix(field, "v")
+		if versionPattern.MatchString(field) {
+			return field, true
+		}
+	}
+	return "", false
+}
+
+type probeProcess struct {
+	stdin  io.WriteCloser
+	stdout io.ReadCloser
+	stderr io.ReadCloser
+}
+
+type probeStdin struct{}
+
+func (probeStdin) Write(p []byte) (int, error) { return len(p), nil }
+func (probeStdin) Close() error                { return nil }
+
+func (p *probeProcess) Stdin() io.WriteCloser { return p.stdin }
+func (p *probeProcess) Stdout() io.ReadCloser { return p.stdout }
+func (p *probeProcess) Stderr() io.ReadCloser { return p.stderr }
+func (p *probeProcess) Kill() error           { return nil }
+func (p *probeProcess) Wait() error           { return nil }
+
+func buildCommand(req headless.CommandRequest) (headless.Command, error) {
+	prompt := strings.TrimSpace(req.Prompt)
+	if len(req.AcceptanceCriteria) > 0 {
+		prompt += "\n\nAcceptance criteria:\n"
+		for _, criterion := range req.AcceptanceCriteria {
+			prompt += "- " + strings.TrimSpace(criterion) + "\n"
+		}
+	}
+	if prompt == "" {
+		return headless.Command{}, &workers.Error{
+			Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderCodex,
+			Transport: Transport, Diagnostic: "Codex task prompt is empty",
+		}
+	}
+	args := []string{"exec", "--json", "--sandbox", "workspace-write", "--ask-for-approval", "never"}
+	if req.Model != "" {
+		if !modelPattern.MatchString(req.Model) {
+			return headless.Command{}, &workers.Error{
+				Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderCodex,
+				Transport: Transport, Diagnostic: "Codex model name contains unsupported characters",
+			}
+		}
+		args = append(args, "--model="+req.Model)
+	}
+	if req.Resume != nil {
+		args = append(args, "resume", string(req.Resume.ID), "-")
+	} else {
+		args = append(args, "-")
+	}
+	return headless.Command{Args: args, Stdin: []byte(prompt + "\n")}, nil
+}
+
+type codexEvent struct {
+	Type     string `json:"type"`
+	ThreadID string `json:"thread_id"`
+	Item     struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"item"`
+	Usage *struct {
+		InputTokens  *int64 `json:"input_tokens"`
+		OutputTokens *int64 `json:"output_tokens"`
+	} `json:"usage"`
+}
+
+func codexMapper(raw json.RawMessage) ([]headless.Item, error) {
+	var line codexEvent
+	if err := json.Unmarshal(raw, &line); err != nil {
+		return nil, &workers.Error{Kind: workers.ErrOutputProtocolInvalid, Diagnostic: "Codex JSONL event has invalid fields", Cause: err}
+	}
+	switch line.Type {
+	case "thread.started":
+		if line.ThreadID == "" {
+			return nil, &workers.Error{Kind: workers.ErrOutputProtocolInvalid, Diagnostic: "Codex thread event omitted its ID"}
+		}
+		return []headless.Item{{SessionID: line.ThreadID}}, nil
+	case "turn.started":
+		return []headless.Item{{Event: workers.Event{Kind: workers.EventProgress, Text: "Codex turn started"}}}, nil
+	case "item.started":
+		if line.Item.Type == "command_execution" {
+			return []headless.Item{{Event: workers.Event{
+				Kind: workers.EventToolActivity, Tool: &workers.ToolActivity{Name: "command_execution"},
+			}}}, nil
+		}
+	case "item.completed":
+		if line.Item.Type == "agent_message" && line.Item.Text != "" {
+			return []headless.Item{{Event: workers.Event{Kind: workers.EventAssistantMessage, Text: line.Item.Text}}}, nil
+		}
+	case "turn.completed":
+		items := usageItems(line.Usage)
+		return append(items, headless.Item{Finish: &workers.SessionResult{Outcome: workers.OutcomeSuccess}}), nil
+	case "turn.failed", "error":
+		return []headless.Item{{Finish: &workers.SessionResult{
+			Outcome: workers.OutcomeFailed,
+			Error: &workers.Error{
+				Kind: workers.ErrSessionFailed, Provider: workers.ProviderCodex,
+				Transport: Transport, Diagnostic: "Codex reported a failed turn",
+			},
+		}}}, nil
+	}
+	return nil, nil
+}
+
+func usageItems(usage *struct {
+	InputTokens  *int64 `json:"input_tokens"`
+	OutputTokens *int64 `json:"output_tokens"`
+}) []headless.Item {
+	if usage == nil || usage.InputTokens == nil && usage.OutputTokens == nil {
+		return nil
+	}
+	return []headless.Item{{Event: workers.Event{
+		Kind: workers.EventUsage,
+		Usage: &workers.Usage{
+			Input: usage.InputTokens, Output: usage.OutputTokens,
+			Unit: "tokens", Source: workers.SourceProvider,
+		},
+	}}}
+}
