@@ -25,7 +25,9 @@ CREATE TABLE workspaces (
     id                 uuid PRIMARY KEY,
     name               text NOT NULL,
     created_at         timestamptz NOT NULL DEFAULT now(),
-    created_by_user_id uuid NOT NULL REFERENCES users (id)
+    created_by_user_id uuid NOT NULL REFERENCES users (id),
+    -- Guard counter bumped by membership changes to serialize them.
+    version            bigint NOT NULL DEFAULT 0
 );
 
 CREATE TABLE memberships (

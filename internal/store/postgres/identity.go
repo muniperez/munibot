@@ -18,6 +18,7 @@ import (
 const (
 	pgUniqueViolation     = "23505"
 	pgForeignKeyViolation = "23503"
+	pgSerializationFail   = "40001"
 )
 
 // UserStore implements [ports.UserRepository].
@@ -80,6 +81,8 @@ func mapErr(op string, err error) error {
 		switch pgErr.Code {
 		case pgUniqueViolation:
 			return domain.Permanent(domain.KindConflict, "already_exists", "record already exists", err)
+		case pgSerializationFail:
+			return domain.Transient(domain.KindConflict, "concurrent_update", "concurrent update; retry", err)
 		case pgForeignKeyViolation:
 			return domain.Permanent(domain.KindInvalid, "unknown_reference", "referenced record does not exist", err)
 		}
@@ -278,9 +281,35 @@ func (s *MembershipStore) PutMembership(ctx context.Context, m domain.Membership
 	}
 	return s.db.WithTx(ctx, func(ctx context.Context) error {
 		q := s.db.Querier(ctx)
+		// Bumping the guard row serializes membership changes per workspace
+		// and makes a stale snapshot (REPEATABLE READ) fail with a
+		// serialization error instead of committing a conflicting change.
 		var locked uuid.UUID
-		if err := q.QueryRow(ctx, `SELECT id FROM workspaces WHERE id = $1 FOR UPDATE`, m.WorkspaceID).Scan(&locked); err != nil {
+		if err := q.QueryRow(ctx, `UPDATE workspaces SET version = version + 1 WHERE id = $1 RETURNING id`, m.WorkspaceID).Scan(&locked); err != nil {
 			return mapErr("lock workspace", err)
+		}
+		// Check before writing so a rejected change never stays pending in
+		// an outer transaction.
+		var owners int
+		if err := q.QueryRow(ctx,
+			`SELECT count(*) FROM memberships m JOIN users u ON u.id = m.user_id
+			 WHERE m.workspace_id = $1 AND m.user_id <> $2 AND m.role = 'owner'
+			   AND m.revoked_at IS NULL AND u.disabled_at IS NULL`,
+			m.WorkspaceID, m.UserID).Scan(&owners); err != nil {
+			return mapErr("count owners", err)
+		}
+		if m.Role == domain.RoleOwner && m.RevokedAt.IsZero() {
+			var active bool
+			if err := q.QueryRow(ctx, `SELECT disabled_at IS NULL FROM users WHERE id = $1`, m.UserID).Scan(&active); err != nil {
+				return mapErr("get user", err)
+			}
+			if active {
+				owners++
+			}
+		}
+		if owners == 0 {
+			return domain.Permanent(domain.KindFailedPrecondition, "last_owner",
+				"workspace must keep an active owner", nil)
 		}
 		_, err := q.Exec(ctx,
 			`INSERT INTO memberships (workspace_id, user_id, role, created_at, created_by_user_id, revoked_at)
@@ -289,17 +318,6 @@ func (s *MembershipStore) PutMembership(ctx context.Context, m domain.Membership
 			m.WorkspaceID, m.UserID, string(m.Role), nullTime(m.CreatedAt), m.CreatedByUserID, nullTime(m.RevokedAt))
 		if err != nil {
 			return mapErr("put membership", err)
-		}
-		var owners int
-		if err := q.QueryRow(ctx,
-			`SELECT count(*) FROM memberships m JOIN users u ON u.id = m.user_id
-			 WHERE m.workspace_id = $1 AND m.role = 'owner' AND m.revoked_at IS NULL AND u.disabled_at IS NULL`,
-			m.WorkspaceID).Scan(&owners); err != nil {
-			return mapErr("count owners", err)
-		}
-		if owners == 0 {
-			return domain.Permanent(domain.KindFailedPrecondition, "last_owner",
-				"workspace must keep an active owner", nil)
 		}
 		return nil
 	})
@@ -374,7 +392,8 @@ func (s *AuditStore) AppendAudit(ctx context.Context, e domain.AuditEvent) error
 	return nil
 }
 
-// ListAudit returns events in ws, newest first. A zero Limit means 100.
+// ListAudit returns events in ws, newest first. A zero ws selects events
+// without a workspace, such as unauthenticated denials. A zero Limit means 100.
 func (s *AuditStore) ListAudit(ctx context.Context, ws domain.WorkspaceID, f ports.AuditFilter) ([]domain.AuditEvent, error) {
 	limit := f.Limit
 	if limit <= 0 {
@@ -384,7 +403,7 @@ func (s *AuditStore) ListAudit(ctx context.Context, ws domain.WorkspaceID, f por
 		`SELECT id, workspace_id, actor_user_id, action, target_type, target_id, decision, reason_code,
 			source, source_key, source_event, source_url, occurred_at
 		 FROM audit_events
-		 WHERE workspace_id = $1 AND ($2::timestamptz IS NULL OR occurred_at >= $2)
+		 WHERE workspace_id IS NOT DISTINCT FROM $1::uuid AND ($2::timestamptz IS NULL OR occurred_at >= $2)
 		 ORDER BY occurred_at DESC, id DESC LIMIT $3`,
 		ws, nullTime(f.Since), limit)
 	if err != nil {
@@ -434,8 +453,8 @@ func (s *CodeStore) ConsumeCode(ctx context.Context, purpose domain.CodePurpose,
 	var h []byte
 	var consumed *time.Time
 	err := s.db.Querier(ctx).QueryRow(ctx,
-		`UPDATE one_time_codes SET consumed_at = now()
-		 WHERE hash = $1 AND purpose = $2 AND consumed_at IS NULL AND expires_at > now()
+		`UPDATE one_time_codes SET consumed_at = clock_timestamp()
+		 WHERE hash = $1 AND purpose = $2 AND consumed_at IS NULL AND expires_at > clock_timestamp()
 		 RETURNING id, purpose, hash, workspace_id, owner_id, created_at, expires_at, consumed_at`,
 		hash[:], string(purpose)).
 		Scan(&c.ID, &p, &h, &c.WorkspaceID, &c.OwnerID, &c.CreatedAt, &c.ExpiresAt, &consumed)
@@ -451,8 +470,8 @@ func (s *CodeStore) ConsumeCode(ctx context.Context, purpose domain.CodePurpose,
 // RevokeCodes consumes every usable code of purpose for owner.
 func (s *CodeStore) RevokeCodes(ctx context.Context, purpose domain.CodePurpose, owner domain.UserID) (int, error) {
 	tag, err := s.db.Querier(ctx).Exec(ctx,
-		`UPDATE one_time_codes SET consumed_at = now()
-		 WHERE purpose = $1 AND owner_id = $2 AND consumed_at IS NULL AND expires_at > now()`,
+		`UPDATE one_time_codes SET consumed_at = clock_timestamp()
+		 WHERE purpose = $1 AND owner_id IS NOT DISTINCT FROM $2::uuid AND consumed_at IS NULL AND expires_at > clock_timestamp()`,
 		string(purpose), owner)
 	if err != nil {
 		return 0, mapErr("revoke codes", err)

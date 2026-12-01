@@ -271,3 +271,75 @@ func TestIdentityCodes(t *testing.T) {
 		t.Fatalf("got %+v err %v", got, err)
 	}
 }
+
+func TestIdentityRejectedMembershipChangeNotLeftPending(t *testing.T) {
+	ctx := context.Background()
+	e := newIdentityEnv(t)
+	owner := newUser(t, e)
+	ws := newWorkspace(t, e, owner)
+	err := e.db.WithTx(ctx, func(ctx context.Context) error {
+		err := e.members.PutMembership(ctx, domain.Membership{WorkspaceID: ws, UserID: owner, Role: domain.RoleViewer})
+		if domain.CodeOf(err) != "last_owner" {
+			t.Fatalf("want last_owner, got %v", err)
+		}
+		return nil // the outer transaction commits anyway
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := e.members.GetMembership(ctx, ws, owner); got.Role != domain.RoleOwner {
+		t.Fatalf("rejected demotion was committed: %+v", got)
+	}
+}
+
+func TestIdentityConcurrentOwnerDemotions(t *testing.T) {
+	ctx := context.Background()
+	e := newIdentityEnv(t)
+	a, b := newUser(t, e), newUser(t, e)
+	ws := newWorkspace(t, e, a)
+	if err := e.members.PutMembership(ctx, domain.Membership{WorkspaceID: ws, UserID: b, Role: domain.RoleOwner}); err != nil {
+		t.Fatal(err)
+	}
+	errs := make(chan error, 2)
+	for _, u := range []domain.UserID{a, b} {
+		go func() {
+			errs <- e.members.PutMembership(ctx, domain.Membership{WorkspaceID: ws, UserID: u, Role: domain.RoleViewer})
+		}()
+	}
+	var failed int
+	for range 2 {
+		if err := <-errs; err != nil {
+			if domain.CodeOf(err) != "last_owner" {
+				t.Fatalf("unexpected error %v", err)
+			}
+			failed++
+		}
+	}
+	if failed != 1 {
+		t.Fatalf("exactly one demotion must fail, got %d", failed)
+	}
+}
+
+func TestIdentityOwnerlessCodesAndWorkspacelessAudit(t *testing.T) {
+	ctx := context.Background()
+	e := newIdentityEnv(t)
+	c := domain.OneTimeCode{ID: domain.IDFromUUID[domain.OneTimeCodeID](uuid.New()), Purpose: domain.CodeOwnerEnrollment,
+		Hash: domain.HashCode("enroll"), ExpiresAt: time.Now().Add(time.Hour)}
+	if err := e.codes.CreateCode(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := e.codes.RevokeCodes(ctx, domain.CodeOwnerEnrollment, domain.UserID{}); err != nil || n != 1 {
+		t.Fatalf("revoked %d err %v", n, err)
+	}
+	if _, err := e.codes.ConsumeCode(ctx, domain.CodeOwnerEnrollment, c.Hash); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("revoked code consumed: %v", err)
+	}
+
+	if err := e.audit.AppendAudit(ctx, domain.AuditEvent{Action: "job.submit", Decision: domain.DecisionDeny, ReasonCode: "unbound"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := e.audit.ListAudit(ctx, domain.WorkspaceID{}, ports.AuditFilter{})
+	if err != nil || len(got) != 1 || got[0].ReasonCode != "unbound" || !got[0].WorkspaceID.IsZero() {
+		t.Fatalf("got %+v err %v", got, err)
+	}
+}
