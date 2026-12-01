@@ -1,0 +1,359 @@
+package chat_test
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/muniperez/munibot/internal/domain"
+	"github.com/muniperez/munibot/internal/orchestrator/chat"
+	"github.com/muniperez/munibot/internal/ports"
+	"github.com/muniperez/munibot/internal/ports/portstest"
+	"github.com/muniperez/munibot/internal/workers"
+	"github.com/muniperez/munibot/internal/workers/fake"
+)
+
+var t0 = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+type router struct {
+	target chat.Target
+	err    error
+}
+
+func (r *router) ChatTarget(context.Context, domain.WorkspaceID) (chat.Target, error) {
+	return r.target, r.err
+}
+
+type fixture struct {
+	t        *testing.T
+	ctx      context.Context
+	store    *portstest.Store
+	authz    *portstest.Authorizer
+	notifier *portstest.Notifier
+	router   *router
+	svc      chat.Service
+	ws       domain.WorkspaceID
+	owner    domain.UserID
+	ids      *portstest.IDs
+}
+
+func reply(text string) []workers.Event {
+	return []workers.Event{{Kind: workers.EventAssistantMessage, Text: text}}
+}
+
+func newFixture(t *testing.T, script []workers.Event) *fixture {
+	t.Helper()
+	f := &fixture{t: t, ctx: context.Background(), ids: &portstest.IDs{}, authz: &portstest.Authorizer{}, notifier: &portstest.Notifier{}}
+	clock := portstest.NewClock(t0)
+	f.store = portstest.NewStore(clock)
+	f.ws = ports.NewID[domain.WorkspaceID](f.ids)
+	f.owner = ports.NewID[domain.UserID](f.ids)
+	f.authz.Allow(f.owner, f.ws, domain.ActionChat, domain.ActionRead)
+	f.useScript(script, ports.SlotLimits{Global: 1, Workspace: 1, Provider: 1, Account: 1})
+	svc, err := chat.New(chat.Deps{
+		Store: f.store, Queue: f.store, Authorizer: f.authz, Notifier: f.notifier,
+		Router: f.router, Clock: clock, IDs: f.ids, LeaseHeartbeat: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.svc = svc
+	return f
+}
+
+func (f *fixture) useScript(script []workers.Event, limits ports.SlotLimits) {
+	w := fake.New(fake.Options{Script: script})
+	f.router = &router{target: chat.Target{
+		Worker: w,
+		Request: workers.StartRequest{
+			Provider: fake.Provider, Transport: fake.Headless, WorkingDir: f.t.TempDir(),
+		},
+		Limits: limits,
+		Route:  domain.WorkerRoute{Provider: string(fake.Provider), Transport: string(fake.Headless), AccountRef: "acct"},
+	}}
+}
+
+func identity(subject string) domain.ExternalIdentity {
+	return domain.ExternalIdentity{Provider: domain.ProviderDiscord, Subject: subject}
+}
+
+func (f *fixture) submission(key, text string) chat.Submission {
+	id := identity("u1")
+	return chat.Submission{
+		WorkspaceID: f.ws, UserID: f.owner, Identity: id,
+		Event: domain.SourceRef{Source: domain.SourceDiscord, Key: key},
+		Route: domain.ReplyRoute{Source: domain.SourceDiscord, Destination: "dm-1", Recipient: id, Private: true},
+		Text:  text,
+	}
+}
+
+func (f *fixture) drain() error {
+	f.t.Helper()
+	for _, w := range f.store.TakeWakeups() {
+		if err := f.svc.HandleWakeup(f.ctx, w); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestTurnCompletesAndRepliesOnlyToPrivateRoute(t *testing.T) {
+	f := newFixture(t, reply("hello back"))
+	msg, err := f.svc.Submit(f.ctx, f.submission("m1", "hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.Status != domain.ChatPending {
+		t.Fatalf("status = %s", msg.Status)
+	}
+	w := f.store.Wakeups()
+	if len(w) != 1 || w[0].Kind != ports.WakeChatTurn || w[0].OwnerID != f.owner {
+		t.Fatalf("wakeups = %+v", w)
+	}
+	if err := f.drain(); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.notifier.Chats) != 1 {
+		t.Fatalf("replies = %d", len(f.notifier.Chats))
+	}
+	r := f.notifier.Chats[0]
+	if r.Route.Destination != "dm-1" || !r.Route.Private || r.Message.Content != "hello back" || r.Message.Status != domain.ChatCompleted {
+		t.Fatalf("reply = %+v", r)
+	}
+	hist, err := f.svc.History(f.ctx, chat.HistoryQuery{WorkspaceID: f.ws, UserID: f.owner})
+	if err != nil || len(hist) != 2 || hist[0].Status != domain.ChatCompleted || hist[1].Role != domain.ChatAssistant || hist[1].ReplyTo != msg.ID {
+		t.Fatalf("history = %+v, %v", hist, err)
+	}
+	run, err := f.store.GetRun(f.ctx, f.ws, hist[1].RunID)
+	if err != nil || run.Kind != domain.RunChat || run.Status != domain.RunSucceeded || !run.JobID.IsZero() {
+		t.Fatalf("run = %+v, %v", run, err)
+	}
+}
+
+func TestReplayReturnsExistingTurnWithoutSecondRun(t *testing.T) {
+	f := newFixture(t, reply("one"))
+	first, err := f.svc.Submit(f.ctx, f.submission("m1", "hi"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.drain(); err != nil {
+		t.Fatal(err)
+	}
+	again, err := f.svc.Submit(f.ctx, f.submission("m1", "hi"))
+	if err != nil || again.ID != first.ID || again.Status != domain.ChatCompleted {
+		t.Fatalf("replay = %+v, %v", again, err)
+	}
+	if err := f.drain(); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.notifier.Chats) != 1 {
+		t.Fatalf("replies = %d", len(f.notifier.Chats))
+	}
+}
+
+func TestSubmitRejectsWithoutPrivateRouteOrAuthorization(t *testing.T) {
+	f := newFixture(t, reply("x"))
+	s := f.submission("m1", "hi")
+	s.Route.Private = false
+	if _, err := f.svc.Submit(f.ctx, s); !errors.Is(err, domain.ErrPermissionDenied) {
+		t.Fatalf("shared route err = %v", err)
+	}
+	s = f.submission("m2", "hi")
+	s.Route.Recipient = identity("someone-else")
+	if _, err := f.svc.Submit(f.ctx, s); !errors.Is(err, domain.ErrPermissionDenied) {
+		t.Fatalf("foreign recipient err = %v", err)
+	}
+	s = f.submission("m3", "hi")
+	s.Route.Destination = ""
+	if _, err := f.svc.Submit(f.ctx, s); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("missing destination err = %v", err)
+	}
+	f.authz.Revoke(f.owner, f.ws)
+	if _, err := f.svc.Submit(f.ctx, f.submission("m4", "hi")); !errors.Is(err, domain.ErrPermissionDenied) {
+		t.Fatalf("unauthorized err = %v", err)
+	}
+	if len(f.store.Wakeups()) != 0 {
+		t.Fatal("rejected turns must not enqueue work")
+	}
+}
+
+func TestHistoryIsScopedToCaller(t *testing.T) {
+	f := newFixture(t, reply("mine"))
+	if _, err := f.svc.Submit(f.ctx, f.submission("m1", "secret question")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.drain(); err != nil {
+		t.Fatal(err)
+	}
+	other := ports.NewID[domain.UserID](f.ids)
+	f.authz.Allow(other, f.ws, domain.ActionChat)
+	hist, err := f.svc.History(f.ctx, chat.HistoryQuery{WorkspaceID: f.ws, UserID: other})
+	if err != nil || len(hist) != 0 {
+		t.Fatalf("other member history = %+v, %v", hist, err)
+	}
+	stranger := ports.NewID[domain.UserID](f.ids)
+	if _, err := f.svc.History(f.ctx, chat.HistoryQuery{WorkspaceID: f.ws, UserID: stranger}); !errors.Is(err, domain.ErrPermissionDenied) {
+		t.Fatalf("stranger err = %v", err)
+	}
+	// A wake-up naming another owner cannot reach this turn.
+	w := ports.Wakeup{Kind: ports.WakeChatTurn, WorkspaceID: f.ws, OwnerID: other, TargetID: ports.NewID[domain.ChatMessageID](f.ids).String()}
+	if err := f.svc.HandleWakeup(f.ctx, w); err != nil {
+		t.Fatalf("stale wake-up: %v", err)
+	}
+}
+
+func TestProviderFailureIsVisibleAndCreatesNoJob(t *testing.T) {
+	script := []workers.Event{{Kind: workers.EventSessionFinished, Result: &workers.SessionResult{
+		Outcome: workers.OutcomeFailed, Error: &workers.Error{Kind: workers.ErrQuotaExhausted, Diagnostic: "token sk-secret"},
+	}}}
+	f := newFixture(t, script)
+	if _, err := f.svc.Submit(f.ctx, f.submission("m1", "do the work and create a job")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.drain(); err != nil {
+		t.Fatal(err)
+	}
+	r := f.notifier.Chats[0]
+	if r.Message.Status != domain.ChatFailed || strings.Contains(r.Message.Content, "sk-secret") {
+		t.Fatalf("reply = %+v", r.Message)
+	}
+	hist, _ := f.svc.History(f.ctx, chat.HistoryQuery{WorkspaceID: f.ws, UserID: f.owner})
+	if hist[0].Status != domain.ChatFailed {
+		t.Fatalf("user turn status = %s", hist[0].Status)
+	}
+	if jobs, err := f.store.ListJobs(f.ctx, f.ws, ports.JobFilter{}); err != nil || len(jobs) != 0 {
+		t.Fatalf("jobs = %v, %v", jobs, err)
+	}
+}
+
+func TestPermissionRequestsAreDenied(t *testing.T) {
+	script := []workers.Event{
+		{Kind: workers.EventPermissionRequested, Permission: &workers.PermissionRequest{ID: "p1", Operation: "write", Required: true}},
+	}
+	f := newFixture(t, script)
+	if _, err := f.svc.Submit(f.ctx, f.submission("m1", "edit files")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.drain(); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.notifier.Chats[0].Message.Status; got == domain.ChatCompleted {
+		t.Fatalf("a denied permission must not produce a completed reply, got %s", got)
+	}
+}
+
+func TestChatPoolIsSeparateAndFullPoolKeepsTurnPending(t *testing.T) {
+	f := newFixture(t, reply("ok"))
+	// Work saturating its own pool does not delay chat.
+	if ok, err := f.store.ReserveSlot(f.ctx, ports.SlotRequest{
+		Pool: ports.PoolWork, WorkspaceID: f.ws, Provider: "fake", AccountRef: "acct", Holder: ports.NewID[domain.RunID](f.ids),
+	}, ports.SlotLimits{Global: 1, Workspace: 1, Provider: 1, Account: 1}); err != nil || !ok {
+		t.Fatalf("work slot = %v, %v", ok, err)
+	}
+	if _, err := f.svc.Submit(f.ctx, f.submission("m1", "hi")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.drain(); err != nil {
+		t.Fatalf("chat blocked by work pool: %v", err)
+	}
+	if len(f.notifier.Chats) != 1 {
+		t.Fatal("expected a reply")
+	}
+
+	// A full chat pool waits instead of failing the turn.
+	hold := ports.NewID[domain.RunID](f.ids)
+	if ok, _ := f.store.ReserveSlot(f.ctx, ports.SlotRequest{
+		Pool: ports.PoolChat, WorkspaceID: f.ws, Provider: "fake", AccountRef: "acct", Holder: hold,
+	}, ports.SlotLimits{Global: 1, Workspace: 1, Provider: 1, Account: 1}); !ok {
+		t.Fatal("chat slot")
+	}
+	msg, err := f.svc.Submit(f.ctx, f.submission("m2", "again"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.drain(); !errors.Is(err, domain.ErrUnavailable) {
+		t.Fatalf("err = %v, want unavailable", err)
+	}
+	if err := f.store.ReleaseSlot(f.ctx, hold); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.svc.HandleWakeup(f.ctx, ports.Wakeup{Kind: ports.WakeChatTurn, WorkspaceID: f.ws, OwnerID: f.owner, TargetID: msg.ID.String()}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := f.store.GetChatMessage(f.ctx, f.ws, f.owner, msg.ID)
+	if got.Status != domain.ChatCompleted {
+		t.Fatalf("status = %s", got.Status)
+	}
+}
+
+func TestDeliveryFailureRetriesWithoutRerunningWorker(t *testing.T) {
+	f := newFixture(t, reply("answer"))
+	if _, err := f.svc.Submit(f.ctx, f.submission("m1", "hi")); err != nil {
+		t.Fatal(err)
+	}
+	w := f.store.TakeWakeups()[0]
+	f.notifier.Err = errors.New("discord down")
+	if err := f.svc.HandleWakeup(f.ctx, w); err == nil {
+		t.Fatal("expected delivery error")
+	}
+	f.notifier.Err = nil
+	if err := f.svc.HandleWakeup(f.ctx, w); err != nil {
+		t.Fatal(err)
+	}
+	hist, _ := f.svc.History(f.ctx, chat.HistoryQuery{WorkspaceID: f.ws, UserID: f.owner})
+	if len(hist) != 2 || hist[0].Status != domain.ChatCompleted || len(f.notifier.Chats) != 1 {
+		t.Fatalf("history = %+v, replies = %d", hist, len(f.notifier.Chats))
+	}
+}
+
+func TestRevokedAuthorizationFailsTurnWithoutWorker(t *testing.T) {
+	f := newFixture(t, reply("x"))
+	if _, err := f.svc.Submit(f.ctx, f.submission("m1", "hi")); err != nil {
+		t.Fatal(err)
+	}
+	f.authz.Revoke(f.owner, f.ws)
+	if err := f.drain(); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.notifier.Chats) != 0 {
+		t.Fatal("no reply expected")
+	}
+	hist, _ := f.store.ListChatMessages(f.ctx, f.ws, f.owner, 0, 10)
+	if len(hist) != 1 || hist[0].Status != domain.ChatFailed {
+		t.Fatalf("history = %+v", hist)
+	}
+}
+
+func TestPromptHistoryIsBounded(t *testing.T) {
+	f := newFixture(t, reply("ok"))
+	var prompts []string
+	f.router.target.Worker = &recorder{Worker: f.router.target.Worker, prompts: &prompts}
+	for i := range 25 {
+		if _, err := f.svc.Submit(f.ctx, f.submission(string(rune('a'+i)), "q"+string(rune('a'+i)))); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.drain(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	last := prompts[len(prompts)-1]
+	if n := strings.Count(last, "\nAssistant: "); n != domain.ChatHistoryMaxExchanges {
+		t.Fatalf("exchanges = %d", n)
+	}
+	// Newest 20 only, chronological.
+	if strings.Contains(last, "User: qa\n") || strings.Index(last, "User: qe\n") > strings.Index(last, "User: qx\n") {
+		t.Fatalf("history window wrong:\n%s", last)
+	}
+}
+
+type recorder struct {
+	workers.Worker
+	prompts *[]string
+}
+
+func (r *recorder) Start(ctx context.Context, req workers.StartRequest) (workers.Session, error) {
+	*r.prompts = append(*r.prompts, req.Prompt)
+	return r.Worker.Start(ctx, req)
+}
