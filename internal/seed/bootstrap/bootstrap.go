@@ -13,10 +13,17 @@
 //	verifying:        verify
 //
 // The first stages reach the host on the public address a provider stage
-// recorded (by default the "server.ipv4" output). Once the host has joined
-// the tailnet, every later stage connects over its tailnet address, so the
-// private maintenance path is proven before the host firewall drops public
-// inbound traffic.
+// recorded (by default the "server.ipv4" output). Once the host's tailnet
+// address is recorded, every stage, including earlier stages rechecked on
+// resume, connects over the tailnet, so the private maintenance path is
+// proven before the host firewall drops public inbound traffic.
+//
+// Every SSH connection is pinned to host keys recorded in the run journal.
+// When a provider stage records the server's keys from an authenticated
+// channel (output "server.ssh_host_keys"), they are used. Otherwise the keys
+// are trusted on first use: they are scanned once by host_ready, which sends
+// no secrets, and every later connection must prove the same keys. The
+// tailnet endpoint's keys are read from the host over that pinned channel.
 //
 // Secrets never appear in cloud-init, scripts, or process arguments. Tailscale
 // auth keys are resolved from the approved plan's secret references and sent
@@ -29,7 +36,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/muniperez/munibot/internal/seed"
@@ -69,11 +78,20 @@ const (
 	// SettingEnrollmentTTL is how long the owner enrollment code is valid,
 	// as a Go duration. Defaults to 1h; at most 24h.
 	SettingEnrollmentTTL = "enrollment_ttl"
+	// SettingInstallerSHA256 is the hex SHA-256 of the pinned release's
+	// deploy/install.sh. Required; the script is not run unless it matches.
+	SettingInstallerSHA256 = "release_installer_sha256"
+	// SettingChecksumsSHA256 is the hex SHA-256 of the pinned release's
+	// checksums.txt asset. Required; the release archive must match an
+	// entry in a checksums file with this digest.
+	SettingChecksumsSHA256 = "release_checksums_sha256"
 )
 
 // OwnerMethodEnrollmentCode is the [seed.Owner] method this package
 // implements: a short-lived, single-use code redeemed in the private console
-// by a Tailscale-authenticated human.
+// by a Tailscale-authenticated human. [seed.Owner.Identity] must name that
+// human as a numeric Tailscale user ID or a Tailscale login name; it is
+// resolved to the stable user ID the code is bound to.
 const OwnerMethodEnrollmentCode = "enrollment_code"
 
 // Outputs recorded by the stages.
@@ -81,9 +99,13 @@ const (
 	OutputDockerVersion   = "host.docker_version"
 	OutputMuniBotVersion  = "host.munibot_version"
 	OutputPostgresVersion = "host.postgres_version"
+	OutputHostSSHKeys     = "host.ssh_host_keys"
 	OutputHostTailnetIP   = "tailscale.host_ipv4"
+	OutputTailnetSSHKeys  = "tailscale.ssh_host_keys"
 	OutputHostDNSName     = "tailscale.host_dns_name"
 	OutputDaemonDNSName   = "tailscale.daemon_dns_name"
+	OutputDaemonNodeID    = "tailscale.daemon_node_id"
+	OutputOwnerUserID     = "enrollment.owner_tailscale_user_id"
 	OutputEnrollmentURL   = "enrollment.url"
 	OutputEnrollExpiresAt = "enrollment.expires_at"
 	OutputConsoleURL      = "console.url"
@@ -92,6 +114,16 @@ const (
 // DefaultAddressOutput is the output key a provider stage records with the
 // server's public IPv4 address.
 const DefaultAddressOutput = "server.ipv4"
+
+// DefaultHostKeysOutput is the output key a provider stage may record with
+// the server's SSH host public keys, one "<type> <base64>" per line, when it
+// learned them over an authenticated channel. When absent, keys are trusted
+// on first use.
+const DefaultHostKeysOutput = "server.ssh_host_keys"
+
+// DefaultHealthPath is the private console path the verify stage requests
+// over HTTPS. The daemon must answer it with 200 once it is serving.
+const DefaultHealthPath = "/healthz"
 
 // Host paths shared with the release packaging (deploy/install.sh and
 // deploy/systemd/munibot.service) and the daemon.
@@ -111,6 +143,7 @@ const (
 	EnrollmentConsumedFile = EnrollmentDir + "/owner.consumed.json"
 	readyMarker            = "/var/lib/munibot-seed/cloud-init.done"
 	installScriptURL       = "https://raw.githubusercontent.com/muniperez/munibot/%s/deploy/install.sh"
+	releaseDownloadURL     = "https://github.com/muniperez/munibot/releases/download/%s"
 )
 
 // Enrollment is handed to [Config.DeliverEnrollment] so the local CLI can
@@ -131,13 +164,22 @@ type Config struct {
 	// operator. It is called before the code's hash is written to the host,
 	// so the most recently delivered code is the valid one. Required.
 	DeliverEnrollment func(ctx context.Context, e Enrollment) error
-	// ProbeConsole optionally checks from the operator's machine that the
-	// private console URL answers over the tailnet. When nil, verify reports
-	// that private HTTPS reachability must be checked by the operator.
+	// ProbeConsole checks from the operator's machine that the private
+	// console answers over the tailnet. It receives the console base URL
+	// ("https://<approved hostname>"). Defaults to an HTTPS GET of
+	// HealthPath with standard certificate verification that requires 200.
 	ProbeConsole func(ctx context.Context, url string) error
+	// HTTPClient is used by the default console probe. Defaults to a client
+	// with a 15s timeout and system roots.
+	HTTPClient *http.Client
+	// HealthPath defaults to DefaultHealthPath.
+	HealthPath string
 	// AddressOutput is the output key holding the server's public address.
 	// Defaults to DefaultAddressOutput.
 	AddressOutput string
+	// HostKeysOutput is the output key holding provider-supplied SSH host
+	// keys. Defaults to DefaultHostKeysOutput.
+	HostKeysOutput string
 	// Now defaults to time.Now.
 	Now func() time.Time
 	// Sleep waits between polls. Defaults to a context-aware timer.
@@ -164,6 +206,21 @@ func Stages(cfg Config) ([]seed.Stage, error) {
 	}
 	if cfg.AddressOutput == "" {
 		cfg.AddressOutput = DefaultAddressOutput
+	}
+	if cfg.HostKeysOutput == "" {
+		cfg.HostKeysOutput = DefaultHostKeysOutput
+	}
+	if cfg.HealthPath == "" {
+		cfg.HealthPath = DefaultHealthPath
+	}
+	if !strings.HasPrefix(cfg.HealthPath, "/") {
+		return nil, errors.New("bootstrap: health path must start with /")
+	}
+	if cfg.HTTPClient == nil {
+		cfg.HTTPClient = &http.Client{Timeout: 15 * time.Second}
+	}
+	if cfg.ProbeConsole == nil {
+		cfg.ProbeConsole = httpsProbe(cfg.HTTPClient, cfg.HealthPath)
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -209,24 +266,36 @@ var (
 	releasePattern  = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$`)
 	nodeNamePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 	userPattern     = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+	sha256Pattern   = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	hostnamePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
+	userIDPattern   = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
+	loginPattern    = regexp.MustCompile(`^[^\s@]+@[^\s@]+$`)
 )
 
 // settings are the validated, effect-bearing bootstrap selections of a plan.
 type settings struct {
-	release       string
-	sshUser       string
-	daemonNode    string
-	hostNode      string
+	release    string
+	sshUser    string
+	daemonNode string
+	hostNode   string
+	// hostname is the approved console host name, the daemon node's
+	// MagicDNS name.
+	hostname      string
 	enrollmentTTL time.Duration
+	installerSHA  string
+	checksumsSHA  string
 }
 
 func parseSettings(in seed.Inputs) (settings, []error) {
 	var errs []error
 	s := settings{
-		release:    in.Settings[SettingReleaseVersion],
-		sshUser:    in.Settings[SettingSSHUser],
-		daemonNode: in.Access.NodeName,
-		hostNode:   in.Settings[SettingHostNodeName],
+		release:      in.Settings[SettingReleaseVersion],
+		sshUser:      in.Settings[SettingSSHUser],
+		daemonNode:   in.Access.NodeName,
+		hostNode:     in.Settings[SettingHostNodeName],
+		hostname:     strings.TrimSuffix(strings.ToLower(in.Access.Hostname), "."),
+		installerSHA: in.Settings[SettingInstallerSHA256],
+		checksumsSHA: in.Settings[SettingChecksumsSHA256],
 	}
 	if !releasePattern.MatchString(s.release) {
 		errs = append(errs, fmt.Errorf("settings.%s must be a pinned release tag such as v1.2.3, got %q", SettingReleaseVersion, s.release))
@@ -239,6 +308,15 @@ func parseSettings(in seed.Inputs) (settings, []error) {
 	}
 	if !nodeNamePattern.MatchString(s.daemonNode) {
 		errs = append(errs, fmt.Errorf("access.node_name %q is not a valid tailnet node name", s.daemonNode))
+	}
+	if !hostnamePattern.MatchString(s.hostname) || !strings.HasPrefix(s.hostname, s.daemonNode+".") {
+		errs = append(errs, fmt.Errorf("access.hostname %q must be the daemon node's MagicDNS name, %q followed by the tailnet domain", in.Access.Hostname, s.daemonNode+"."))
+	}
+	if !sha256Pattern.MatchString(s.installerSHA) {
+		errs = append(errs, fmt.Errorf("settings.%s must be the 64-character lowercase hex SHA-256 of the release's deploy/install.sh", SettingInstallerSHA256))
+	}
+	if !sha256Pattern.MatchString(s.checksumsSHA) {
+		errs = append(errs, fmt.Errorf("settings.%s must be the 64-character lowercase hex SHA-256 of the release's checksums.txt", SettingChecksumsSHA256))
 	}
 	if s.hostNode == "" {
 		s.hostNode = s.daemonNode + "-host"

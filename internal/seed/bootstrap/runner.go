@@ -5,7 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +23,9 @@ type Target struct {
 	// User is the remote login. Scripts run through `sudo -n` unless it is
 	// "root".
 	User string
+	// HostKeys are the pinned public host keys, each "<type> <base64>".
+	// Runners must refuse to connect unless the host proves one of them.
+	HostKeys []string
 }
 
 // Command is one non-interactive remote step.
@@ -43,12 +49,20 @@ type Result struct {
 	Stderr   string
 }
 
-// Runner executes commands on a remote host. Implementations return a
-// non-nil error only when the command could not be run or its outcome is
-// unknown (connection, authentication, or transport failure). A command that
-// ran and exited non-zero returns a nil error and a non-zero ExitCode.
+// Runner executes commands on a remote host.
+//
+// Run returns a non-nil error only when the command could not be run or its
+// outcome is unknown (connection, authentication, host key, or transport
+// failure). A command that ran and exited non-zero returns a nil error and a
+// non-zero ExitCode. Run must verify the host against t.HostKeys.
+//
+// ScanHostKeys fetches the host's public keys without authenticating them.
+// The stages call it only on first contact with an endpoint and journal the
+// result, so every later connection, including every one that carries a
+// secret, is pinned to the keys seen first.
 type Runner interface {
 	Run(ctx context.Context, t Target, c Command) (Result, error)
+	ScanHostKeys(ctx context.Context, t Target) ([]string, error)
 }
 
 // ErrTransport marks a failure to reach or talk to the host.
@@ -59,9 +73,12 @@ var ErrTransport = errors.New("ssh transport failure")
 type OpenSSH struct {
 	// Binary is the ssh executable. Defaults to "ssh".
 	Binary string
-	// KnownHostsFile pins host keys for seed runs. New hosts are accepted on
-	// first use and changed keys are rejected. Empty uses the ssh default.
-	KnownHostsFile string
+	// KeyscanBinary is the ssh-keyscan executable. Defaults to
+	// "ssh-keyscan".
+	KeyscanBinary string
+	// KnownHostsDir is a private directory where Run writes a known_hosts
+	// file holding exactly the target's pinned keys. Required.
+	KnownHostsDir string
 	// IdentityFile optionally selects a private key file.
 	IdentityFile string
 	// ConnectTimeout defaults to 15 seconds.
@@ -70,7 +87,14 @@ type OpenSSH struct {
 
 // Run implements [Runner].
 func (o *OpenSSH) Run(ctx context.Context, t Target, c Command) (Result, error) {
-	args, err := o.args(t, c)
+	kh, content, err := o.knownHosts(t)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := os.WriteFile(kh, []byte(content), 0o600); err != nil {
+		return Result{}, fmt.Errorf("write pinned host keys: %w", err)
+	}
+	args, err := o.args(t, c, kh)
 	if err != nil {
 		return Result{}, err
 	}
@@ -99,16 +123,89 @@ func (o *OpenSSH) Run(ctx context.Context, t Target, c Command) (Result, error) 
 	}
 }
 
-func (o *OpenSSH) args(t Target, c Command) ([]string, error) {
+// ScanHostKeys implements [Runner] with ssh-keyscan.
+func (o *OpenSSH) ScanHostKeys(ctx context.Context, t Target) ([]string, error) {
+	if !validSSHWord(t.Host) {
+		return nil, fmt.Errorf("invalid ssh host %q", t.Host)
+	}
+	bin := o.KeyscanBinary
+	if bin == "" {
+		bin = "ssh-keyscan"
+	}
+	var stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, bin, "-T", "15", "-t", "ed25519,ecdsa,rsa", "-p", strconv.Itoa(portOf(t)), "--", t.Host)
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("%w: scan host keys of %s: %w: %s", ErrTransport, t.Host, err, tail(stderr.String()))
+	}
+	keys := parseKeyscan(string(out))
+	if len(keys) == 0 {
+		return nil, fmt.Errorf("%w: %s returned no host keys", ErrTransport, t.Host)
+	}
+	return keys, nil
+}
+
+// parseKeyscan turns ssh-keyscan output into sorted "<type> <base64>" keys.
+func parseKeyscan(out string) []string {
+	var keys []string
+	for line := range strings.Lines(out) {
+		f := strings.Fields(line)
+		if len(f) < 3 || strings.HasPrefix(f[0], "#") || !validKeyType(f[1]) {
+			continue
+		}
+		keys = append(keys, f[1]+" "+f[2])
+	}
+	slices.Sort(keys)
+	return slices.Compact(keys)
+}
+
+func validKeyType(t string) bool {
+	return strings.HasPrefix(t, "ssh-") || strings.HasPrefix(t, "ecdsa-") || strings.HasPrefix(t, "sk-")
+}
+
+func portOf(t Target) int {
+	if t.Port == 0 {
+		return 22
+	}
+	return t.Port
+}
+
+// hostKeyAlias names the target in the pinned known_hosts file, so keys
+// recorded for one endpoint never authenticate another.
+func hostKeyAlias(t Target) string {
+	return fmt.Sprintf("munibot-seed-%s-%d", strings.NewReplacer(":", "_", "[", "", "]", "").Replace(t.Host), portOf(t))
+}
+
+// knownHosts returns the path and content of the pinned known_hosts file.
+func (o *OpenSSH) knownHosts(t Target) (string, string, error) {
+	if o.KnownHostsDir == "" {
+		return "", "", errors.New("openssh runner: KnownHostsDir is required")
+	}
+	if len(t.HostKeys) == 0 {
+		return "", "", fmt.Errorf("refusing to connect to %s: no pinned host keys", t.Host)
+	}
+	if !validSSHWord(t.Host) {
+		return "", "", fmt.Errorf("invalid ssh host %q", t.Host)
+	}
+	alias := hostKeyAlias(t)
+	var b strings.Builder
+	for _, k := range t.HostKeys {
+		f := strings.Fields(k)
+		if len(f) != 2 || !validKeyType(f[0]) {
+			return "", "", fmt.Errorf("invalid pinned host key for %s", t.Host)
+		}
+		fmt.Fprintf(&b, "%s %s %s\n", alias, f[0], f[1])
+	}
+	return filepath.Join(o.KnownHostsDir, "known_hosts-"+alias), b.String(), nil
+}
+
+func (o *OpenSSH) args(t Target, c Command, knownHostsFile string) ([]string, error) {
 	if !validSSHWord(t.Host) {
 		return nil, fmt.Errorf("invalid ssh host %q", t.Host)
 	}
 	if !validSSHWord(t.User) {
 		return nil, fmt.Errorf("invalid ssh user %q", t.User)
-	}
-	port := t.Port
-	if port == 0 {
-		port = 22
 	}
 	timeout := o.ConnectTimeout
 	if timeout <= 0 {
@@ -117,13 +214,14 @@ func (o *OpenSSH) args(t Target, c Command) ([]string, error) {
 	args := []string{
 		"-T",
 		"-o", "BatchMode=yes",
-		"-o", "StrictHostKeyChecking=accept-new",
+		"-o", "StrictHostKeyChecking=yes",
+		"-o", "UpdateHostKeys=no",
+		"-o", "GlobalKnownHostsFile=/dev/null",
+		"-o", "UserKnownHostsFile=" + knownHostsFile,
+		"-o", "HostKeyAlias=" + hostKeyAlias(t),
 		"-o", "ConnectTimeout=" + strconv.Itoa(int(timeout.Seconds())),
-		"-p", strconv.Itoa(port),
+		"-p", strconv.Itoa(portOf(t)),
 		"-l", t.User,
-	}
-	if o.KnownHostsFile != "" {
-		args = append(args, "-o", "UserKnownHostsFile="+o.KnownHostsFile)
 	}
 	if o.IdentityFile != "" {
 		args = append(args, "-i", o.IdentityFile, "-o", "IdentitiesOnly=yes")

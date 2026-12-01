@@ -13,6 +13,7 @@ packages:
   - ca-certificates
   - curl
   - gnupg
+  - jq
   - ufw
 runcmd:
   - [install, -d, -m, "0755", /var/lib/munibot-seed]

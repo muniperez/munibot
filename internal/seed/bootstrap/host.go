@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/muniperez/munibot/internal/seed"
@@ -18,7 +19,7 @@ func hostReadyStage(cfg *Config) *stage {
 				modeErr = fmt.Errorf("host bootstrap supports access mode %q only, got %q", seed.AccessTailscale, in.Access.Mode)
 			}
 			return seed.StagePlan{
-				Summary: "Wait for cloud-init and install base packages (ca-certificates, curl, gnupg, ufw) on Debian or Ubuntu",
+				Summary: "Wait for cloud-init and install base packages (ca-certificates, curl, gnupg, jq, ufw) on Debian or Ubuntu",
 				Checks: []seed.Check{
 					checkResult("bootstrap settings", errors.Join(errs...), true),
 					checkResult("bootstrap access mode", modeErr, true),
@@ -26,6 +27,9 @@ func hostReadyStage(cfg *Config) *stage {
 				Assumptions: []string{
 					fmt.Sprintf("Initial SSH reaches the server's public address (output %q) on port 22 as %q with the provider-installed key; the provider stage itemizes that temporary inbound exception, and the firewall stage blocks it on the host once Tailscale SSH works.", cfg.AddressOutput, s.sshUser),
 					"Cloud-init user-data contains no secrets; credentials are sent only over SSH stdin.",
+				},
+				Warnings: []string{
+					fmt.Sprintf("Unless the provider stage records the server's SSH host keys from an authenticated channel (output %q), the first SSH connection trusts the host keys it is shown (TOFU). That connection sends no secrets; the keys are journaled and every later connection, including those that send credentials, must present the same keys.", cfg.HostKeysOutput),
 				},
 				Compensation: "None needed; package installation is idempotent and resume re-runs it.",
 			}
@@ -35,7 +39,7 @@ func hostReadyStage(cfg *Config) *stage {
 				`. /etc/os-release`,
 				`case "${ID:-}" in debian|ubuntu) ;; *) echo "unsupported host OS ${ID:-unknown}; Debian or Ubuntu is required" >&2; exit 4 ;; esac`,
 				`test -f `+readyMarker+` || exit 3`,
-				`for c in curl gpg ufw; do command -v "$c" >/dev/null 2>&1 || exit 3; done`,
+				`for c in curl gpg jq ufw; do command -v "$c" >/dev/null 2>&1 || exit 3; done`,
 			)})
 			return ok, err
 		},
@@ -44,7 +48,7 @@ func hostReadyStage(cfg *Config) *stage {
 				`if command -v cloud-init >/dev/null 2>&1; then cloud-init status --wait >/dev/null 2>&1 || true; fi`,
 				`export DEBIAN_FRONTEND=noninteractive`,
 				`apt-get update -q`,
-				`apt-get install -y -q ca-certificates curl gnupg ufw`,
+				`apt-get install -y -q ca-certificates curl gnupg jq ufw`,
 				`install -d -m 0755 /var/lib/munibot-seed`,
 				`touch `+readyMarker,
 			)})
@@ -52,6 +56,10 @@ func hostReadyStage(cfg *Config) *stage {
 		},
 	}
 }
+
+// dockerKeyFingerprint pins Docker's apt repository signing key
+// (download.docker.com/linux/<distro>/gpg).
+const dockerKeyFingerprint = "9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
 
 func dockerStage(cfg *Config) *stage {
 	check := Command{Name: "docker.check", Script: script(
@@ -63,7 +71,7 @@ func dockerStage(cfg *Config) *stage {
 		cfg: cfg, name: StageDocker, phase: seed.StateConfiguring,
 		plan: func(seed.Inputs, settings, []error) seed.StagePlan {
 			return seed.StagePlan{
-				Summary: "Install Docker Engine from Docker's apt repository and enable it",
+				Summary: "Install Docker Engine from Docker's apt repository, pinning its signing key fingerprint " + dockerKeyFingerprint + ", and enable it",
 				Outputs: []string{OutputDockerVersion},
 				Warnings: []string{
 					"Docker Engine is installed at the repository's current stable version; the installed version is recorded as an output.",
@@ -78,16 +86,18 @@ func dockerStage(cfg *Config) *stage {
 			return true, h.sc.RecordOutput(ctx, OutputDockerVersion, strings.TrimSpace(out))
 		},
 		apply: func(ctx context.Context, h *host) error {
-			_, err := h.exec(ctx, Command{Name: "docker.apply", Script: script(
-				`export DEBIAN_FRONTEND=noninteractive`,
-				`. /etc/os-release`,
-				`install -m 0755 -d /etc/apt/keyrings`,
-				`curl --fail --silent --show-error --location --proto '=https' "https://download.docker.com/linux/$ID/gpg" -o /etc/apt/keyrings/docker.asc`,
-				`chmod a+r /etc/apt/keyrings/docker.asc`,
-				`echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/$ID $VERSION_CODENAME stable" > /etc/apt/sources.list.d/docker.list`,
-				`apt-get update -q`,
-				`apt-get install -y -q docker-ce docker-ce-cli containerd.io docker-buildx-plugin`,
-				`systemctl enable --now docker`,
+			_, err := h.exec(ctx, Command{Name: "docker.apply", Script: script(slices.Concat(
+				[]string{
+					`export DEBIAN_FRONTEND=noninteractive`,
+					`. /etc/os-release`,
+				},
+				pinnedAptRepo("docker", "https://download.docker.com/linux/$ID/gpg", dockerKeyFingerprint,
+					"/etc/apt/keyrings/docker.asc", "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/$ID $VERSION_CODENAME stable"),
+				[]string{
+					`apt-get update -q`,
+					`apt-get install -y -q docker-ce docker-ce-cli containerd.io docker-buildx-plugin`,
+					`systemctl enable --now docker`,
+				})...,
 			)})
 			return err
 		},
@@ -111,19 +121,46 @@ policy:
 `, databaseURLPath, s.daemonNode, tsnetStateDir, daemonAuthKeyPath)
 }
 
+// releaseShell defines shell variables for the pinned release (tag, arch,
+// archive, cache) and verify_release DIR, which checks DIR/checksums.txt
+// against the plan digest and DIR/$archive against its single entry.
+func releaseShell(s settings) string {
+	return strings.Join([]string{
+		`case "$(uname -m)" in x86_64|amd64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; *) echo "unsupported architecture $(uname -m)" >&2; exit 4 ;; esac`,
+		`tag=` + shellQuote(s.release),
+		`archive="munibot_${tag#v}_linux_${arch}.tar.gz"`,
+		`cache=/var/cache/munibot/releases/$tag`,
+		`verify_release() {`,
+		`  echo ` + shellQuote(s.checksumsSHA+"  checksums.txt") + ` | (cd "$1" && sha256sum --check --status -) || { echo "checksums.txt in $1 does not match the approved digest" >&2; return 1; }`,
+		`  line=$(awk -v name="$archive" '$2 == name { line = $0; n++ } END { if (n != 1) exit 1; print line }' "$1/checksums.txt") || { echo "checksums.txt has no single entry for $archive" >&2; return 1; }`,
+		`  printf '%s\n' "$line" | (cd "$1" && sha256sum --check --status -) || { echo "$archive in $1 does not match checksums.txt" >&2; return 1; }`,
+		`}`,
+	}, "\n")
+}
+
 func munibotStage(cfg *Config) *stage {
-	check := Command{Name: "munibot.check", Script: script(
-		`if [ -x /usr/local/bin/munibot ]; then /usr/local/bin/munibot version; else exit 3; fi`,
-		`test -f /etc/systemd/system/munibot.service || exit 3`,
-		`systemctl is-enabled --quiet munibot || exit 3`,
-		`test -f `+configPath+` || exit 3`,
-		`id -nG munibot | tr ' ' '\n' | grep -qx docker || exit 3`,
-	)}
+	// The installed binary is compared with the verified release archive
+	// before it is ever run, including by this check.
+	checkCmd := func(s settings) Command {
+		return Command{Name: "munibot.check", Script: script(
+			`test -x /usr/local/bin/munibot || exit 3`,
+			releaseShell(s),
+			`if ! verify_release "$cache" 2>/dev/null || ! tar -xzOf "$cache/$archive" munibot | cmp -s - /usr/local/bin/munibot; then`,
+			`  echo "/usr/local/bin/munibot is not the verified MuniBot $tag release binary; remove it or upgrade separately" >&2`,
+			`  exit 4`,
+			`fi`,
+			`/usr/local/bin/munibot version`,
+			`test -f /etc/systemd/system/munibot.service || exit 3`,
+			`systemctl is-enabled --quiet munibot || exit 3`,
+			`test -f `+configPath+` || exit 3`,
+			`id -nG munibot | tr ' ' '\n' | grep -qx docker || exit 3`,
+		)}
+	}
 	return &stage{
 		cfg: cfg, name: StageMuniBot, phase: seed.StateConfiguring,
 		plan: func(_ seed.Inputs, s settings, _ []error) seed.StagePlan {
 			return seed.StagePlan{
-				Summary: fmt.Sprintf("Install MuniBot %s with the release's deploy/install.sh (checksum-verified), add the munibot user to the docker group, and write %s if absent", s.release, configPath),
+				Summary: fmt.Sprintf("Install MuniBot %s with the release's deploy/install.sh, add the munibot user to the docker group, and write %s if absent. install.sh must match SHA-256 %s and the release archive must match checksums.txt with SHA-256 %s, before and after installation; nothing from the release runs until both match.", s.release, configPath, s.installerSHA, s.checksumsSHA),
 				Outputs: []string{OutputMuniBotVersion},
 				Warnings: []string{
 					"The munibot service user joins the docker group, which is root-equivalent on the host; worker sandboxes need it.",
@@ -132,7 +169,7 @@ func munibotStage(cfg *Config) *stage {
 			}
 		},
 		check: func(ctx context.Context, h *host) (bool, error) {
-			ok, out, err := h.probe(ctx, check)
+			ok, out, err := h.probe(ctx, checkCmd(h.s))
 			if err != nil {
 				return false, err
 			}
@@ -146,15 +183,34 @@ func munibotStage(cfg *Config) *stage {
 			return true, h.sc.RecordOutput(ctx, OutputMuniBotVersion, installed)
 		},
 		apply: func(ctx context.Context, h *host) error {
-			url := fmt.Sprintf(installScriptURL, h.s.release)
 			_, err := h.exec(ctx, Command{
 				Name: "munibot.apply",
 				Script: script(
 					`umask 077`,
-					`install -d -m 0700 /run/munibot-seed`,
-					`curl --fail --silent --show-error --location --proto '=https' -o /run/munibot-seed/install.sh `+shellQuote(url),
-					`sh /run/munibot-seed/install.sh `+shellQuote(h.s.release),
-					`rm -f /run/munibot-seed/install.sh`,
+					`dir=/run/munibot-seed/release`,
+					`rm -rf "$dir"`,
+					`install -d -m 0700 /run/munibot-seed "$dir"`,
+					`trap 'rm -rf "$dir"; if [ -e `+configPath+`.seed-hold ]; then mv -f `+configPath+`.seed-hold `+configPath+`; fi' EXIT`,
+					releaseShell(h.s),
+					`release_url=`+shellQuote(fmt.Sprintf(releaseDownloadURL, h.s.release)),
+					`curl --fail --silent --show-error --location --proto '=https' -o "$dir/install.sh" `+shellQuote(fmt.Sprintf(installScriptURL, h.s.release)),
+					`echo `+shellQuote(h.s.installerSHA+"  install.sh")+` | (cd "$dir" && sha256sum --check --status -) || { echo "install.sh does not match the approved digest" >&2; exit 4; }`,
+					`curl --fail --silent --show-error --location --proto '=https' -o "$dir/checksums.txt" "$release_url/checksums.txt"`,
+					`curl --fail --silent --show-error --location --proto '=https' -o "$dir/$archive" "$release_url/$archive"`,
+					`verify_release "$dir" || exit 4`,
+					`tar -xzf "$dir/$archive" -C "$dir" munibot`,
+					// install.sh restarts the service when a config exists; hold
+					// it aside so nothing from the release runs before the
+					// post-install check.
+					`if [ -e `+configPath+` ]; then mv -f `+configPath+` `+configPath+`.seed-hold; fi`,
+					`sh "$dir/install.sh" "$tag"`,
+					`if ! verify_release "$cache" || ! cmp -s "$dir/munibot" /usr/local/bin/munibot; then`,
+					`  systemctl disable --now munibot.service >/dev/null 2>&1 || true`,
+					`  rm -f /usr/local/bin/munibot`,
+					`  echo "installed MuniBot does not match the verified release archive; removed it" >&2`,
+					`  exit 4`,
+					`fi`,
+					`if [ -e `+configPath+`.seed-hold ]; then mv -f `+configPath+`.seed-hold `+configPath+`; fi`,
 					`usermod -aG docker munibot`,
 					`install -d -o root -g munibot -m 0750 `+secretsDir,
 					`if [ ! -e `+configPath+` ]; then`,

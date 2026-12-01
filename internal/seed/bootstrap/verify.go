@@ -3,6 +3,8 @@ package bootstrap
 import (
 	"context"
 	"fmt"
+	"io"
+	"net/http"
 	"net/netip"
 	"strings"
 
@@ -49,12 +51,14 @@ func publicListeners(out string) []string {
 }
 
 func verifyStage(cfg *Config) *stage {
-	const listenersMark, statusMark = "--- listeners", "--- tailscale"
+	const listenersMark, nodeMark = "--- listeners", "--- node"
 	check := Command{Name: "verify.check", Script: script(
 		`systemctl is-active --quiet munibot || { echo "munibot service is not active"; exit 3; }`,
 		`ufw status | grep -qx 'Status: active' || { echo "host firewall is not active"; exit 3; }`,
 		`echo '`+listenersMark+`'`,
 		`ss -Hltn`,
+		`echo '`+nodeMark+`'`,
+		daemonNodeIDScript,
 		`echo '`+statusMark+`'`,
 		`tailscale status --json`,
 	)}
@@ -66,41 +70,32 @@ func verifyStage(cfg *Config) *stage {
 		if !ok {
 			return false, strings.TrimSpace(out), nil
 		}
-		before, status, found := strings.Cut(out, statusMark)
-		_, listeners, found2 := strings.Cut(before, listenersMark)
+		_, rest, found := strings.Cut(out, listenersMark)
+		listeners, node, found2 := strings.Cut(rest, nodeMark)
 		if !found || !found2 {
 			return false, "", seed.Transient(fmt.Errorf("unexpected verify output"))
 		}
 		if bad := publicListeners(listeners); len(bad) > 0 {
 			return false, "", seed.NeedsOperator(fmt.Errorf("public TCP listeners found on the host: %s; application access must stay private", strings.Join(bad, ", ")))
 		}
-		st, err := parseStatus(status)
-		if err != nil {
-			return false, "", seed.Transient(err)
+		p, _, reason, err := parseDaemon(h, check.Name, node)
+		if err != nil || p == nil {
+			return false, reason, err
 		}
-		p := st.peer(h.s.daemonNode)
-		if p == nil {
-			return false, fmt.Sprintf("daemon node %q is not online in the tailnet", h.s.daemonNode), nil
-		}
-		url := "https://" + dnsName(p)
-		if h.cfg.ProbeConsole != nil {
-			if err := h.cfg.ProbeConsole(ctx, url); err != nil {
-				return false, fmt.Sprintf("console %s is not reachable over the tailnet: %v", url, h.sc.Redact(err.Error())), nil
-			}
+		url := "https://" + h.s.hostname
+		if err := h.cfg.ProbeConsole(ctx, url); err != nil {
+			return false, fmt.Sprintf("console %s did not pass its HTTPS health check over the tailnet: %v", url, h.sc.Redact(err.Error())), nil
 		}
 		return true, "", h.sc.RecordOutput(ctx, OutputConsoleURL, url)
 	}
 	return &stage{
 		cfg: cfg, name: StageVerify, phase: seed.StateVerifying, tailnet: true,
-		plan: func(seed.Inputs, settings, []error) seed.StagePlan {
-			sp := seed.StagePlan{
-				Summary: "Verify over the tailnet that munibot is active, its node is online, the host firewall is enabled, and no public TCP listener exists other than sshd (blocked by the firewall)",
-				Outputs: []string{OutputConsoleURL},
+		plan: func(_ seed.Inputs, s settings, _ []error) seed.StagePlan {
+			return seed.StagePlan{
+				Summary:     fmt.Sprintf("Verify over the tailnet that munibot is active, its node is online as the approved %q, the host firewall is enabled, and no public TCP listener exists other than sshd (blocked by the firewall); then require https://%s%s to answer 200 from this machine with a valid TLS certificate", s.hostname, s.hostname, cfg.HealthPath),
+				Outputs:     []string{OutputConsoleURL},
+				Assumptions: []string{"This machine is on the tailnet and resolves MagicDNS names, so it can reach the private console."},
 			}
-			if cfg.ProbeConsole == nil {
-				sp.Warnings = append(sp.Warnings, "Private HTTPS reachability of the console is not probed from this machine; open the console URL from a tailnet device to confirm it.")
-			}
-			return sp
 		},
 		check: func(ctx context.Context, h *host) (bool, error) {
 			ok, reason, err := evaluate(ctx, h)
@@ -119,5 +114,32 @@ func verifyStage(cfg *Config) *stage {
 			}
 			return nil
 		},
+	}
+}
+
+// httpsProbe returns the default console probe: a GET of base+path that
+// must return 200 over HTTPS with standard certificate verification.
+func httpsProbe(client *http.Client, path string) func(ctx context.Context, base string) error {
+	return func(ctx context.Context, base string) error {
+		if !strings.HasPrefix(base, "https://") {
+			return fmt.Errorf("console URL %q is not HTTPS", base)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
+		if err != nil {
+			return err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		if resp.TLS == nil {
+			return fmt.Errorf("%s was not served over TLS", req.URL)
+		}
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("%s returned %s", req.URL, resp.Status)
+		}
+		return nil
 	}
 }

@@ -20,19 +20,26 @@ import (
 // [EnrollmentPendingFile] (mode 0600, owner munibot). It never contains the
 // code itself.
 //
-// The daemon accepts a code only from a Tailscale-authenticated human, only
-// before ExpiresAt, and only once: it compares [HashEnrollmentCode] of the
-// submitted code with CodeSHA256 in constant time, binds the owner in one
-// transaction, and then atomically renames the file to
-// [EnrollmentConsumedFile] (adding ConsumedAt) so the code cannot be reused
-// and seed can observe that enrollment finished.
+// The daemon accepts a code only from a Tailscale-authenticated human whose
+// WhoIs UserProfile.ID equals TailscaleUserID, only before ExpiresAt, and
+// only once: it compares [HashEnrollmentCode] of the submitted code with
+// CodeSHA256 in constant time, binds that user as owner in one transaction,
+// and then atomically renames the file to [EnrollmentConsumedFile] (adding
+// ConsumedAt) so the code cannot be reused and seed can observe that
+// enrollment finished. A record without TailscaleUserID is invalid.
 type EnrollmentRecord struct {
-	Version    int        `json:"version"`
-	CodeSHA256 string     `json:"code_sha256"`
-	IssuedAt   time.Time  `json:"issued_at"`
-	ExpiresAt  time.Time  `json:"expires_at"`
-	RunID      string     `json:"run_id"`
-	ConsumedAt *time.Time `json:"consumed_at,omitempty"`
+	Version    int    `json:"version"`
+	CodeSHA256 string `json:"code_sha256"`
+	// TailscaleUserID is the stable numeric Tailscale user ID approved in
+	// the plan's owner identity.
+	TailscaleUserID string `json:"tailscale_user_id"`
+	// TailscaleLoginName is informational; the daemon must match on
+	// TailscaleUserID.
+	TailscaleLoginName string     `json:"tailscale_login_name,omitempty"`
+	IssuedAt           time.Time  `json:"issued_at"`
+	ExpiresAt          time.Time  `json:"expires_at"`
+	RunID              string     `json:"run_id"`
+	ConsumedAt         *time.Time `json:"consumed_at,omitempty"`
 }
 
 // NormalizeEnrollmentCode removes separators and whitespace and upper-cases
@@ -72,6 +79,40 @@ func newEnrollmentCode() (string, error) {
 
 func enrollmentURL(dns string) string { return "https://" + dns + "/enroll" }
 
+// ownerIdentityError validates the plan's owner identity.
+func ownerIdentityError(id string) error {
+	if userIDPattern.MatchString(id) || loginPattern.MatchString(id) {
+		return nil
+	}
+	return fmt.Errorf("owner.identity must be the owner's numeric Tailscale user ID or Tailscale login name, got %q", id)
+}
+
+// matchesOwner reports whether a record is bound to the plan's owner.
+func matchesOwner(rec EnrollmentRecord, identity string) bool {
+	if rec.TailscaleUserID == "" {
+		return false
+	}
+	if userIDPattern.MatchString(identity) {
+		return rec.TailscaleUserID == identity
+	}
+	return strings.EqualFold(rec.TailscaleLoginName, identity)
+}
+
+// resolveOwner finds the plan's owner among the users visible to the host
+// in `tailscale status --json` and returns their stable user ID.
+func resolveOwner(st *tsStatus, identity string) (tsUser, error) {
+	var found []tsUser
+	for _, u := range st.User {
+		if u.ID.String() == identity || strings.EqualFold(u.LoginName, identity) {
+			found = append(found, u)
+		}
+	}
+	if len(found) != 1 || !userIDPattern.MatchString(found[0].ID.String()) {
+		return tsUser{}, seed.NeedsOperator(fmt.Errorf("owner %q is not a single Tailscale user visible to the host; sign in to the tailnet as the owner on a device the host can see, or correct owner.identity", identity))
+	}
+	return found[0], nil
+}
+
 func enrollmentStage(cfg *Config) *stage {
 	check := Command{Name: "owner_enrollment.check", Script: script(
 		`if [ -f `+EnrollmentConsumedFile+` ]; then echo consumed; cat `+EnrollmentConsumedFile+`;`,
@@ -85,12 +126,17 @@ func enrollmentStage(cfg *Config) *stage {
 			if in.Owner.Method != OwnerMethodEnrollmentCode {
 				methodErr = fmt.Errorf("owner.method must be %q, got %q", OwnerMethodEnrollmentCode, in.Owner.Method)
 			}
+			idErr := ownerIdentityError(in.Owner.Identity)
 			return seed.StagePlan{
-				Summary: fmt.Sprintf("Issue a single-use owner enrollment code valid for %s; only its SHA-256 hash is written to the host", s.enrollmentTTL),
-				Checks:  []seed.Check{checkResult("owner enrollment method", methodErr, true)},
-				Outputs: []string{OutputEnrollmentURL, OutputEnrollExpiresAt},
+				Summary: fmt.Sprintf("Issue a single-use owner enrollment code valid for %s, bound to Tailscale user %q; only its SHA-256 hash and the owner's stable Tailscale user ID are written to the host", s.enrollmentTTL, in.Owner.Identity),
+				Checks: []seed.Check{
+					checkResult("owner enrollment method", methodErr, true),
+					checkResult("owner identity", idErr, true),
+				},
+				Outputs: []string{OutputOwnerUserID, OutputEnrollmentURL, OutputEnrollExpiresAt},
 				Assumptions: []string{
-					"The owner redeems the code in the private console from a device signed in to the tailnet as a human user; the daemon binds that Tailscale identity, never the munibot node identity.",
+					"The owner redeems the code in the private console from a device signed in to the tailnet as the approved user; the daemon accepts it only from that Tailscale user ID, never from another user or the munibot node identity.",
+					"The owner's Tailscale user is visible to the host (for example, the operator's own device is on the tailnet) so its stable user ID can be resolved.",
 				},
 				Warnings: []string{
 					"The enrollment code is shown once on this terminal and is never journaled. If it is lost, let it expire and resume to issue a new one.",
@@ -107,14 +153,21 @@ func enrollmentStage(cfg *Config) *stage {
 			if err != nil {
 				return false, seed.Transient(err)
 			}
+			identity := h.sc.Plan.Inputs.Owner.Identity
 			switch state {
 			case "consumed":
+				if !matchesOwner(rec, identity) {
+					return false, seed.NeedsOperator(fmt.Errorf("the daemon already enrolled Tailscale user %q, not the approved owner %q", rec.TailscaleUserID, identity))
+				}
 			case "pending":
-				if !h.cfg.Now().Before(rec.ExpiresAt) {
+				if !h.cfg.Now().Before(rec.ExpiresAt) || !matchesOwner(rec, identity) {
 					return false, nil
 				}
 			default:
 				return false, nil
+			}
+			if err := h.sc.RecordOutput(ctx, OutputOwnerUserID, rec.TailscaleUserID); err != nil {
+				return false, err
 			}
 			dns, err := h.output(OutputDaemonDNSName)
 			if err != nil {
@@ -130,6 +183,18 @@ func enrollmentStage(cfg *Config) *stage {
 			if err != nil {
 				return err
 			}
+			_, out, err := h.probe(ctx, Command{Name: "owner_enrollment.users", Script: script(`tailscale status --json`)})
+			if err != nil {
+				return err
+			}
+			st, err := parseStatus(out)
+			if err != nil {
+				return seed.Transient(err)
+			}
+			owner, err := resolveOwner(st, h.sc.Plan.Inputs.Owner.Identity)
+			if err != nil {
+				return err
+			}
 			code, err := newEnrollmentCode()
 			if err != nil {
 				return err
@@ -137,6 +202,7 @@ func enrollmentStage(cfg *Config) *stage {
 			now := h.cfg.Now().UTC().Truncate(time.Second)
 			rec := EnrollmentRecord{
 				Version: 1, CodeSHA256: HashEnrollmentCode(code),
+				TailscaleUserID: owner.ID.String(), TailscaleLoginName: owner.LoginName,
 				IssuedAt: now, ExpiresAt: now.Add(h.s.enrollmentTTL), RunID: h.sc.RunID,
 			}
 			body, err := json.Marshal(rec)

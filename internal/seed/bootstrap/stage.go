@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,7 +26,8 @@ type stage struct {
 	cfg   *Config
 	name  string
 	phase seed.State
-	// tailnet selects the host's tailnet address instead of its public one.
+	// tailnet requires the host's tailnet address. Every stage uses it once
+	// it is recorded.
 	tailnet bool
 	plan    func(in seed.Inputs, s settings, settingErrs []error) seed.StagePlan
 	check   func(ctx context.Context, h *host) (bool, error)
@@ -43,7 +45,7 @@ func (st *stage) Describe(_ context.Context, pc seed.PlanContext) (seed.StagePla
 }
 
 func (st *stage) Check(ctx context.Context, sc *seed.StageContext) (bool, error) {
-	h, err := st.host(sc)
+	h, err := st.host(ctx, sc)
 	if err != nil {
 		return false, err
 	}
@@ -51,7 +53,7 @@ func (st *stage) Check(ctx context.Context, sc *seed.StageContext) (bool, error)
 }
 
 func (st *stage) Apply(ctx context.Context, sc *seed.StageContext) error {
-	h, err := st.host(sc)
+	h, err := st.host(ctx, sc)
 	if err != nil {
 		return err
 	}
@@ -67,18 +69,10 @@ type host struct {
 	log    *slog.Logger
 }
 
-func (st *stage) host(sc *seed.StageContext) (*host, error) {
+func (st *stage) host(ctx context.Context, sc *seed.StageContext) (*host, error) {
 	s, errs := parseSettings(sc.Plan.Inputs)
 	if len(errs) > 0 {
 		return nil, seed.NeedsOperator(fmt.Errorf("invalid bootstrap settings: %w", errors.Join(errs...)))
-	}
-	key, after := st.cfg.AddressOutput, "provider"
-	if st.tailnet {
-		key, after = OutputHostTailnetIP, StageTailscaleHost
-	}
-	addr, ok := sc.Output(key)
-	if !ok || addr == "" {
-		return nil, seed.NeedsOperator(fmt.Errorf("host address output %q is not recorded; the %s stage must succeed first", key, after))
 	}
 	log := st.cfg.Logger
 	if log == nil {
@@ -87,11 +81,83 @@ func (st *stage) host(sc *seed.StageContext) (*host, error) {
 	if log == nil {
 		log = slog.Default()
 	}
+	t, err := st.target(ctx, sc, s)
+	if err != nil {
+		return nil, err
+	}
 	return &host{
-		cfg: st.cfg, sc: sc, s: s,
-		target: Target{Host: addr, Port: 22, User: s.sshUser},
-		log:    log.With("stage", st.name, "host", addr),
+		cfg: st.cfg, sc: sc, s: s, target: t,
+		log: log.With("stage", st.name, "host", t.Host),
 	}, nil
+}
+
+// target selects the endpoint and its pinned host keys. Once the host's
+// tailnet address is recorded every stage uses it, because the firewall may
+// already block public SSH. Before that, the public endpoint's keys come
+// from the provider or, on first contact, from a scan that is journaled so
+// every later connection is pinned to it.
+func (st *stage) target(ctx context.Context, sc *seed.StageContext, s settings) (Target, error) {
+	if ip, ok := sc.Output(OutputHostTailnetIP); ok && ip != "" {
+		keys := splitKeys(outputOr(sc, OutputTailnetSSHKeys))
+		if len(keys) == 0 {
+			return Target{}, seed.NeedsOperator(fmt.Errorf("output %q is not recorded; resume from the %s stage", OutputTailnetSSHKeys, StageTailscaleHost))
+		}
+		return Target{Host: ip, Port: 22, User: s.sshUser, HostKeys: keys}, nil
+	}
+	if st.tailnet {
+		return Target{}, seed.NeedsOperator(fmt.Errorf("host address output %q is not recorded; the %s stage must succeed first", OutputHostTailnetIP, StageTailscaleHost))
+	}
+	addr, ok := sc.Output(st.cfg.AddressOutput)
+	if !ok || addr == "" {
+		return Target{}, seed.NeedsOperator(fmt.Errorf("host address output %q is not recorded; the provider stage must succeed first", st.cfg.AddressOutput))
+	}
+	t := Target{Host: addr, Port: 22, User: s.sshUser}
+	if t.HostKeys = splitKeys(outputOr(sc, OutputHostSSHKeys)); len(t.HostKeys) > 0 {
+		return t, nil
+	}
+	t.HostKeys = splitKeys(outputOr(sc, st.cfg.HostKeysOutput))
+	if len(t.HostKeys) == 0 {
+		if st.name != StageHostReady {
+			return Target{}, seed.NeedsOperator(fmt.Errorf("output %q is not recorded; resume from the %s stage", OutputHostSSHKeys, StageHostReady))
+		}
+		// Trust on first use. host_ready sends no secrets, and the keys
+		// are journaled before any command runs.
+		keys, err := st.cfg.Runner.ScanHostKeys(ctx, t)
+		if err != nil {
+			return Target{}, seed.Transient(err)
+		}
+		if t.HostKeys = splitKeys(joinKeys(keys)); len(t.HostKeys) == 0 {
+			return Target{}, seed.Transient(fmt.Errorf("no valid host keys scanned from %s", addr))
+		}
+	}
+	if err := sc.RecordOutput(ctx, OutputHostSSHKeys, joinKeys(t.HostKeys)); err != nil {
+		return Target{}, err
+	}
+	return t, nil
+}
+
+func outputOr(sc *seed.StageContext, key string) string {
+	v, _ := sc.Output(key)
+	return v
+}
+
+// joinKeys encodes host keys as an output value: sorted, one per line.
+func joinKeys(keys []string) string {
+	var out []string
+	for _, k := range keys {
+		if f := strings.Fields(k); len(f) >= 2 && validKeyType(f[0]) {
+			out = append(out, f[0]+" "+f[1])
+		}
+	}
+	slices.Sort(out)
+	return strings.Join(slices.Compact(out), "\n")
+}
+
+func splitKeys(v string) []string {
+	if v = joinKeys(strings.Split(v, "\n")); v == "" {
+		return nil
+	}
+	return strings.Split(v, "\n")
 }
 
 func (h *host) run(ctx context.Context, c Command) (Result, error) {
