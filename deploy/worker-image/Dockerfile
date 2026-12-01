@@ -25,6 +25,14 @@ COPY package.json package-lock.json /opt/worker-clis/
 RUN cd /opt/worker-clis && npm ci --omit=dev && npm cache clean --force
 ENV PATH=/opt/worker-clis/node_modules/.bin:${PATH}
 
+# Copilot CLI extracts its bundled package, including native addons, into
+# COPILOT_CACHE_HOME on first run. Sandboxes have a read-only root and noexec
+# tmpfs homes, so extract it at build time into a read-only cache.
+ENV COPILOT_CACHE_HOME=/opt/copilot-cache
+RUN HOME=/tmp/copilot-build copilot --no-auto-update version \
+    && rm -rf /tmp/copilot-build \
+    && chmod -R a+rX /opt/copilot-cache
+
 # Reuse the base image's uid 1000 "node" user under a clearer name.
 RUN usermod -l worker -d /home/worker -m node \
     && groupmod -n worker node \

@@ -59,8 +59,14 @@ type Config struct {
 	SessionIDKey []byte
 	// Home is the account's isolated, absolute home directory. Copilot runs
 	// with HOME=Home and COPILOT_HOME=Home/.copilot, so its stored login and
-	// state never come from the host user's home.
+	// state never come from the host user's home. Copilot writes logs,
+	// caches and session state there, so it must be writable.
 	Home string
+	// CredentialDir, when set, is an absolute directory holding a stored
+	// Copilot login (for example a read-only sandbox credential mount). Each
+	// launch copies its .copilot/config.json and .copilot/settings.json into
+	// Home/.copilot first, because Copilot cannot run from a read-only home.
+	CredentialDir string
 	// PassToken forwards COPILOT_GITHUB_TOKEN from the host environment. Set
 	// it only when that variable is scoped to this account. GH_TOKEN,
 	// GITHUB_TOKEN and any other inherited variable are never forwarded.
@@ -94,10 +100,22 @@ type Config struct {
 type isolatedLauncher struct {
 	inner     workers.Launcher
 	home      string
+	credDir   string
 	passToken bool
 }
 
-const envBinary = "/usr/bin/env"
+const (
+	envBinary   = "/usr/bin/env"
+	shellBinary = "/bin/sh"
+)
+
+// seedLogin copies the stored login files from "$1" (the credential
+// directory's .copilot) into the writable COPILOT_HOME as owner-writable
+// files (the source may be read-only), then runs the CLI.
+// Paths are passed as arguments, never interpolated into the script.
+const seedLogin = `set -e; umask 077; mkdir -p "$COPILOT_HOME"; ` +
+	`for f in config.json settings.json; do if [ -f "$1/$f" ]; then rm -f "$COPILOT_HOME/$f"; cat "$1/$f" > "$COPILOT_HOME/$f"; fi; done; ` +
+	`shift; exec "$@"`
 
 // allowlist keeps PATH (and the account token when enabled). Inherited HOME,
 // COPILOT_HOME, GH_TOKEN and GITHUB_TOKEN are always dropped.
@@ -121,11 +139,17 @@ func (l *isolatedLauncher) Start(ctx context.Context, req workers.LaunchRequest)
 		"HOME=" + l.home,
 		"COPILOT_HOME=" + filepath.Join(l.home, ".copilot"),
 		"COPILOT_DISABLE_LOGIN_SHELL_ENV=1",
-		req.Executable,
-	}, req.Args...)
+	}, append(l.seed(), append([]string{req.Executable}, req.Args...)...)...)
 	req.Executable = envBinary
 	req.EnvAllowlist = l.allowlist(req.EnvAllowlist)
 	return l.inner.Start(ctx, req)
+}
+
+func (l *isolatedLauncher) seed() []string {
+	if l.credDir == "" {
+		return nil
+	}
+	return []string{shellBinary, "-c", seedLogin, "copilot-login", filepath.Join(l.credDir, ".copilot")}
 }
 
 // ACPConfig builds the generic ACP configuration for Copilot CLI. A composer
@@ -138,11 +162,21 @@ func ACPConfig(cfg Config) (acp.Config, error) {
 			Diagnostic: "Copilot requires an absolute isolated per-account home directory",
 		}
 	}
+	if cfg.CredentialDir != "" && (!filepath.IsAbs(cfg.CredentialDir) || strings.ContainsRune(cfg.CredentialDir, 0) ||
+		filepath.Clean(cfg.CredentialDir) == filepath.Clean(cfg.Home)) {
+		return acp.Config{}, &workers.Error{
+			Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderCopilot, Transport: workers.ACP,
+			Diagnostic: "Copilot credential directory must be absolute and differ from its home",
+		}
+	}
 	inner := cfg.Launcher
 	if inner == nil {
 		inner = workers.LocalLauncher{}
 	}
 	launcher := &isolatedLauncher{inner: inner, home: filepath.Clean(cfg.Home), passToken: cfg.PassToken}
+	if cfg.CredentialDir != "" {
+		launcher.credDir = filepath.Clean(cfg.CredentialDir)
+	}
 	env := launcher.allowlist(nil)
 	cache := cfg.AuthCache
 	if cache == nil {
@@ -270,12 +304,16 @@ func (p *prober) version(ctx context.Context, dir string) (string, error) {
 }
 
 func (p *prober) verifyPrompt(ctx context.Context) (bool, error) {
-	out, err := p.capture(ctx, p.cfg.Home, "--no-auto-update", "--disable-builtin-mcps", "--no-custom-instructions",
-		"--deny-tool=*", "--silent", "--prompt", "Respond with exactly MUNIBOT_AUTH_OK. Do not use any tools.")
+	args := append([]string{"--no-auto-update", "--disable-builtin-mcps", "--no-custom-instructions"}, denyAllTools...)
+	out, err := p.capture(ctx, p.cfg.Home, append(args, "--silent", "--prompt", "Respond with exactly MUNIBOT_AUTH_OK. Do not use any tools.")...)
 	return normalizeReply(out) == authReply, err
 }
 
 const authReply = "MUNIBOT_AUTH_OK"
+
+// denyAllTools denies every built-in tool kind for the sign-in prompt.
+// Copilot rejects a bare "*" rule ("Invalid rule format").
+var denyAllTools = []string{"--deny-tool=shell", "--deny-tool=write", "--deny-tool=read", "--deny-tool=url", "--deny-tool=memory"}
 
 // normalizeReply accepts only the exact token, optionally wrapped in
 // whitespace, quotes or backticks and followed by "." or "!". Anything else,

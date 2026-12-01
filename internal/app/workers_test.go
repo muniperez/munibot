@@ -119,3 +119,45 @@ func TestSandboxOptionsFromConfig(t *testing.T) {
 		t.Fatal("sandbox user is not the daemon's uid")
 	}
 }
+
+type recordingLauncher struct{ reqs []workers.LaunchRequest }
+
+func (l *recordingLauncher) Start(_ context.Context, r workers.LaunchRequest) (workers.Process, error) {
+	l.reqs = append(l.reqs, r)
+	return nil, errors.New("recorded")
+}
+
+// Copilot cannot run from the read-only credential mount, so its sandbox
+// adapter runs in the writable tmpfs home seeded from the mount.
+func TestCopilotSandboxSeedsWritableHomeFromCredentialMount(t *testing.T) {
+	exe := filepath.Join(t.TempDir(), "copilot")
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\necho 'GitHub Copilot CLI 1.0.117'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c := config.Candidate{Provider: "copilot", Transport: "acp", Model: "auto", Account: "cp"}
+	cfg := config.Workers{
+		Enabled:      []string{"copilot"},
+		Accounts:     []config.Account{{ID: "cp", Provider: "copilot", Version: "1.0.117", Executable: exe, HomeDir: t.TempDir(), CredentialMount: "/run/munibot/credentials/copilot"}},
+		Attestations: []config.Attestation{{Provider: "copilot", Version: "1.0.117", Account: "cp", Transport: "acp", VerifiedAt: "2026-02-03", Claims: []string{"auth"}}},
+		Routes:       config.Routes{Default: config.RoleRoutes{Planner: []config.Candidate{c}}},
+	}
+	regs, _ := buildRegistrations(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if len(regs) != 1 {
+		t.Fatalf("registrations = %d", len(regs))
+	}
+	l := &recordingLauncher{}
+	w, err := regs[0].Build(l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w.Capabilities(t.Context())
+	if len(l.reqs) == 0 {
+		t.Fatal("no sandbox launch")
+	}
+	want := []string{"HOME=" + sandboxHome, "COPILOT_HOME=" + sandboxHome + "/.copilot", "COPILOT_DISABLE_LOGIN_SHELL_ENV=1", "/bin/sh", "-c"}
+	r := l.reqs[0]
+	if len(r.Args) < 9 || !slices.Equal(r.Args[:5], want) || r.Args[7] != "/run/munibot/credentials/copilot/.copilot" ||
+		r.Args[8] != filepath.Join(sandboxCLIDir, "copilot") {
+		t.Fatalf("sandbox launch = %q", r.Args)
+	}
+}

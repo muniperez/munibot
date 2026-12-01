@@ -237,7 +237,8 @@ func TestPromptVerifierUsesIsolatedCopilotAccount(t *testing.T) {
 if [ "$1" = version ]; then echo 'GitHub Copilot CLI 1.0.117'; exit; fi
 [ "$PWD" -ef "$HOME" ] && [ "$COPILOT_HOME" = "$HOME/.copilot" ] || exit 2
 [ -z "$GH_TOKEN$GITHUB_TOKEN$COPILOT_GITHUB_TOKEN" ] || exit 3
-[ "$4" = '--deny-tool=*' ] && [ "$5" = '--silent' ] && [ "$6" = '--prompt' ] || exit 4
+case "$*" in *"--deny-tool=shell --deny-tool=write --deny-tool=read --deny-tool=url --deny-tool=memory --silent --prompt "*) ;; *) exit 4;; esac
+case "$*" in *'--deny-tool=*'*) exit 5;; esac
 ` + tt.reply + "\n"
 			if err := os.WriteFile(exe, []byte(script), 0o700); err != nil {
 				t.Fatal(err)
@@ -259,6 +260,49 @@ if [ "$1" = version ]; then echo 'GitHub Copilot CLI 1.0.117'; exit; fi
 				t.Fatalf("unverified account: %+v, %v", res, err)
 			}
 		})
+	}
+}
+
+func TestCredentialDirSeedsWritableHome(t *testing.T) {
+	root := t.TempDir()
+	home, creds := filepath.Join(root, "home"), filepath.Join(root, "creds")
+	for _, d := range []string{home, filepath.Join(creds, ".copilot")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(creds, ".copilot", "config.json"), []byte("synthetic-login"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(creds, ".copilot"), 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(creds, ".copilot"), 0o700) })
+	exe := filepath.Join(root, "copilot")
+	script := `#!/bin/sh
+[ "$HOME" = "` + home + `" ] && [ "$COPILOT_HOME" = "$HOME/.copilot" ] || exit 2
+[ "$(cat "$COPILOT_HOME/config.json")" = synthetic-login ] || exit 3
+[ ! -e "$COPILOT_HOME/settings.json" ] || exit 4
+touch "$COPILOT_HOME/state" || exit 5
+if [ "$1" = version ]; then echo 'GitHub Copilot CLI 1.0.117'; exit; fi
+echo MUNIBOT_AUTH_OK
+`
+	if err := os.WriteFile(exe, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := ACPConfig(Config{Executable: exe, Home: home, CredentialDir: creds, CredentialRef: testRef, ProbeDir: home, VerifyWithPrompt: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := cfg.Probe(t.Context(), acp.ProbeInput{CredentialRef: testRef, WorkingDir: home})
+	if err != nil || res.Authentication != workers.Supported || res.CLIVersion != "1.0.117" {
+		t.Fatalf("probe = %+v, %v", res, err)
+	}
+	if _, err := ACPConfig(Config{Executable: exe, Home: home, CredentialDir: home, CredentialRef: testRef}); err == nil {
+		t.Fatal("credential dir equal to home accepted")
+	}
+	if _, err := ACPConfig(Config{Executable: exe, Home: home, CredentialDir: "relative", CredentialRef: testRef}); err == nil {
+		t.Fatal("relative credential dir accepted")
 	}
 }
 

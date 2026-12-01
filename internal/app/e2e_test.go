@@ -299,6 +299,8 @@ type fakeGitHub struct {
 	*httptest.Server
 	t      *testing.T
 	remote string
+	// title and body describe the labeled issue.
+	title, body string
 
 	mu       sync.Mutex
 	prs      []fakePR
@@ -306,7 +308,7 @@ type fakeGitHub struct {
 }
 
 func newFakeGitHub(t *testing.T, remote string) *fakeGitHub {
-	f := &fakeGitHub{t: t, remote: remote}
+	f := &fakeGitHub{t: t, remote: remote, title: "Add hello", body: "Please add hello.txt"}
 	f.Server = httptest.NewServer(f)
 	t.Cleanup(f.Close)
 	return f
@@ -326,8 +328,8 @@ func (f *fakeGitHub) draft() (fakePR, bool) {
 var e2eT0 = time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
 
 func (f *fakeGitHub) issue() map[string]any {
-	return map[string]any{"id": 900, "number": 7, "state": "open", "html_url": "https://example.test/o/r/issues/7", "title": "Add hello",
-		"body": "Please add hello.txt", "labels": []map[string]any{{"name": "munibot"}}, "updated_at": e2eT0.Format(time.RFC3339)}
+	return map[string]any{"id": 900, "number": 7, "state": "open", "html_url": "https://example.test/o/r/issues/7", "title": f.title,
+		"body": f.body, "labels": []map[string]any{{"name": "munibot"}}, "updated_at": e2eT0.Format(time.RFC3339)}
 }
 
 func (f *fakeGitHub) pr(p fakePR) map[string]any {
@@ -350,7 +352,7 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case path == "/graphql":
 		_ = enc.Encode(map[string]any{"data": map[string]any{"repository": map[string]any{"databaseId": 42, "issue": map[string]any{
-			"databaseId": 900, "title": "Add hello", "body": "Please add hello.txt", "state": "OPEN",
+			"databaseId": 900, "title": f.title, "body": f.body, "state": "OPEN",
 			"updatedAt": e2eT0.Format(time.RFC3339), "lastEditedAt": nil,
 			"labels": map[string]any{"nodes": []map[string]string{{"name": "munibot"}}},
 		}}}})

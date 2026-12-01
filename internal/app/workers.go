@@ -108,10 +108,15 @@ func buildRegistrations(cfg config.Workers, log *slog.Logger) ([]routing.Registr
 			continue
 		}
 		box := accountWorker{Account: a, auth: auth, authScope: scope, executable: filepath.Join(sandboxCLIDir, providerSpecs[a.Provider].bin), home: a.CredentialMount, probeDir: sandboxWorkDir, verifiedAt: verifiedAt, models: models}
-		if box.home == "" {
+		switch {
+		case box.home == "":
 			// The sandbox runs with an empty tmpfs home, not the probed one,
 			// so it must not reuse (or feed) the host's sign-in verdict.
 			box.home, box.auth = sandboxHome, nil
+		case a.Provider == "copilot":
+			// Copilot cannot run from the read-only credential mount; it
+			// runs in the writable tmpfs home seeded from the mount.
+			box.credDir, box.home = box.home, sandboxHome
 		}
 		regs = append(regs, routing.Registration{
 			Account: a.ID, Transport: providerSpecs[a.Provider].transport, Probe: probe,
@@ -130,6 +135,8 @@ func buildRegistrations(cfg config.Workers, log *slog.Logger) ([]routing.Registr
 type accountWorker struct {
 	config.Account
 	executable, home, probeDir string
+	// credDir is a read-only stored login that seeds home (Copilot only).
+	credDir string
 	// verifiedAt is the attestation time for the account's version and
 	// adapter transport; adapters that carry verification metadata get it.
 	verifiedAt time.Time
@@ -157,7 +164,7 @@ func (a accountWorker) build(launch workers.Launcher, log *slog.Logger) (workers
 			Verification: codex.Verification{At: a.verifiedAt, TestedRange: a.Version},
 		}))
 	case "copilot":
-		return asWorker(copilot.New(copilot.Config{Executable: a.executable, CredentialRef: ref, Home: a.home, VerifyWithPrompt: true, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log, AuthCache: a.auth, AuthScope: a.authScope}))
+		return asWorker(copilot.New(copilot.Config{Executable: a.executable, CredentialRef: ref, Home: a.home, CredentialDir: a.credDir, VerifyWithPrompt: true, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log, AuthCache: a.auth, AuthScope: a.authScope}))
 	case "gemini":
 		return asWorker(gemini.New(gemini.Config{
 			Executable: a.executable, CredentialRef: ref, ProviderHome: a.home, VerifyWithPrompt: true, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log, AuthCache: a.auth, AuthScope: a.authScope,

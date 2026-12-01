@@ -67,6 +67,21 @@ the composer should do only if that variable is scoped to the account. Token
 values are never passed as arguments. Sign in once with
 `HOME=<Home> COPILOT_HOME=<Home>/.copilot copilot login`.
 
+Copilot writes logs, caches and session state under its home, so `Home` must be
+writable. In a sandbox the account's credential mount is read-only, so the
+composer sets `Config.CredentialDir` to the mount and `Home` to the sandbox's
+tmpfs home: each launch first copies `.copilot/config.json` and
+`.copilot/settings.json` from the mount into `<Home>/.copilot`, then runs the
+CLI. A mounted login must therefore be stored in plaintext: the sandbox has no
+keychain. Write `{"storeTokenPlaintext": true}` to `<Home>/.copilot/settings.json`
+before signing in (`copilot config` does not set this key). The worker image
+pre-extracts the CLI's package into `COPILOT_CACHE_HOME=/opt/copilot-cache`,
+because the sandbox's tmpfs mounts are `noexec` and Copilot cannot load the
+native addons it would otherwise extract into its home.
+
+The sign-in prompt denies every tool kind with `--deny-tool=shell`, `write`,
+`read`, `url` and `memory`; 1.0.117 rejects a bare `--deny-tool=*`.
+
 ## Unverified
 
 - Whether the ACP `initialize` response reports an authentication state; the
@@ -94,3 +109,17 @@ The smoke test stubs the account hook as signed in and requires a `success`
 outcome and a reply containing `pong`, so run it only against a disposable,
 signed-in account home. When bumping the pinned version, rerun
 it and update `VerifiedCLIVersions`, `VerifiedRange`, and `VerifiedAt`.
+
+The end-to-end live smoke test drives a labeled issue to a draft PR with the
+worker image's pinned Copilot CLI in a real Docker sandbox behind the egress
+proxy; see [Live smoke test](../development.md#live-smoke-test):
+
+```sh
+MUNIBOT_LIVE_SMOKE=1 MUNIBOT_LIVE_COPILOT_TOKEN=<token> \
+  go test ./internal/app -run Live -count=1 -v -timeout 30m
+```
+
+The token's account needs an active Copilot entitlement; without one the sign-in
+probe fails with `authentication_required` and the test stops there. The
+sandbox egress allowlist it uses is `api.github.com`, `github.com`,
+`api.githubcopilot.com`, `*.githubcopilot.com` and `*.githubusercontent.com`.

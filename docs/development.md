@@ -39,6 +39,28 @@ Prefer these over custom code: `spf13/cobra`, `knadh/koanf/v2` (YAML plus enviro
 - Unit tests use in-memory fakes for ports.
 - Tests that need Docker or Postgres use testcontainers-go and call `t.Skip` when Docker is unavailable.
 - Tests that need the network, provider CLIs, or cloud accounts are opt-in with `MUNIBOT_SMOKE=1`. They never run by default.
+
+### Live smoke test
+
+`TestLiveLabeledIssueReachesDraftPR` in `internal/app` runs the serve graph (minus the tailnet console) against Postgres, the fake GitHub, and a local git remote from the e2e test, but with a real provider CLI as planner, implementer, and reviewer, in real Docker sandboxes behind the real egress proxy. It is opt-in with `MUNIBOT_LIVE_SMOKE=1`, uses provider quota, and takes several minutes:
+
+```sh
+MUNIBOT_LIVE_SMOKE=1 go test ./internal/app -run Live -count=1 -v -timeout 30m
+```
+
+On first use it builds `munibot-egress-proxy:local` and the worker image (`deploy/worker-image`, tagged `munibot-worker:live-smoke`, about 4 GB, pinned by image ID), and installs the image's pinned CLIs with `npm ci` into `.local/live-smoke/cli` for the host probes. Logs go to `.local/artifacts/live-smoke/` (`<provider>.log`, `egress-proxy.log`, `build.log`). The test signs in an isolated account home under `.local/live-smoke/run-*`, which it removes afterward along with the egress proxy container. Remove the images yourself when done: `docker image rm munibot-worker:live-smoke munibot-egress-proxy:local`.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `MUNIBOT_LIVE_PROVIDERS` | `copilot` | Comma-separated providers to run: `copilot`, `codex`. |
+| `MUNIBOT_LIVE_COPILOT_TOKEN` | `gh auth token` | GitHub token for an account with a Copilot entitlement. It is stored only in the run's isolated home. |
+| `MUNIBOT_LIVE_CODEX_AUTH` | `~/.codex/auth.json` | Codex ChatGPT login copied into the run's isolated `CODEX_HOME`. |
+| `MUNIBOT_LIVE_<PROVIDER>_MODEL` | `auto` (Copilot), `gpt-5.5` (Codex) | Route model. |
+| `MUNIBOT_LIVE_<PROVIDER>_PATH` | pinned CLI in `.local/live-smoke/cli` | Host CLI for routing probes; it must report the image's pinned version. |
+| `MUNIBOT_LIVE_WORKER_IMAGE` | built locally | Digest-pinned worker image to use instead. |
+| `MUNIBOT_LIVE_ALLOWED_HOSTS` | provider defaults | Extra comma-separated egress hosts. Denials are in `egress-proxy.log`. |
+
+The test fails fast if the account cannot sign in, and when the job is blocked or failed, with its reason code. It passes once a draft PR exists whose head branch on the remote has `hello.txt` containing `hello`, and no work sandbox or sandbox network is left.
 - Only add tests for behavior the issue introduces. Don't add tests that only restate constants or types.
 
 ## Migrations
