@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -37,6 +38,25 @@ func (f *chatFake) History(_ context.Context, s ChatScope) ([]ChatTurn, error) {
 	return f.history, nil
 }
 
+// dedupeChatFake mimics chat.Submit: a repeated source key returns the
+// original reply instead of producing a new one.
+type dedupeChatFake struct {
+	replies map[string]string
+	calls   int
+}
+
+func (f *dedupeChatFake) Reply(_ context.Context, req ChatRequest, emit func(string) error) error {
+	reply, ok := f.replies[req.Source.Key]
+	if !ok {
+		f.calls++
+		reply = fmt.Sprintf("reply %d to %s", f.calls, req.Text)
+		f.replies[req.Source.Key] = reply
+	}
+	return emit(reply)
+}
+
+func (f *dedupeChatFake) History(context.Context, ChatScope) ([]ChatTurn, error) { return nil, nil }
+
 type chatEnv struct {
 	h     http.Handler
 	svc   *chatFake
@@ -48,8 +68,15 @@ type chatEnv struct {
 
 func newChatEnv(t *testing.T, allow bool) *chatEnv {
 	t.Helper()
+	svc := &chatFake{}
+	e := newChatEnvWith(t, allow, svc)
+	e.svc = svc
+	return e
+}
+
+func newChatEnvWith(t *testing.T, allow bool, svc ChatService) *chatEnv {
+	t.Helper()
 	e := &chatEnv{
-		svc:   &chatFake{},
 		authz: &portstest.Authorizer{},
 		user:  domain.User{ID: domain.IDFromUUID[domain.UserID](uuid.New())},
 		ws:    domain.IDFromUUID[domain.WorkspaceID](uuid.New()),
@@ -65,7 +92,7 @@ func newChatEnv(t *testing.T, allow bool) *chatEnv {
 		Principals:    resolver{user: e.user},
 		Authorizer:    e.authz,
 		Workspaces:    StaticWorkspace(e.ws),
-		Modules:       []Module{NewChatModule(e.svc, nil)},
+		Modules:       []Module{NewChatModule(svc, nil)},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -90,7 +117,13 @@ func (e *chatEnv) do(method, target, body string, hdr map[string]string) *httpte
 
 func (e *chatEnv) send(t *testing.T, text string) (streamPath string) {
 	t.Helper()
-	w := e.do("POST", "/chat/messages", url.Values{"text": {text}}.Encode(), map[string]string{"X-CSRF-Token": e.csrf})
+	return e.sendAs(t, text, validMessageID)
+}
+
+// sendAs posts text with the given form message_id and returns the stream path.
+func (e *chatEnv) sendAs(t *testing.T, text, messageID string) (streamPath string) {
+	t.Helper()
+	w := e.do("POST", "/chat/messages", url.Values{"text": {text}, "message_id": {messageID}}.Encode(), map[string]string{"X-CSRF-Token": e.csrf})
 	if w.Code != http.StatusOK {
 		t.Fatalf("post: %d %s", w.Code, w.Body)
 	}
@@ -99,6 +132,13 @@ func (e *chatEnv) send(t *testing.T, text string) (streamPath string) {
 		t.Fatalf("no stream in %s", w.Body)
 	}
 	return m[1]
+}
+
+const validMessageID = "abcdefghijklmnop"
+
+func streamBody(t *testing.T, e *chatEnv, path string) string {
+	t.Helper()
+	return e.do("GET", path, "", nil).Body.String()
 }
 
 func TestChatAuthz(t *testing.T) {
@@ -123,7 +163,7 @@ func TestChatCSRF(t *testing.T) {
 	if w := e.do("POST", "/chat/messages", "text=hi", nil); w.Code != http.StatusForbidden {
 		t.Fatalf("got %d", w.Code)
 	}
-	if w := e.do("POST", "/chat/messages", "text=hi&csrf_token="+url.QueryEscape(e.csrf), nil); w.Code != http.StatusOK {
+	if w := e.do("POST", "/chat/messages", "text=hi&message_id="+validMessageID+"&csrf_token="+url.QueryEscape(e.csrf), nil); w.Code != http.StatusOK {
 		t.Fatalf("form token: got %d", w.Code)
 	}
 }
@@ -161,7 +201,7 @@ func TestChatEscapesOutput(t *testing.T) {
 	e.svc.chunks = []string{evil + "\nline2"}
 	e.svc.history = []ChatTurn{{FromUser: true, Text: evil}, {Text: evil}}
 
-	w := e.do("POST", "/chat/messages", url.Values{"text": {evil}}.Encode(), map[string]string{"X-CSRF-Token": e.csrf})
+	w := e.do("POST", "/chat/messages", url.Values{"text": {evil}, "message_id": {validMessageID}}.Encode(), map[string]string{"X-CSRF-Token": e.csrf})
 	stream := regexp.MustCompile(`/chat/stream/[^"]+`).FindString(w.Body.String())
 	sse := e.do("GET", stream, "", nil).Body.String()
 	page := e.do("GET", "/chat", "", nil).Body.String()
@@ -188,14 +228,14 @@ func TestChatWorkspaceScoping(t *testing.T) {
 	// A stream id parked for another user/workspace is not consumable.
 	m := NewChatModule(e.svc, nil)
 	other := ChatScope{WorkspaceID: domain.IDFromUUID[domain.WorkspaceID](uuid.New()), UserID: e.user.ID}
-	id, err := m.park(other, "secret")
+	id, err := m.park(other, "secret", validMessageID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := m.take(id, ChatScope{WorkspaceID: e.ws, UserID: e.user.ID}); ok {
 		t.Fatal("took message across workspaces")
 	}
-	if text, ok := m.take(id, other); !ok || text != "secret" {
+	if p, ok := m.take(id, other); !ok || p.text != "secret" {
 		t.Fatal("owner could not take message")
 	}
 }
@@ -203,10 +243,56 @@ func TestChatWorkspaceScoping(t *testing.T) {
 func TestChatRejectsBadInput(t *testing.T) {
 	e := newChatEnv(t, true)
 	for _, text := range []string{"", "   ", strings.Repeat("x", chatMaxMessageBytes+1)} {
-		w := e.do("POST", "/chat/messages", url.Values{"text": {text}}.Encode(), map[string]string{"X-CSRF-Token": e.csrf})
+		w := e.do("POST", "/chat/messages", url.Values{"text": {text}, "message_id": {validMessageID}}.Encode(), map[string]string{"X-CSRF-Token": e.csrf})
 		if w.Code != http.StatusBadRequest {
 			t.Errorf("len %d: got %d", len(text), w.Code)
 		}
+	}
+	for _, id := range []string{"", "short", strings.Repeat("a", 65), "has space in it!!", "semi;colon;id;xx"} {
+		w := e.do("POST", "/chat/messages", url.Values{"text": {"hi"}, "message_id": {id}}.Encode(), map[string]string{"X-CSRF-Token": e.csrf})
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("message_id %q: got %d", id, w.Code)
+		}
+	}
+}
+
+func TestChatDistinctMessagesGetDistinctReplies(t *testing.T) {
+	e := newChatEnvWith(t, true, &dedupeChatFake{replies: map[string]string{}})
+	first := streamBody(t, e, e.sendAs(t, "one", "tokenoneaaaaaaaaa"))
+	second := streamBody(t, e, e.sendAs(t, "two", "tokentwobbbbbbbbb"))
+	if first == second || !strings.Contains(first, "reply 1 to one") || !strings.Contains(second, "reply 2 to two") {
+		t.Fatalf("messages shared a reply:\nfirst=%q\nsecond=%q", first, second)
+	}
+}
+
+func TestChatDoubleSubmitDedupes(t *testing.T) {
+	svc := &dedupeChatFake{replies: map[string]string{}}
+	e := newChatEnvWith(t, true, svc)
+	first := streamBody(t, e, e.sendAs(t, "ping", validMessageID))
+	second := streamBody(t, e, e.sendAs(t, "ping", validMessageID))
+	if svc.calls != 1 {
+		t.Fatalf("double submit produced %d replies, want 1", svc.calls)
+	}
+	if first != second {
+		t.Fatalf("replayed reply differs:\nfirst=%q\nsecond=%q", first, second)
+	}
+}
+
+func TestChatRendersFreshMessageIDPerSubmission(t *testing.T) {
+	e := newChatEnv(t, true)
+	idRe := regexp.MustCompile(`name="message_id" value="([^"]+)"`)
+	page1 := idRe.FindStringSubmatch(e.do("GET", "/chat", "", nil).Body.String())
+	page2 := idRe.FindStringSubmatch(e.do("GET", "/chat", "", nil).Body.String())
+	if page1 == nil || page2 == nil || page1[1] == page2[1] {
+		t.Fatalf("page message ids not fresh: %v %v", page1, page2)
+	}
+	post := e.do("POST", "/chat/messages", url.Values{"text": {"hi"}, "message_id": {page1[1]}}.Encode(), map[string]string{"X-CSRF-Token": e.csrf})
+	next := idRe.FindStringSubmatch(post.Body.String())
+	if next == nil || next[1] == page1[1] {
+		t.Fatalf("next form reused message id: %v", next)
+	}
+	if !chatMessageIDPattern.MatchString(next[1]) {
+		t.Fatalf("rendered id %q fails validation", next[1])
 	}
 }
 
@@ -229,7 +315,7 @@ func TestChatWriteFailureCancelsReply(t *testing.T) {
 	e := newChatEnv(t, true)
 	fake := &chatCtxFake{}
 	m := NewChatModule(fake, nil)
-	id, _ := m.park(ChatScope{WorkspaceID: e.ws, UserID: e.user.ID}, "hi")
+	id, _ := m.park(ChatScope{WorkspaceID: e.ws, UserID: e.user.ID}, "hi", validMessageID)
 	req := httptest.NewRequest("GET", "/chat/stream/"+id, nil)
 	req.SetPathValue("id", id)
 	req = req.WithContext(context.WithValue(req.Context(), sessionKey{}, Session{User: e.user, WorkspaceID: e.ws}))
