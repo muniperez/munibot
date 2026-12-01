@@ -30,6 +30,9 @@ type netEngine struct {
 	imageMissing bool
 	probeExit    int
 	noAlias      bool
+	removeErr    error // fail proxy ContainerRemove
+	stopErr      error // fail proxy ContainerStop
+	stops        int
 	connectErrs  int                                   // fail this many upcoming NetworkConnect calls
 	containers   map[string]*container.InspectResponse // by name
 	networks     map[string]*network.Inspect
@@ -193,9 +196,25 @@ func (e *netEngine) ContainerInspect(_ context.Context, id string, _ client.Cont
 	return client.ContainerInspectResult{Container: *c}, nil
 }
 
+func (e *netEngine) ContainerStop(_ context.Context, id string, _ client.ContainerStopOptions) (client.ContainerStopResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.stopErr != nil {
+		return client.ContainerStopResult{}, e.stopErr
+	}
+	if c := e.find(id); c != nil {
+		e.stops++
+		c.State = &container.State{Status: container.StateExited}
+	}
+	return client.ContainerStopResult{}, nil
+}
+
 func (e *netEngine) ContainerRemove(_ context.Context, id string, _ client.ContainerRemoveOptions) (client.ContainerRemoveResult, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.removeErr != nil {
+		return client.ContainerRemoveResult{}, e.removeErr
+	}
 	for name, c := range e.containers {
 		if c.ID == id || name == id {
 			if c.Config.Labels[LabelEgressProxy] != "" {
@@ -460,6 +479,38 @@ func TestCheckEgressFailureRemovesOwnedProxy(t *testing.T) {
 	}
 	if e.proxy() != nil {
 		t.Fatal("stale proxy still present after failed policy check")
+	}
+}
+
+func TestCheckEgressRejectedRemoveStopsOrDetachesProxy(t *testing.T) {
+	root := realDir(t)
+	for name, stopFails := range map[string]bool{"stop": false, "detach": true} {
+		t.Run(name, func(t *testing.T) {
+			e := newNetEngine()
+			m := newTestManager(t, e, Options{Instance: "i1", WorktreeRoot: root, Egress: testEgress})
+			ctx := context.Background()
+			sb, err := m.CreateSandbox(ctx, allowlistSpec(t, root))
+			if err != nil {
+				t.Fatal(err)
+			}
+			live := e.find(sb.ID).Config.Labels[LabelEgressNetwork]
+			e.imageMissing = true
+			e.removeErr = errors.New("removal in progress")
+			if stopFails {
+				e.stopErr = errors.New("stop rejected")
+			}
+			err = m.CheckEgress(ctx)
+			if !errors.Is(err, domain.ErrFailedPrecondition) {
+				t.Fatalf("err = %v, want the policy failure", err)
+			}
+			if stopFails {
+				if e.proxy().NetworkSettings.Networks[live] != nil {
+					t.Fatal("proxy still attached to a sandbox network")
+				}
+			} else if e.stops != 1 || e.proxy().State.Running {
+				t.Fatalf("stops=%d state=%v", e.stops, e.proxy().State)
+			}
+		})
 	}
 }
 

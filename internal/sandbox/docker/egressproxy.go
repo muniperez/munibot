@@ -69,7 +69,9 @@ func (m *Manager) CheckEgress(ctx context.Context) error {
 	if err != nil {
 		// The policy could not be validated or applied: fail closed rather
 		// than leave surviving sandboxes on a possibly stale proxy.
-		m.removeOwnedProxy(ctx)
+		if rerr := m.removeOwnedProxy(ctx); rerr != nil {
+			err = errors.Join(err, rerr)
+		}
 	}
 	return err
 }
@@ -89,24 +91,51 @@ func (m *Manager) checkEgress(ctx context.Context) error {
 }
 
 // removeOwnedProxy force-removes this instance's proxy, if it has one, with a
-// bounded context that survives cancellation of ctx.
-func (m *Manager) removeOwnedProxy(ctx context.Context) {
+// bounded context that survives cancellation of ctx. If Docker rejects the
+// removal it stops the proxy and, failing that, disconnects it from every
+// sandbox network. It returns an error unless the proxy no longer serves
+// sandboxes.
+func (m *Manager) removeOwnedProxy(ctx context.Context) error {
 	cctx, cancel := cleanupContext(ctx)
 	defer cancel()
 	if err := m.lockProxy(cctx); err != nil {
-		m.opts.Logger.Warn("remove egress proxy", "error", err)
-		return
+		return err
 	}
 	defer m.unlockProxy()
 	res, err := m.engine.ContainerInspect(cctx, m.egressProxyName(), client.ContainerInspectOptions{})
 	if err != nil || res.Container.Config == nil || res.Container.Config.Labels[LabelEgressProxy] != m.opts.Instance {
-		return
+		return nil
 	}
-	if _, err := m.engine.ContainerRemove(cctx, res.Container.ID, client.ContainerRemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
-		m.opts.Logger.Warn("remove egress proxy", "error", err)
-		return
+	id := res.Container.ID
+	_, rmErr := m.engine.ContainerRemove(cctx, id, client.ContainerRemoveOptions{Force: true})
+	if rmErr == nil || cerrdefs.IsNotFound(rmErr) {
+		m.opts.Logger.Warn("removed egress proxy whose policy could not be applied")
+		return nil
 	}
-	m.opts.Logger.Warn("removed egress proxy whose policy could not be applied")
+	m.opts.Logger.Warn("remove egress proxy", "error", rmErr)
+	// A fresh context: the removal attempt may have used up cctx.
+	fctx, fcancel := cleanupContext(ctx)
+	defer fcancel()
+	_, stopErr := m.engine.ContainerStop(fctx, id, client.ContainerStopOptions{})
+	if stopErr == nil || cerrdefs.IsNotModified(stopErr) {
+		return nil
+	}
+	m.opts.Logger.Warn("stop egress proxy", "error", stopErr)
+	nets, listErr := m.egressNetworks(fctx)
+	if listErr != nil {
+		return fmt.Errorf("fail closed: stale egress proxy could not be removed or stopped, and its networks could not be listed: %w",
+			errors.Join(rmErr, stopErr, listErr))
+	}
+	errs := []error{rmErr, stopErr}
+	for _, n := range nets {
+		if _, err := m.engine.NetworkDisconnect(fctx, n.Name, client.NetworkDisconnectOptions{Container: id, Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
+			errs = append(errs, err)
+		}
+	}
+	if len(errs) > 2 {
+		return fmt.Errorf("fail closed: stale egress proxy could not be removed, stopped, or detached: %w", errors.Join(errs...))
+	}
+	return nil
 }
 
 // reconcileExistingProxy replaces this instance's proxy when it is stopped or
