@@ -228,7 +228,11 @@ func (s *session) run() {
 	spec, log := s.worker.spec, s.worker.log
 	stdin := s.proc.Stdin()
 
+	// The prompt writer is joined before the session ends so a fast-exiting
+	// CLI cannot finish the session before the prompt was delivered.
+	writeDone := make(chan struct{})
 	go func() {
+		defer close(writeDone)
 		_, _ = stdin.Write(s.cmd.Stdin)
 		if spec.Mediation == nil {
 			_ = stdin.Close()
@@ -404,6 +408,7 @@ loop:
 		waitErr = errors.New("process was not reaped")
 	}
 	_ = stdin.Close()
+	<-writeDone
 	select {
 	case <-stderrOver:
 		overflow = errOutputLimit
