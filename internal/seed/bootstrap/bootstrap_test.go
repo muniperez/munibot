@@ -784,6 +784,13 @@ func TestConfigDirWritableByDaemon(t *testing.T) {
 	if !strings.Contains(string(unit), "\nReadWritePaths=/etc/munibot\n") {
 		t.Error("munibot.service does not make /etc/munibot writable")
 	}
+	installer, err := os.ReadFile("../../../deploy/install.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(installer), "install -d -o munibot -g munibot -m 0750 "+configDir+"\n") {
+		t.Error("install.sh would revert /etc/munibot ownership on upgrade")
+	}
 	f := newFakeHost()
 	hs := newHarness(t, f)
 	if _, err := hs.apply(testInputs()); err != nil {
