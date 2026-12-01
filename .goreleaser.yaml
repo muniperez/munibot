@@ -37,7 +37,8 @@ builds:
       - -s -w
 
 archives:
-  - formats:
+  - allow_different_binary_count: true # only linux archives carry egress-proxy
+    formats:
       - tar.gz
     name_template: munibot_{{ .Version }}_{{ .Os }}_{{ .Arch }}
     files:
