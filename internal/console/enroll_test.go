@@ -196,6 +196,16 @@ func TestEnrollmentRejectsInvalidProof(t *testing.T) {
 	}
 }
 
+func TestEnrollmentRejectsRecordWithoutTailscaleUserID(t *testing.T) {
+	f := newEnrollmentFixture(t)
+	f.issue(t, enrollmentTestCode, "", f.clock.Now().Add(time.Minute))
+	token := f.token(t, enrollmentTestSubject)
+	if w := f.post(enrollmentTestSubject, enrollmentTestCode, token); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unbound record: status = %d, want service unavailable", w.Code)
+	}
+	f.assertUnenrolled(t)
+}
+
 func TestEnrollmentRequiresWhoIsAndSameOriginCSRF(t *testing.T) {
 	f := newEnrollmentFixture(t)
 	if w := f.request("GET", "/enroll", "", "", "", ""); w.Code != http.StatusUnauthorized {

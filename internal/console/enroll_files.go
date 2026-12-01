@@ -31,7 +31,7 @@ type enrollmentRecord struct {
 }
 
 func (rec enrollmentRecord) allows(id domain.ExternalIdentity) bool {
-	return rec.TailscaleUserID == "" || rec.TailscaleUserID == id.Subject
+	return rec.TailscaleUserID != "" && rec.TailscaleUserID == id.Subject
 }
 
 func (rec enrollmentRecord) valid(id domain.ExternalIdentity, code string, now time.Time) bool {
@@ -79,7 +79,7 @@ func (f enrollmentFiles) read(name string) (enrollmentRecord, error) {
 		// JSON unmarshaling errors can include the field value.
 		return rec, errors.New("malformed enrollment record")
 	}
-	if rec.Version != 1 || rec.ExpiresAt.IsZero() || len(rec.CodeSHA256) != sha256.Size*2 {
+	if rec.Version != 1 || rec.TailscaleUserID == "" || rec.ExpiresAt.IsZero() || len(rec.CodeSHA256) != sha256.Size*2 {
 		return rec, errors.New("invalid enrollment record")
 	}
 	if _, err := hex.Decode(rec.hash[:], []byte(rec.CodeSHA256)); err != nil {
