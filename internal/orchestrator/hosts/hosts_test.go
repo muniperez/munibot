@@ -1,6 +1,7 @@
 package hosts
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,9 +9,12 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/muniperez/munibot/internal/domain"
 	"github.com/muniperez/munibot/internal/orchestrator/pipeline"
@@ -906,5 +910,112 @@ func TestPlanStopsWaitingForAStalledSessionOnCancel(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("planner kept waiting for a stalled session after cancellation")
+	}
+}
+
+type memIntents struct {
+	mu sync.Mutex
+	m  map[uuid.UUID]LaunchIntent
+}
+
+func (m *memIntents) RecordLaunch(_ context.Context, in LaunchIntent) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.m[in.ID] = in
+	return nil
+}
+
+func (m *memIntents) SettleLaunch(_ context.Context, _ domain.WorkspaceID, id uuid.UUID) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.m, id)
+	return nil
+}
+
+func (m *memIntents) ListLaunches(_ context.Context, ws domain.WorkspaceID, job domain.JobID) ([]LaunchIntent, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []LaunchIntent
+	for _, in := range m.m {
+		if in.Owner.WorkspaceID == ws && in.Owner.JobID == job {
+			out = append(out, in)
+		}
+	}
+	return out, nil
+}
+
+func (m *memIntents) len() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.m)
+}
+
+func TestLaunchIntentsReconcileAmbiguousCreateAfterRestart(t *testing.T) {
+	f := newFixture(t, domain.JobValidating)
+	intents := &memIntents{m: map[uuid.UUID]LaunchIntent{}}
+	f.h.d.Intents = intents
+	checks := f.h.CheckSandbox(f.boxes)
+	owner := ports.ResourceOwner{WorkspaceID: f.job.WorkspaceID, JobID: f.job.ID, RunID: ports.NewID[domain.RunID](f.ids)}
+
+	// A settled create leaves no intent.
+	if _, err := checks.CreateSandbox(f.ctx, ports.SandboxSpec{Owner: owner}); err != nil {
+		t.Fatal(err)
+	}
+	if intents.len() != 0 {
+		t.Fatalf("intents after a confirmed create = %d", intents.len())
+	}
+
+	// The create reaches the engine, but its response is lost.
+	lost := &lostResponseBoxes{fakeBoxes: f.boxes}
+	if _, err := f.h.CheckSandbox(lost).CreateSandbox(f.ctx, ports.SandboxSpec{Owner: owner}); err == nil {
+		t.Fatal("lost response reported success")
+	}
+	if intents.len() != 1 || f.boxes.live() != 2 {
+		t.Fatalf("intents = %d, live = %d", intents.len(), f.boxes.live())
+	}
+
+	// A restarted process has no in-memory launch state: only the durable
+	// intent says the ambiguous create must be reconciled.
+	f.h.launches = map[jobKey]*launchCount{}
+	restarted := f.h
+	f.boxes.stopErr = errors.New("engine unavailable")
+	if ok, err := restarted.ConfirmStopped(f.ctx, f.job, f.fence); ok || err == nil {
+		t.Fatalf("unverified stop confirmed: %v %v", ok, err)
+	}
+	if intents.len() != 1 {
+		t.Fatal("intent settled before the stop was confirmed")
+	}
+	f.boxes.stopErr = nil
+	if ok, err := restarted.ConfirmStopped(f.ctx, f.job, f.fence); !ok || err != nil {
+		t.Fatalf("ConfirmStopped = %v, %v", ok, err)
+	}
+	if intents.len() != 0 || len(f.boxes.stopped) != 2 {
+		t.Fatalf("intents = %d, stopped = %v", intents.len(), f.boxes.stopped)
+	}
+}
+
+type lostResponseBoxes struct{ *fakeBoxes }
+
+func (l *lostResponseBoxes) CreateSandbox(ctx context.Context, spec ports.SandboxSpec) (ports.Sandbox, error) {
+	if _, err := l.fakeBoxes.CreateSandbox(ctx, spec); err != nil {
+		return ports.Sandbox{}, err
+	}
+	return ports.Sandbox{}, errors.New("connection reset")
+}
+
+func TestEventDrainIsBoundedWhenAdapterNeverClosesStream(t *testing.T) {
+	var logs bytes.Buffer
+	stuck := &stuckSession{events: make(chan workers.Event), release: make(chan struct{})}
+	defer close(stuck.release)
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+	s := newHostedSession(t.Context(), stuck, "/workspace", "/host", 20*time.Millisecond, log)
+	_ = s.Close()
+	select {
+	case <-s.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("event drain goroutine leaked")
+	}
+	if !strings.Contains(logs.String(), "abandoning adapter event drain") {
+		t.Fatalf("drain abandonment not logged: %q", logs.String())
 	}
 }

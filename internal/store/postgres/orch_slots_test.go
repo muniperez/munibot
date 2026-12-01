@@ -4,8 +4,12 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/muniperez/munibot/internal/domain"
+	"github.com/muniperez/munibot/internal/orchestrator/hosts"
 	"github.com/muniperez/munibot/internal/ports"
 	"github.com/muniperez/munibot/internal/store/postgres"
 	"github.com/muniperez/munibot/internal/store/postgres/pgtest"
@@ -67,5 +71,43 @@ func TestCapacitySlotScanAndRollback(t *testing.T) {
 	}
 	if page, err := capacity.ScanSlotHolders(ctx, domain.RunID{}, 2); err != nil || len(page) != 0 {
 		t.Fatalf("released slots still visible: %+v %v", page, err)
+	}
+}
+
+func TestLaunchIntentStore(t *testing.T) {
+	ctx := t.Context()
+	store := postgres.NewLaunchIntentStore(postgres.New(pgtest.New(t)))
+	ws, job := newID[domain.WorkspaceID](), newID[domain.JobID]()
+	mk := func(run domain.RunID) hosts.LaunchIntent {
+		return hosts.LaunchIntent{ID: uuid.New(), CreatedAt: time.Now().UTC(),
+			Owner: ports.ResourceOwner{WorkspaceID: ws, JobID: job, RunID: run}}
+	}
+	withRun, jobOnly := mk(newID[domain.RunID]()), mk(domain.RunID{})
+	for _, in := range []hosts.LaunchIntent{withRun, jobOnly, mk(domain.RunID{})} {
+		if err := store.RecordLaunch(ctx, in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.RecordLaunch(ctx, withRun); err != nil {
+		t.Fatalf("re-recording must be idempotent: %v", err)
+	}
+	got, err := store.ListLaunches(ctx, ws, job)
+	if err != nil || len(got) != 3 {
+		t.Fatalf("list = %+v, %v", got, err)
+	}
+	if other, _ := store.ListLaunches(ctx, ws, newID[domain.JobID]()); len(other) != 0 {
+		t.Fatalf("other job saw intents: %+v", other)
+	}
+	for _, in := range []hosts.LaunchIntent{withRun, jobOnly} {
+		if err := store.SettleLaunch(ctx, ws, in.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.SettleLaunch(ctx, ws, withRun.ID); err != nil {
+		t.Fatalf("settle must be idempotent: %v", err)
+	}
+	got, err = store.ListLaunches(ctx, ws, job)
+	if err != nil || len(got) != 1 || !got[0].Owner.RunID.IsZero() {
+		t.Fatalf("after settle = %+v, %v", got, err)
 	}
 }

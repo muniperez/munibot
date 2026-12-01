@@ -43,6 +43,9 @@ func (h *Hosts) ConfirmStopped(ctx context.Context, j domain.Job, f domain.Fence
 		// listed.
 		return false, nil
 	}
+	if err := h.reconcileLaunches(ctx, j.WorkspaceID, j.ID, job); err != nil {
+		return false, fmt.Errorf("reconcile launch intents: %w", err)
+	}
 	if h.d.Preserver != nil {
 		trees, err := h.d.Worktrees.ListWorktrees(ctx)
 		if err != nil {
@@ -100,7 +103,15 @@ func (s sessionStopper) ConfirmStopped(ctx context.Context, run domain.Run) erro
 	if run.ID.IsZero() || run.WorkspaceID.IsZero() {
 		return domain.Permanent(domain.KindInvalid, "run_invalid", "stop requires an attributed run", nil)
 	}
-	return s.h.stopAll(ctx, func(o ports.ResourceOwner) bool {
-		return o.WorkspaceID == run.WorkspaceID && o.RunID == run.ID
-	})
+	match := func(o ports.ResourceOwner) bool { return o.WorkspaceID == run.WorkspaceID && o.RunID == run.ID }
+	if err := s.h.stopAll(ctx, match); err != nil {
+		return err
+	}
+	if inflight, _ := s.h.launchState(run.WorkspaceID, run.JobID); inflight > 0 {
+		return precondition("launch_in_flight", "a sandbox creation for the run is still in flight")
+	}
+	if err := s.h.reconcileLaunches(ctx, run.WorkspaceID, run.JobID, match); err != nil {
+		return fmt.Errorf("reconcile launch intents: %w", err)
+	}
+	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path"
 	"path/filepath"
 	"slices"
@@ -53,8 +54,15 @@ func (s *session) sandbox(sel workers.Selection) error {
 	spec.Provider, spec.CredentialRef = string(sel.Provider), string(sel.Capabilities.CredentialRef)
 	s.boxAttempted = true
 	box, err := func() (ports.Sandbox, error) {
-		defer s.h.launching(s.run.WorkspaceID, s.run.JobID)()
-		return s.h.d.Sandboxes.CreateSandbox(s.h.guard(s.ctx, s.stage), spec)
+		end, err := s.h.beginLaunch(s.ctx, spec.Owner)
+		if err != nil {
+			return ports.Sandbox{}, fmt.Errorf("record launch intent: %w", err)
+		}
+		settled := false
+		defer func() { end(settled) }()
+		box, err := s.h.d.Sandboxes.CreateSandbox(s.h.guard(s.ctx, s.stage), spec)
+		settled = err == nil
+		return box, err
 	}()
 	if err != nil {
 		return fmt.Errorf("create session sandbox: %w", err)
@@ -105,7 +113,7 @@ func (s *session) start(sel workers.Selection, req workers.StartRequest) (*hoste
 	if inner == nil || inner.Events() == nil {
 		return nil, precondition("session_invalid", "selected worker returned no session")
 	}
-	s.hosted = newHostedSession(s.ctx, inner, s.h.o.WorkingDir, hostDir, s.h.o.CleanupTimeout)
+	s.hosted = newHostedSession(s.ctx, inner, s.h.o.WorkingDir, hostDir, s.h.o.CleanupTimeout, s.h.d.Logger)
 	return s.hosted, nil
 }
 
@@ -238,6 +246,10 @@ type hostedSession struct {
 	terminal *workers.SessionResult
 
 	closeTimeout time.Duration
+	// drainTimeout bounds how long the adapter's event stream is drained
+	// after forwarding stops; log reports an abandoned drain.
+	drainTimeout time.Duration
+	log          *slog.Logger
 	closeOnce    sync.Once
 	closed       chan struct{}
 	closeErr     error
@@ -245,9 +257,10 @@ type hostedSession struct {
 
 var _ workers.Session = (*hostedSession)(nil)
 
-func newHostedSession(ctx context.Context, inner workers.Session, container, host string, closeTimeout time.Duration) *hostedSession {
+func newHostedSession(ctx context.Context, inner workers.Session, container, host string, closeTimeout time.Duration, log *slog.Logger) *hostedSession {
 	s := &hostedSession{
 		ctx: ctx, inner: inner, container: container, host: host, closeTimeout: closeTimeout,
+		drainTimeout: closeTimeout, log: log,
 		out: make(chan workers.Event), stop: make(chan struct{}), done: make(chan struct{}),
 		closed: make(chan struct{}),
 	}
@@ -258,12 +271,24 @@ func newHostedSession(ctx context.Context, inner workers.Session, container, hos
 func (s *hostedSession) forward() {
 	defer close(s.done)
 	forwarding := true
+	// Once forwarding stops the stream is only drained, and only for
+	// drainTimeout: an adapter that never closes its stream must not leak
+	// this goroutine.
+	var drainExpired <-chan time.Time
+	var drain *time.Timer
 	stopForwarding := func() {
 		if forwarding {
 			close(s.out)
 			forwarding = false
+			drain = time.NewTimer(s.drainTimeout)
+			drainExpired = drain.C
 		}
 	}
+	defer func() {
+		if drain != nil {
+			drain.Stop()
+		}
+	}()
 	defer stopForwarding()
 	in, stop, cancelled := s.inner.Events(), s.stop, s.ctx.Done()
 	for {
@@ -279,6 +304,9 @@ func (s *hostedSession) forward() {
 			stopForwarding()
 			cancelled = nil
 			continue
+		case <-drainExpired:
+			s.log.Warn("abandoning adapter event drain; stream never closed", "timeout", s.drainTimeout)
+			return
 		}
 		if !ok {
 			return

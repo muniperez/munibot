@@ -103,9 +103,13 @@ type Dependencies struct {
 	// Eligible optionally lists the verified provider IDs a plan may
 	// suggest.
 	Eligible func(context.Context, domain.Job, domain.Project) ([]string, error)
-	Clock    ports.Clock
-	IDs      ports.IDGenerator
-	Logger   *slog.Logger
+	// Intents optionally persists sandbox launch intents so a restart can
+	// reconcile ambiguous creates before confirming a stop. Without it,
+	// launch tracking is in-process only.
+	Intents LaunchIntents
+	Clock   ports.Clock
+	IDs     ports.IDGenerator
+	Logger  *slog.Logger
 }
 
 // Options are trusted operator settings.
