@@ -24,9 +24,7 @@ Checked 2026-12-01 against the Grok Build CLI reference and headless guide
   `available_commands`, `end`, and `error`. `end` is documented as the last
   event, with `stopReason` and `sessionId`. The documented stop reasons are
   `end_turn`, `max_tokens`, `max_turn_requests`, `refusal`, and `cancelled`.
-- `--yolo` (alias `--always-approve`) auto-approves all tool executions.
-  `--permission-mode`, `--allow`, `--deny`, `--sandbox`, `--tools`,
-  `--disallowed-tools`, and `--max-turns` are also documented.
+- `--permission-mode <MODE>` (documented; `bypassPermissions` enables always-approve). `--allow`, `--deny`, `--sandbox`, `--tools`, `--disallowed-tools`, and `--max-turns` are also documented.
 - `--session-id <UUID>` creates a session with a chosen ID, and `-r`/`-c`
   resume one. The adapter does not enable resume.
 - `grok agent stdio` runs Grok as an ACP agent over stdin/stdout. This is
@@ -63,7 +61,8 @@ the adapter:
    `version` value. It is not a tested compatibility claim.
 
 Resume is not enabled. Permission requests and pause are reported unsupported
-because `--yolo` removes prompts. Quota, rate-limit signals, sandbox controls,
+because the adapter runs in Grok's default permission mode, not the allow-all
+mode. Quota, rate-limit signals, sandbox controls,
 and tool controls remain unknown. The effect of killing the local process on
 provider-side work is not verified.
 
@@ -79,8 +78,9 @@ on the verification issue for a pinned release:
 - confirmed `--prompt-file /dev/stdin` behavior and `streaming-json` record
   shapes from real output, with redacted fixtures;
 - a confirmed credential isolation model and a disposable account;
-- review of billing, unattended-use terms, and the effect of `--yolo` against
-  MuniBot's approval policy.
+- how Grok's default permission mode behaves in headless runs (whether it
+  denies or hangs when approval is needed) and whether a mediated allow-rule
+  set is needed; the effect of this on MuniBot's approval policy;
 
 Real-provider tests are not part of the default suite. They run only with
 `MUNIBOT_SMOKE=1` on a host with a disposable account.
@@ -92,6 +92,7 @@ non-secret credential reference. The value of any credential is supplied by the
 operator's process or secret mechanism and is never part of worker arguments or
 requests. Prompts and acceptance criteria are sent on stdin only.
 
-The adapter runs `grok` with `--yolo`, so the CLI's own approvals are disabled.
-This is not a substitute for MuniBot's task sandbox or permission policy. Keep
-broad credentials away from untrusted repository code.
+The adapter runs `grok` in its default permission mode with no allow rules.
+Tool executions that need approval are expected to be denied, not
+auto-approved. This is not a substitute for MuniBot's task sandbox or
+permission policy. Keep broad credentials away from untrusted repository code.

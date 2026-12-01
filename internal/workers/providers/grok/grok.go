@@ -80,7 +80,7 @@ func New(cfg Config) (*headless.Worker, error) {
 			workers.EventQuota:            workers.Unsupported,
 			workers.EventRateLimited:      workers.Unknown,
 		},
-		ControlLimits:  "Documented `--yolo` auto-approves all tool executions. Its interaction with MuniBot's permission policy and sandbox is unverified.",
+		ControlLimits:  "Runs in Grok's default permission mode with no allow rules, so tool executions that need approval are expected to be denied rather than auto-approved. Headless prompt behavior and sandbox profiles are unverified.",
 		ResumeNote:     "Resume is not enabled; `--session-id` and `--resume` are documented but restoration has not been verified against this adapter.",
 		AdapterVersion: adapterVersion,
 		// Verification is intentionally empty until a pinned CLI build is
@@ -152,7 +152,7 @@ func buildCommand(req headless.CommandRequest) (headless.Command, error) {
 		}
 	}
 	return headless.Command{
-		Args:  []string{"--prompt-file", "/dev/stdin", "--output-format", "streaming-json", "--yolo", "--no-auto-update"},
+		Args:  []string{"--prompt-file", "/dev/stdin", "--output-format", "streaming-json", "--permission-mode", "default", "--no-auto-update"},
 		Stdin: []byte(prompt + "\n"),
 	}, nil
 }

@@ -134,7 +134,7 @@ func TestStartKeepsPromptOutOfArgsAndMapsStreamingJSON(t *testing.T) {
 		t.Fatalf("probe args = %q", got)
 	}
 	joined := strings.Join(launcher.requests[1].Args, " ")
-	for _, want := range []string{"--prompt-file /dev/stdin", "--output-format streaming-json", "--yolo"} {
+	for _, want := range []string{"--prompt-file /dev/stdin", "--output-format streaming-json", "--permission-mode default"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("session args %q missing %q", joined, want)
 		}
@@ -192,6 +192,22 @@ func TestBuildCommandRejectsResumeAndEmptyPrompt(t *testing.T) {
 	var got *workers.Error
 	if !errors.As(err, &got) || got.Kind != workers.ErrResumeUnsupported {
 		t.Fatalf("buildCommand(resume) error = %v, want resume unsupported", err)
+	}
+}
+
+func TestBuildCommandNeverRequestsAllowAllApproval(t *testing.T) {
+	cmd, err := buildCommand(headlessRequest("prompt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, arg := range cmd.Args {
+		switch arg {
+		case "--yolo", "--always-approve", "--dangerously-skip-permissions", "--allow", "bypassPermissions":
+			t.Fatalf("command requests allow-all approval via %q: %v", arg, cmd.Args)
+		}
+		if strings.HasPrefix(arg, "--allow") || strings.HasPrefix(arg, "--dangerously") {
+			t.Fatalf("command requests allow-all approval via %q: %v", arg, cmd.Args)
+		}
 	}
 }
 
