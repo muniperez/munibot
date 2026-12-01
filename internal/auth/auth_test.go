@@ -61,7 +61,7 @@ func (e *env) user(t *testing.T, role domain.Role) domain.UserID {
 
 var allActions = []domain.Action{
 	domain.ActionRead, domain.ActionChat, domain.ActionSubmitWork, domain.ActionCancelJob,
-	domain.ActionRetryJob, domain.ActionDecideGate, domain.ActionPublish,
+	domain.ActionRetryJob, auth.ActionInspectJob, domain.ActionDecideGate, domain.ActionPublish,
 	domain.ActionConfigureWorkspace, domain.ActionManageMembers, domain.ActionTransferOwnership,
 }
 
@@ -69,7 +69,7 @@ func TestRoleMatrix(t *testing.T) {
 	e := newEnv(t)
 	operator := map[domain.Action]bool{
 		domain.ActionRead: true, domain.ActionChat: true, domain.ActionSubmitWork: true,
-		domain.ActionCancelJob: true, domain.ActionRetryJob: true, domain.ActionDecideGate: true,
+		domain.ActionCancelJob: true, domain.ActionRetryJob: true, auth.ActionInspectJob: true, domain.ActionDecideGate: true,
 		domain.ActionPublish: true,
 	}
 	viewer := map[domain.Action]bool{domain.ActionRead: true}
@@ -241,4 +241,35 @@ type downPrincipals struct{ ports.PrincipalRepository }
 
 func (downPrincipals) PrincipalByExternal(context.Context, domain.Provider, string) (domain.Principal, error) {
 	return domain.Principal{}, errors.New("db down")
+}
+
+func TestAuditOnUnavailableAndEmptyAction(t *testing.T) {
+	e := newEnv(t)
+	op := e.user(t, domain.RoleOperator)
+	p := *e.policy
+	p.Memberships = failingMemberships{e.store}
+	_ = p.Authorize(e.ctx, ports.AuthzRequest{UserID: op, WorkspaceID: e.ws, Action: domain.ActionPublish})
+	_ = e.policy.Authorize(e.ctx, ports.AuthzRequest{UserID: op, WorkspaceID: e.ws})
+	evs, _ := e.store.ListAudit(e.ctx, e.ws, ports.AuditFilter{})
+	if len(evs) != 2 {
+		t.Fatalf("want 2 events, got %+v", evs)
+	}
+	if evs[0].Action != auth.AuditInvalidRequest || evs[0].ReasonCode != auth.ReasonInvalidRequest {
+		t.Errorf("empty action event: %+v", evs[0])
+	}
+	if evs[1].ReasonCode != auth.ReasonUnavailable || evs[1].Decision != domain.DecisionDeny {
+		t.Errorf("unavailable event: %+v", evs[1])
+	}
+}
+
+func TestResolveDisabledUserAuditsActor(t *testing.T) {
+	e := newEnv(t)
+	uid := ports.NewID[domain.UserID](e.ids)
+	_ = e.store.CreateUser(e.ctx, domain.User{ID: uid, DisabledAt: t0})
+	_ = e.store.CreatePrincipal(e.ctx, domain.Principal{ID: ports.NewID[domain.PrincipalID](e.ids), UserID: uid, Provider: domain.ProviderTailscale, ExternalSubject: "secret-subject"})
+	_, _ = e.res.ResolvePrincipal(e.ctx, domain.ExternalIdentity{Provider: domain.ProviderTailscale, Subject: "secret-subject"})
+	evs, _ := e.store.ListAudit(e.ctx, domain.WorkspaceID{}, ports.AuditFilter{})
+	if len(evs) != 1 || evs[0].ActorUserID != uid || evs[0].ReasonCode != "user_inactive" {
+		t.Fatalf("got %+v", evs)
+	}
 }

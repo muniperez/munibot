@@ -11,7 +11,8 @@ import (
 
 // Audit actions and reason codes recorded by this package.
 const (
-	AuditResolve = "identity.resolve"
+	AuditResolve        = "identity.resolve"
+	AuditInvalidRequest = "invalid_request"
 
 	ReasonUnknownPrincipal = "unknown_principal"
 	ReasonNoMembership     = "no_membership"
@@ -19,6 +20,7 @@ const (
 	ReasonUnknownAction    = "unknown_action"
 	ReasonInvalidRequest   = "invalid_request"
 	ReasonInactiveUser     = "inactive_user"
+	ReasonUnavailable      = "unavailable"
 	ReasonAllowed          = "allowed"
 )
 
@@ -49,34 +51,35 @@ func (r *Resolver) ResolvePrincipal(ctx context.Context, id domain.ExternalIdent
 	}
 	p, err := r.Principals.PrincipalByExternal(ctx, id.Provider, id.Subject)
 	if err != nil {
-		return ports.ResolvedPrincipal{}, r.fail(ctx, err, "principal_missing")
+		return ports.ResolvedPrincipal{}, r.fail(ctx, err, "principal_missing", domain.UserID{})
 	}
 	if !p.Active() || p.Provider != id.Provider || p.ExternalSubject != id.Subject {
-		return ports.ResolvedPrincipal{}, r.fail(ctx, nil, "principal_inactive")
+		return ports.ResolvedPrincipal{}, r.fail(ctx, nil, "principal_inactive", p.UserID)
 	}
 	u, err := r.Users.GetUser(ctx, p.UserID)
 	if err != nil {
-		return ports.ResolvedPrincipal{}, r.fail(ctx, err, "user_missing")
+		return ports.ResolvedPrincipal{}, r.fail(ctx, err, "user_missing", p.UserID)
 	}
 	if !u.Active() {
-		return ports.ResolvedPrincipal{}, r.fail(ctx, nil, "user_inactive")
+		return ports.ResolvedPrincipal{}, r.fail(ctx, nil, "user_inactive", u.ID)
 	}
 	return ports.ResolvedPrincipal{Principal: p, User: u}, nil
 }
 
 // fail converts a lookup outcome to a fail-closed error and audits denials.
-func (r *Resolver) fail(ctx context.Context, err error, reason string) error {
+func (r *Resolver) fail(ctx context.Context, err error, reason string, actor domain.UserID) error {
 	if err != nil && !errors.Is(err, domain.ErrNotFound) {
 		logger(r.Logger).WarnContext(ctx, "principal resolution unavailable", "error", err)
 		return domain.Transient(domain.KindUnavailable, "identity_unavailable", "identity data unavailable", err)
 	}
-	// The audit event deliberately carries no provider subject.
+	// The audit event never carries the provider subject.
 	ev := domain.AuditEvent{
-		ID:         ports.NewID[domain.AuditEventID](r.IDs),
-		Action:     AuditResolve,
-		Decision:   domain.DecisionDeny,
-		ReasonCode: reason,
-		OccurredAt: r.Clock.Now(),
+		ID:          ports.NewID[domain.AuditEventID](r.IDs),
+		ActorUserID: actor,
+		Action:      AuditResolve,
+		Decision:    domain.DecisionDeny,
+		ReasonCode:  reason,
+		OccurredAt:  r.Clock.Now(),
 	}
 	if aerr := r.Audit.AppendAudit(ctx, ev); aerr != nil {
 		logger(r.Logger).ErrorContext(ctx, "audit append failed", "error", aerr)
