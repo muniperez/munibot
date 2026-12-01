@@ -1,0 +1,20 @@
+{{define "title"}}Linked identities{{end}}
+{{define "content"}}{{$csrf := .CSRFToken}}{{with .Data}}<h1>Linked identities</h1>
+{{if .Error}}<p role="alert">{{.Error}}</p>{{end}}
+<section>
+<h2>Your identities</h2>
+{{if .Identities}}<ul>{{range .Identities}}
+<li>{{.Provider}}{{if .Label}}: {{.Label}}{{end}}{{if .Unlinkable}}
+<form method="post" action="/link/unlink/{{.ID}}"><input type="hidden" name="csrf_token" value="{{$csrf}}"><button type="submit">Unlink</button></form>{{end}}</li>{{end}}
+</ul>{{else}}<p class="muted">No linked identities.</p>{{end}}
+</section>
+<section>
+<h2>Discord</h2>
+{{if .DiscordCode}}<p>Within {{.DiscordExpires.Format "15:04 MST"}}, run <code>/link code:{{.DiscordCode}}</code> in a MuniBot channel on Discord. The code works once and replaces any earlier code.</p>
+{{else}}<p class="muted">Generate a one-time code, then send it to the bot with <code>/link</code>.</p>{{end}}
+<form method="post" action="/link/discord"><input type="hidden" name="csrf_token" value="{{$csrf}}"><button type="submit">Generate Discord code</button></form>
+</section>
+{{if .GitHubEnabled}}<section>
+<h2>GitHub</h2>
+<div hx-get="/link/github/status" hx-trigger="load" hx-swap="outerHTML"><form method="post" action="/link/github"><input type="hidden" name="csrf_token" value="{{$csrf}}"><button type="submit">Link GitHub</button></form></div>
+</section>{{end}}{{end}}{{end}}
