@@ -3,19 +3,18 @@
 package console
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"sync"
-	"syscall"
 
 	"github.com/creack/pty"
 )
 
 // terminalProcess is a login command attached to a pseudo-terminal. The
-// command leads its own session and process group (pty sets Setsid), so
-// stop can kill everything it spawned.
+// started process leads its own session and process group (pty sets
+// Setsid). How its whole tree is contained and stopped is platform specific:
+// see terminalLaunch and terminateTree.
 type terminalProcess struct {
 	cmd  *exec.Cmd
 	tty  *os.File
@@ -23,7 +22,8 @@ type terminalProcess struct {
 }
 
 func startTerminalProcess(c LoginCommand, env []string) (*terminalProcess, error) {
-	cmd := exec.Command(c.Executable, c.Args...)
+	exe, args := terminalLaunch(c)
+	cmd := exec.Command(exe, args...)
 	cmd.Dir = c.Home
 	cmd.Env = env
 	tty, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 24, Cols: 80})
@@ -35,18 +35,17 @@ func startTerminalProcess(c LoginCommand, env []string) (*terminalProcess, error
 
 func (p *terminalProcess) pid() int { return p.cmd.Process.Pid }
 
+func (p *terminalProcess) Read(b []byte) (int, error)  { return p.tty.Read(b) }
+func (p *terminalProcess) Write(b []byte) (int, error) { return p.tty.Write(b) }
+
 func (p *terminalProcess) resize(rows, cols int) error {
 	return pty.Setsize(p.tty, &pty.Winsize{Rows: uint16(rows), Cols: uint16(cols)})
 }
 
-// stop kills the process group, reaps the leader and closes the pty. The
-// leader is reaped only after the group kill so its PID (the group ID)
-// cannot be reused in between.
+// stop terminates the process tree, reaps the leader and closes the pty.
 func (p *terminalProcess) stop() {
 	p.once.Do(func() {
-		if err := syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-			_ = p.cmd.Process.Kill()
-		}
+		terminateTree(p.cmd)
 		_ = p.tty.Close()
 		_ = p.cmd.Wait()
 	})

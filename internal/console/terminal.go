@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -42,12 +43,13 @@ type LoginCommand struct {
 	Executable string
 	// Args are the provider's own login arguments, such as ["login"].
 	Args []string
-	// Home is the account's absolute isolated provider home. It becomes HOME
-	// and the working directory and is created (0700) if missing.
+	// Home is the account's absolute isolated provider home. It must lie
+	// under [TerminalConfig.HomeRoot]; it becomes HOME and the working
+	// directory and is created (0700) if missing.
 	Home string
-	// Env adds NAME=value entries that point the CLI at Home, such as
-	// CLAUDE_CONFIG_DIR or COPILOT_HOME. Secrets are never accepted.
-	Env []string
+	// Provider selects the provider-specific config variables derived from
+	// Home (see terminalProviderEnv). Unknown providers are rejected.
+	Provider string
 }
 
 // LoginProvider resolves provider accounts and their login commands for a
@@ -75,13 +77,17 @@ type TerminalConfig struct {
 	// Path is the PATH given to the login command. Default
 	// /usr/local/bin:/usr/bin:/bin.
 	Path string
+	// HomeRoot is the trusted absolute directory under which every provider
+	// home must live. Sessions are refused when it is unset.
+	HomeRoot string
 }
 
 // Terminal is the console module that runs a provider's own login command in
 // a pseudo-terminal streamed over a websocket. It is owner-only (it requires
 // [domain.ActionConfigureWorkspace]), runs only the fixed command from
 // [LoginProvider] with a minimal environment, allows one session per account,
-// and kills the command's process group when the session ends. Terminal
+// and kills the command's process tree when the session ends (see
+// terminal_linux.go for the containment boundary and its limits). Terminal
 // output is never logged or persisted.
 type Terminal struct {
 	cfg    TerminalConfig
@@ -102,15 +108,25 @@ const (
 	terminalReadLimit     = 64 << 10
 	terminalDefaultPath   = "/usr/local/bin:/usr/bin:/bin"
 	terminalDefaultExpiry = 15 * time.Minute
+	terminalAuditTimeout  = 5 * time.Second
+	terminalInputQueue    = 64
 )
 
 var (
 	terminalAccountID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
-	terminalEnvName   = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
-	// terminalSecretEnv rejects environment names that look like credentials:
-	// logins must be stored by the CLI inside Home, never injected.
-	terminalSecretEnv = regexp.MustCompile(`TOKEN|SECRET|PASSWORD|PASSWD|KEY|CREDENTIAL|COOKIE`)
-	terminalFixedEnv  = map[string]bool{"HOME": true, "PATH": true, "TERM": true, "LANG": true}
+	// terminalProviderEnv derives each provider's config-dir variables from
+	// the validated home only, mirroring internal/workers/providers.
+	terminalProviderEnv = map[string]func(home string) []string{
+		"claude":  func(h string) []string { return []string{"CLAUDE_CONFIG_DIR=" + h} },
+		"codex":   func(h string) []string { return []string{"CODEX_HOME=" + h} },
+		"copilot": func(h string) []string { return []string{"COPILOT_HOME=" + filepath.Join(h, ".copilot")} },
+		"opencode": func(h string) []string {
+			return []string{"XDG_CONFIG_HOME=" + filepath.Join(h, ".config"), "XDG_DATA_HOME=" + filepath.Join(h, ".local", "share")}
+		},
+		"gemini": func(string) []string { return nil },
+		"grok":   func(string) []string { return nil },
+		"muse":   func(string) []string { return nil },
+	}
 )
 
 // NewTerminal returns the login terminal module.
@@ -246,8 +262,9 @@ func checkTerminalUpgrade(r *http.Request, csrf string) error {
 	return nil
 }
 
-// terminalEnv builds the complete environment for cmd. Nothing is inherited
-// from the daemon.
+// terminalEnv builds the complete environment for cmd from an allowlist
+// (HOME, PATH, TERM, LANG) plus provider config dirs derived from Home.
+// Nothing is inherited from the daemon or taken from the provider registry.
 func (t *Terminal) terminalEnv(cmd LoginCommand) ([]string, error) {
 	if !filepath.IsAbs(cmd.Executable) || filepath.Clean(cmd.Executable) != cmd.Executable {
 		return nil, domain.Permanent(domain.KindInvalid, "terminal_executable", "login executable must be a clean absolute path", nil)
@@ -255,18 +272,55 @@ func (t *Terminal) terminalEnv(cmd LoginCommand) ([]string, error) {
 	if !filepath.IsAbs(cmd.Home) || filepath.Clean(cmd.Home) != cmd.Home || cmd.Home == "/" {
 		return nil, domain.Permanent(domain.KindInvalid, "terminal_home", "provider home must be a clean absolute isolated directory", nil)
 	}
-	env := []string{"HOME=" + cmd.Home, "PATH=" + t.cfg.Path, "TERM=xterm-256color", "LANG=C.UTF-8"}
-	seen := map[string]bool{}
-	for _, kv := range cmd.Env {
-		name, _, ok := strings.Cut(kv, "=")
-		if !ok || !terminalEnvName.MatchString(name) || terminalFixedEnv[name] || seen[name] ||
-			terminalSecretEnv.MatchString(name) || strings.ContainsRune(kv, 0) {
-			return nil, domain.Permanent(domain.KindInvalid, "terminal_env", "login environment entry rejected", nil)
-		}
-		seen[name] = true
-		env = append(env, kv)
+	derive, ok := terminalProviderEnv[cmd.Provider]
+	if !ok {
+		return nil, domain.Permanent(domain.KindInvalid, "terminal_provider", "unknown login provider", nil)
 	}
-	return env, nil
+	env := []string{"HOME=" + cmd.Home, "PATH=" + t.cfg.Path, "TERM=xterm-256color", "LANG=C.UTF-8"}
+	return append(env, derive(cmd.Home)...), nil
+}
+
+// prepareHome creates home (0700) under the trusted HomeRoot without
+// following symlinks: every component below the root is checked with Lstat
+// through an [os.Root] and must be a real directory.
+func (t *Terminal) prepareHome(home string) error {
+	invalid := func(msg string) error {
+		return domain.Permanent(domain.KindInvalid, "terminal_home", msg, nil)
+	}
+	root := t.cfg.HomeRoot
+	if root == "" || !filepath.IsAbs(root) || filepath.Clean(root) != root {
+		return invalid("provider home root is not configured")
+	}
+	rel, err := filepath.Rel(root, home)
+	if err != nil || rel == "." || !filepath.IsLocal(rel) {
+		return invalid("provider home must be inside the provider home root")
+	}
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return fmt.Errorf("open provider home root: %w", err)
+	}
+	defer r.Close()
+	cur := ""
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		cur = filepath.Join(cur, part)
+		fi, err := r.Lstat(cur)
+		if errors.Is(err, fs.ErrNotExist) {
+			if err := r.Mkdir(cur, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+				return fmt.Errorf("create provider home: %w", err)
+			}
+			fi, err = r.Lstat(cur)
+		}
+		if err != nil {
+			return fmt.Errorf("inspect provider home: %w", err)
+		}
+		if fi.Mode()&fs.ModeSymlink != 0 || !fi.IsDir() {
+			return invalid("provider home path contains a symlink or non-directory")
+		}
+	}
+	if err := r.Chmod(rel, 0o700); err != nil {
+		return fmt.Errorf("restrict provider home: %w", err)
+	}
+	return nil
 }
 
 // acquire reserves the single session slot for key.
@@ -310,8 +364,8 @@ func (t *Terminal) serveWS(w http.ResponseWriter, r *http.Request) {
 		t.fail(w, "validate login command", err)
 		return
 	}
-	if err := os.MkdirAll(cmd.Home, 0o700); err != nil {
-		t.fail(w, "prepare provider home", fmt.Errorf("create provider home: %w", err))
+	if err := t.prepareHome(cmd.Home); err != nil {
+		t.fail(w, "prepare provider home", err)
 		return
 	}
 
@@ -321,7 +375,9 @@ func (t *Terminal) serveWS(w http.ResponseWriter, r *http.Request) {
 		t.fail(w, "start session", domain.Permanent(domain.KindConflict, "terminal_busy", "a login session is already active", nil))
 		return
 	}
-	defer t.release(key)
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { t.release(key) }) }
+	defer release()
 
 	rc := http.NewResponseController(w)
 	for _, set := range []func(time.Time) error{rc.SetReadDeadline, rc.SetWriteDeadline} {
@@ -336,6 +392,10 @@ func (t *Terminal) serveWS(w http.ResponseWriter, r *http.Request) {
 		t.fail(w, "start login command", err)
 		return
 	}
+	// The session deadline starts at process launch, so handshake or audit
+	// delays cannot extend it.
+	deadline := time.NewTimer(t.cfg.SessionTimeout)
+	defer deadline.Stop()
 	t.mu.Lock()
 	slot.pid = proc.pid()
 	t.mu.Unlock()
@@ -350,27 +410,34 @@ func (t *Terminal) serveWS(w http.ResponseWriter, r *http.Request) {
 
 	t.audit(ctx, sess, account, "provider.login.start", "started")
 	log.Info("console terminal: session started", slog.String("account", account.ID), slog.String("provider", account.Provider))
-	reason := t.pump(ctx, conn, proc)
-	t.audit(context.WithoutCancel(ctx), sess, account, "provider.login.end", reason)
+	reason := t.pump(ctx, conn, proc, deadline.C)
+	// The process tree is gone; free the slot before the (bounded) audit.
+	release()
+	t.audit(ctx, sess, account, "provider.login.end", reason)
 	log.Info("console terminal: session ended", slog.String("account", account.ID), slog.String("reason", reason))
 }
 
+// terminalIO is the running login command as seen by pump.
+type terminalIO interface {
+	Read(p []byte) (int, error)
+	Write(p []byte) (int, error)
+	resize(rows, cols int) error
+	stop()
+}
+
 // pump streams between conn and proc until the command exits, the client
-// disconnects or the session times out, then kills the process group.
-func (t *Terminal) pump(parent context.Context, conn *websocket.Conn, proc *terminalProcess) string {
-	// I/O uses a context without the session deadline: coder/websocket drops
-	// the connection without a close frame when a Read context expires.
+// disconnects, input backs up, or the session deadline fires, then stops the
+// process tree.
+func (t *Terminal) pump(parent context.Context, conn *websocket.Conn, proc terminalIO, deadline <-chan time.Time) string {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	timer := time.NewTimer(t.cfg.SessionTimeout)
-	defer timer.Stop()
 
 	outDone := make(chan struct{})
 	go func() {
 		defer close(outDone)
 		buf := make([]byte, 32<<10)
 		for {
-			n, err := proc.tty.Read(buf)
+			n, err := proc.Read(buf)
 			if n > 0 {
 				if werr := conn.Write(ctx, websocket.MessageBinary, buf[:n]); werr != nil {
 					return
@@ -382,16 +449,38 @@ func (t *Terminal) pump(parent context.Context, conn *websocket.Conn, proc *term
 		}
 	}()
 
-	inDone := make(chan struct{})
+	// Websocket reads never block on the PTY: input is queued to a writer
+	// goroutine so a disconnect is seen even when the command is not
+	// reading its terminal. A full queue ends the session.
+	input := make(chan []byte, terminalInputQueue)
+	writerDone := make(chan struct{})
 	go func() {
-		defer close(inDone)
+		defer close(writerDone)
+		for {
+			select {
+			case data := <-input:
+				if _, err := proc.Write(data); err != nil {
+					return
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	inDone := make(chan string, 1)
+	go func() {
 		for {
 			typ, data, err := conn.Read(ctx)
 			if err != nil {
+				inDone <- "disconnected"
 				return
 			}
 			if typ == websocket.MessageBinary {
-				if _, err := proc.tty.Write(data); err != nil {
+				select {
+				case input <- data:
+				default:
+					inDone <- "input_overflow"
 					return
 				}
 				continue
@@ -412,9 +501,8 @@ func (t *Terminal) pump(parent context.Context, conn *websocket.Conn, proc *term
 	select {
 	case <-outDone:
 		reason = "exited"
-	case <-inDone:
-		reason = "disconnected"
-	case <-timer.C:
+	case reason = <-inDone:
+	case <-deadline:
 		reason = "timeout"
 	case <-parent.Done():
 		reason = "disconnected"
@@ -425,12 +513,14 @@ func (t *Terminal) pump(parent context.Context, conn *websocket.Conn, proc *term
 		_ = conn.Close(websocket.StatusNormalClosure, "login command exited")
 	case "timeout":
 		_ = conn.Close(websocket.StatusPolicyViolation, "session timed out")
+	case "input_overflow":
+		_ = conn.Close(websocket.StatusPolicyViolation, "input backlog exceeded")
 	default:
 		_ = conn.CloseNow()
 	}
 	cancel()
 	<-outDone
-	<-inDone
+	<-writerDone
 	return reason
 }
 
@@ -438,6 +528,8 @@ func (t *Terminal) audit(ctx context.Context, sess Session, account LoginAccount
 	if t.cfg.Audit == nil {
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), terminalAuditTimeout)
+	defer cancel()
 	err := t.cfg.Audit.AppendAudit(ctx, domain.AuditEvent{
 		ID:          domain.IDFromUUID[domain.AuditEventID](uuid.New()),
 		WorkspaceID: sess.WorkspaceID,

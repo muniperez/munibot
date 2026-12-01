@@ -76,6 +76,7 @@ type termFixture struct {
 	ws     domain.WorkspaceID
 	srv    *httptest.Server
 	server *Server
+	root   string
 	home   string
 }
 
@@ -86,10 +87,14 @@ func newTermFixture(t *testing.T, cmd LoginCommand, timeout time.Duration) *term
 		audit: &fakeAudit{},
 		user:  domain.User{ID: domain.IDFromUUID[domain.UserID](uuid.New())},
 		ws:    domain.IDFromUUID[domain.WorkspaceID](uuid.New()),
-		home:  filepath.Join(t.TempDir(), "claude-main"),
+		root:  t.TempDir(),
 	}
+	f.home = filepath.Join(f.root, "accounts", "claude-main")
 	cmd.Home = f.home
-	f.term = NewTerminal(TerminalConfig{Logins: &fakeLogins{cmd: cmd}, Audit: f.audit, SessionTimeout: timeout})
+	if cmd.Provider == "" {
+		cmd.Provider = "claude"
+	}
+	f.term = NewTerminal(TerminalConfig{Logins: &fakeLogins{cmd: cmd}, Audit: f.audit, SessionTimeout: timeout, HomeRoot: f.root})
 	auth := &portstest.Authenticator[*http.Request]{Func: func(*http.Request) (domain.ExternalIdentity, error) {
 		return domain.ExternalIdentity{Provider: domain.ProviderTailscale, Subject: "u1", DisplayName: "Ada"}, nil
 	}}
@@ -252,7 +257,6 @@ func TestTerminalFixedArgvAndEnv(t *testing.T) {
 	})
 	t.Run("env", func(t *testing.T) {
 		f := newTermFixture(t, LoginCommand{Executable: "/usr/bin/env"}, time.Minute)
-		f.term.cfg.Logins.(*fakeLogins).cmd.Env = []string{"CLAUDE_CONFIG_DIR=" + f.home}
 		f.owner()
 		out, _ := readAll(t, f.dialOK(t))
 		got := strings.Fields(out)
@@ -266,21 +270,125 @@ func TestTerminalFixedArgvAndEnv(t *testing.T) {
 	})
 }
 
-func TestTerminalEnvRejectsSecretsAndOverrides(t *testing.T) {
+func TestTerminalEnvDerivedFromHome(t *testing.T) {
 	term := NewTerminal(TerminalConfig{})
+	env, err := term.terminalEnv(LoginCommand{Executable: "/bin/copilot", Home: "/h/a1", Provider: "copilot"})
+	if err != nil || strings.Join(env, " ") != "HOME=/h/a1 PATH="+terminalDefaultPath+" TERM=xterm-256color LANG=C.UTF-8 COPILOT_HOME=/h/a1/.copilot" {
+		t.Fatalf("env = %q, %v", env, err)
+	}
 	for _, c := range []LoginCommand{
-		{Executable: "echo", Home: "/h"},
-		{Executable: "/bin/echo", Home: "rel"},
-		{Executable: "/bin/echo", Home: "/"},
-		{Executable: "/bin/echo", Home: "/h", Env: []string{"GITHUB_TOKEN=x"}},
-		{Executable: "/bin/echo", Home: "/h", Env: []string{"ANTHROPIC_API_KEY=x"}},
-		{Executable: "/bin/echo", Home: "/h", Env: []string{"HOME=/root"}},
-		{Executable: "/bin/echo", Home: "/h", Env: []string{"PATH=/tmp"}},
-		{Executable: "/bin/echo", Home: "/h", Env: []string{"noequals"}},
+		{Executable: "echo", Home: "/h", Provider: "claude"},
+		{Executable: "/bin/echo", Home: "rel", Provider: "claude"},
+		{Executable: "/bin/echo", Home: "/", Provider: "claude"},
+		{Executable: "/bin/echo", Home: "/h", Provider: "unknown"},
 	} {
 		if _, err := term.terminalEnv(c); !errors.Is(err, domain.ErrInvalid) {
 			t.Errorf("%+v: err = %v", c, err)
 		}
+	}
+}
+
+func TestTerminalRefusesSymlinkedHome(t *testing.T) {
+	f := newTermFixture(t, LoginCommand{Executable: "/bin/echo"}, time.Minute)
+	f.owner()
+	outside := t.TempDir()
+	if err := os.MkdirAll(filepath.Dir(f.home), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, f.home); err != nil {
+		t.Fatal(err)
+	}
+	if _, code, err := f.dial(t, f.srv.URL, terminalSubprotocol, terminalCSRFProtoPfx+f.token()); err == nil || code != http.StatusBadRequest {
+		t.Fatalf("symlinked home: got %d %v", code, err)
+	}
+	// A symlinked intermediate component is refused too.
+	if err := os.Remove(f.home); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Dir(f.home)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Dir(f.home)); err != nil {
+		t.Fatal(err)
+	}
+	if _, code, err := f.dial(t, f.srv.URL, terminalSubprotocol, terminalCSRFProtoPfx+f.token()); err == nil || code != http.StatusBadRequest {
+		t.Fatalf("symlinked parent: got %d %v", code, err)
+	}
+	if entries, _ := os.ReadDir(outside); len(entries) != 0 || len(f.audit.reasons()) != 0 {
+		t.Fatalf("session started or wrote outside root: %v %v", entries, f.audit.reasons())
+	}
+}
+
+func TestTerminalRequiresHomeRoot(t *testing.T) {
+	term := NewTerminal(TerminalConfig{})
+	if err := term.prepareHome("/h/a1"); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("err = %v", err)
+	}
+	term.cfg.HomeRoot = t.TempDir()
+	if err := term.prepareHome(filepath.Join(term.cfg.HomeRoot, "..", "x")); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("escape: err = %v", err)
+	}
+}
+
+// stalledIO is a command that never reads its terminal: writes block until
+// stop.
+type stalledIO struct {
+	stopped chan struct{}
+	once    sync.Once
+}
+
+func (s *stalledIO) Read([]byte) (int, error)  { <-s.stopped; return 0, errors.New("closed") }
+func (s *stalledIO) Write([]byte) (int, error) { <-s.stopped; return 0, errors.New("closed") }
+func (s *stalledIO) resize(int, int) error     { return nil }
+func (s *stalledIO) stop()                     { s.once.Do(func() { close(s.stopped) }) }
+
+func TestTerminalInputDecoupledFromStalledPTY(t *testing.T) {
+	term := NewTerminal(TerminalConfig{})
+	reasons := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		reasons <- term.pump(r.Context(), conn, &stalledIO{stopped: make(chan struct{})}, nil)
+	}))
+	defer srv.Close()
+	dial := func() *websocket.Conn {
+		c, _, err := websocket.Dial(context.Background(), "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// A disconnect is noticed while a PTY write is stalled.
+	c := dial()
+	if err := c.Write(ctx, websocket.MessageBinary, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	_ = c.CloseNow()
+	select {
+	case r := <-reasons:
+		if r != "disconnected" {
+			t.Errorf("reason = %q", r)
+		}
+	case <-ctx.Done():
+		t.Fatal("disconnect not detected while PTY write stalled")
+	}
+
+	// Input beyond the bounded queue ends the session.
+	c = dial()
+	for i := 0; i < terminalInputQueue+8; i++ {
+		if err := c.Write(ctx, websocket.MessageBinary, []byte("x")); err != nil {
+			break
+		}
+	}
+	_, status := readAll(t, c)
+	if r := <-reasons; r != "input_overflow" || status != websocket.StatusPolicyViolation {
+		t.Errorf("reason = %q status = %v", r, status)
 	}
 }
 
