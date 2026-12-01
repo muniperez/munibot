@@ -92,6 +92,9 @@ type Egress struct {
 	// wildcards or ":port" (default port 443). Empty denies all egress.
 	// A sandbox may request only hosts from this list.
 	AllowedHosts []string
+	// DenyCIDRs are extra IPv4 or IPv6 prefixes the proxy refuses, for
+	// internal networks that use globally routable addresses.
+	DenyCIDRs []string
 	// ProxyImage is the locally present proxy image, built from
 	// deploy/egress-proxy. It is never pulled. Default DefaultProxyImage.
 	ProxyImage string
@@ -276,6 +279,11 @@ func (o Options) withDefaults() (Options, resolved, error) {
 		}
 		if _, err := egress.ParseAllowlist(o.Egress.AllowedHosts); err != nil {
 			return invalid("egress allowed hosts: %v", err)
+		}
+		for _, c := range o.Egress.DenyCIDRs {
+			if _, err := netip.ParsePrefix(c); err != nil {
+				return invalid("egress deny CIDR %q: %v", c, err)
+			}
 		}
 		if o.Egress.ProxyImage == "" {
 			o.Egress.ProxyImage = DefaultProxyImage

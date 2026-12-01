@@ -23,7 +23,7 @@ Rules that apply everywhere:
 | `workers` | `enabled`, `versions` | Providers: `claude`, `codex`, `copilot`, `gemini`, `grok`, `muse`, `opencode`. Every enabled provider needs a pinned version. |
 | `workers.capacity` | `work` / `chat` pools: `global`, `workspace`, `provider`, `account` | Defaults: work 4/2/4/2, chat 1/1/1/1. Chat slots are never loaned to work. |
 | `sandbox` | `root`, `session_timeout`, `image` | `root` absolute; timeout default `1h`. `image` is the digest-pinned worker image (`name@sha256:...`, built from `deploy/worker-image`); required once any route is configured. |
-| `sandbox.egress` | `network`, `proxy_url`, `allowed_hosts` | Restricted provider egress for planner, implementer, and reviewer sandboxes; required once any route is configured. See [Sandbox egress](#sandbox-egress). |
+| `sandbox.egress` | `network`, `proxy_url`, `allowed_hosts`, `deny_cidrs` | Restricted provider egress for planner, implementer, and reviewer sandboxes; required once any route is configured. See [Sandbox egress](#sandbox-egress). |
 | `policy` | `default` | `none` (default), `plan`, or `plan_and_publish`. |
 | `policy` | `permission_mediation` | Workspace-wide. `sandbox` (default) permits headless CLIs in Docker; `required` only selects transports with verified permission visibility and pause. Independent of plan and publish approvals. Host chat still requires verified mediation and cannot start on a headless route. Set this key in YAML or via `MUNIBOT_POLICY__PERMISSION_MEDIATION`. |
 | `projects[]` | `name`, `repo`, `base_branch`, `allowed_branches`, `policy` | `repo` is `owner/name`. `base_branch` defaults to `main`; `allowed_branches` defaults to the base branch; `policy` overrides `policy.default` for that project. |
@@ -97,6 +97,7 @@ sandbox:
     network: munibot-egress   # name prefix for the per-sandbox networks
     proxy_url: http://munibot-egress-proxy:3128
     allowed_hosts: [api.anthropic.com, api.openai.com, chatgpt.com]
+    # deny_cidrs: [203.0.113.0/24, "2001:db8::/32"]   # publicly numbered internal ranges
 ```
 
 - **`network`** is a name prefix, not an existing network. MuniBot creates and removes the networks itself.
@@ -105,7 +106,7 @@ sandbox:
 - **Tunnels must be TLS for the named host.** After `CONNECT`, the first bytes must be a TLS ClientHello whose server name (SNI) equals the `CONNECT` host. A listed IP address must be tunneled without a server name. Other tunnels are closed and logged. The proxy checks only the `CONNECT` host and this visible SNI; it does not terminate TLS, so it never sees what is requested inside the tunnel (see the residual risks below).
 - **Destination addresses.** The proxy resolves each allowed name once and connects to the address it checked, so DNS rebinding can't redirect it. It refuses loopback, link-local (including the `169.254.169.254` cloud metadata service and `fe80::/10`), multicast, unspecified, and broadcast addresses, the Docker host's own addresses (its gateway addresses on the proxy's outbound network and every interface address of the host MuniBot runs on, read when the proxy is started or replaced), and private (RFC 1918, IPv6 ULA), CGNAT/tailnet (`100.64.0.0/10`), and other non-public ranges. This applies even to IP addresses listed in `allowed_hosts`.
 - **Residual risk: domain fronting.** MuniBot does not terminate TLS, so it checks only the server name, not the HTTP `Host` header inside the encrypted tunnel. A client that sends an allowlisted SNI but a different `Host` header can reach other virtual hosts served by the same allowlisted endpoint, such as other sites behind a shared CDN. Allowlist only hosts whose endpoints you trust not to route this way.
-- **Residual risk: globally numbered internal routes.** Addresses on internal networks that use public (globally routable) numbering aren't denied unless they're host interface addresses or Docker gateways; tracked in #160.
+- **Globally numbered internal networks.** Addresses on internal networks that use public (globally routable) numbering aren't denied by default unless they're host interface addresses or Docker gateways. List those ranges in **`deny_cidrs`** (IPv4 or IPv6 CIDRs, at most 256, such as `203.0.113.0/24` or `2001:db8::/32`); the proxy refuses them in addition to its built-in denylist, even for allowlisted names. Invalid CIDRs fail config validation.
 - **Bypass.** Sandboxes have no route out of their network, so connecting directly to an address, or resolving a host without the proxy, fails.
 - **Logs.** The proxy logs each denial as JSON with the client address, destination `host:port`, and any TLS server name, never paths, queries, or headers. Read them with `docker logs munibot-<instance>-egress-proxy`. If an agent fails to reach a host it needs, add the host to `allowed_hosts` and restart MuniBot.
 - **Docker version.** Requires Docker Engine 25 or newer; tested with Docker Engine 29. MuniBot must run on the Docker host: with egress configured, it refuses to start against a remote Engine (a `DOCKER_HOST` other than a unix socket or local named pipe), because it denies the host's addresses by reading its own interfaces.

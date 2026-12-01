@@ -124,6 +124,9 @@ sandbox:
     network: munibot-egress
     proxy_url: http://munibot-egress-proxy:3128
     allowed_hosts: [api.anthropic.com, api.openai.com, chatgpt.com]
+    # deny_cidrs: extra IPv4/IPv6 prefixes the proxy refuses, for internal
+    # networks that use publicly routable addresses.
+    # deny_cidrs: [203.0.113.0/24, "2001:db8::/32"]
 
 # Job policy: none (run without approval), plan (approve the plan first), or
 # plan_and_publish (approve the plan and the publish step). MuniBot opens draft

@@ -120,6 +120,13 @@ func (m *Manager) proxyDeny(ctx context.Context) ([]string, error) {
 			deny = append(deny, a.String())
 		}
 	}
+	for _, c := range m.opts.Egress.DenyCIDRs {
+		p, err := netip.ParsePrefix(c)
+		if err != nil {
+			return nil, fmt.Errorf("egress deny CIDR %q: %w", c, domain.ErrInvalid)
+		}
+		deny = append(deny, p.Masked().String())
+	}
 	slices.Sort(deny)
 	return slices.Compact(deny), nil
 }

@@ -476,6 +476,22 @@ func TestSandboxEgressRequiredWithRoutes(t *testing.T) {
 	}
 }
 
+func TestSandboxEgressDenyCIDRs(t *testing.T) {
+	isolateEnv(t)
+	const base = "egress: {network: munibot-egress, proxy_url: \"http://egress-proxy:3128\""
+	ok := strings.Replace(workersYAML, base, base+", deny_cidrs: [203.0.113.0/24, \"2001:db8::/32\"]", 1)
+	cfg, err := Load(writeConfig(t, ok))
+	if err != nil || len(cfg.Sandbox.Egress.DenyCIDRs) != 2 {
+		t.Fatalf("Load = %v, %v; want two deny_cidrs", cfg, err)
+	}
+	bad := strings.Replace(workersYAML, base, base+", deny_cidrs: [203.0.113.0/24, nonsense, 10.0.0.1]", 1)
+	_, err = Load(writeConfig(t, bad))
+	var verr *ValidationError
+	if !errors.As(err, &verr) || len(verr.Issues) != 2 || verr.Issues[0].Path != "sandbox.egress.deny_cidrs[1]" {
+		t.Fatalf("Load = %v, want issues for deny_cidrs[1] and [2]", err)
+	}
+}
+
 func TestAccountHomesMustNotOverlap(t *testing.T) {
 	base := t.TempDir()
 	real := filepath.Join(base, "claude")
