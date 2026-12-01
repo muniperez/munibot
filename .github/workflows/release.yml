@@ -54,7 +54,8 @@ jobs:
           done
           d=$(mktemp -d)
           tar -xzf dist/munibot_*_linux_amd64.tar.gz -C "$d" egress-proxy
-          "$d/egress-proxy" --probe 127.0.0.1:1 --probe-timeout 100ms; test $? -eq 1
+          "$d/egress-proxy" --probe 127.0.0.1:1 --probe-timeout 100ms 2>/dev/null || rc=$?
+          test "${rc:-0}" -eq 1
 
   release:
     needs: validate
