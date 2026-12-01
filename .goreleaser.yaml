@@ -1,0 +1,32 @@
+version: 2
+project_name: munibot
+
+builds:
+  - id: munibot
+    main: ./cmd/munibot
+    binary: munibot
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+      - -X github.com/muniperez/munibot/internal/cli.version={{ .Version }}
+      - -X github.com/muniperez/munibot/internal/cli.commit={{ .Commit }}
+      - -X github.com/muniperez/munibot/internal/cli.date={{ .Date }}
+
+archives:
+  - formats:
+      - tar.gz
+    name_template: munibot_{{ .Version }}_{{ .Os }}_{{ .Arch }}
+    files:
+      - src: deploy/systemd/munibot.service
+        dst: munibot.service
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
