@@ -101,10 +101,16 @@ func discordChannel(src domain.SourceRef) (string, bool) {
 }
 
 // notifier fans out ports.Notifier calls to the adapter that owns the route.
-// The Discord notifier is attached once the gateway has authenticated.
+// The Discord notifier is attached once the bot identity is known; until
+// then Discord-bound updates fail retryably instead of being dropped.
 type notifier struct {
-	discord atomic.Pointer[discord.Notifier]
-	console *chatBroker
+	discord        atomic.Pointer[discord.Notifier]
+	discordEnabled bool
+	console        *chatBroker
+}
+
+func discordUnavailable() error {
+	return domain.Transient(domain.KindUnavailable, "discord_unavailable", "discord is not connected", nil)
 }
 
 var _ ports.Notifier = (*notifier)(nil)
@@ -112,6 +118,9 @@ var _ ports.Notifier = (*notifier)(nil)
 func (n *notifier) NotifyJob(ctx context.Context, jn ports.JobNotification) error {
 	if d := n.discord.Load(); d != nil {
 		return d.NotifyJob(ctx, jn)
+	}
+	if _, ok := discordChannel(jn.Source); ok && n.discordEnabled {
+		return discordUnavailable()
 	}
 	return nil
 }
@@ -124,7 +133,7 @@ func (n *notifier) NotifyChat(ctx context.Context, r ports.ChatReply) error {
 		if d := n.discord.Load(); d != nil {
 			return d.NotifyChat(ctx, r)
 		}
-		return domain.Transient(domain.KindUnavailable, "discord_unavailable", "discord is not connected", nil)
+		return discordUnavailable()
 	}
 	return domain.Permanent(domain.KindInvalid, "reply_route_unsupported", "no adapter for reply route", nil)
 }

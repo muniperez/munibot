@@ -145,6 +145,7 @@ func TestBuildWiresEnabledAdapters(t *testing.T) {
 	cfg.Discord = config.Discord{Enabled: true, BotToken: config.SecretRef{Env: "TEST_DISCORD_TOKEN"}, AllowedChannelIDs: []string{"42"}}
 	cfg.GitHub = config.GitHub{AppID: 1, InstallationID: 2, PrivateKey: config.SecretRef{File: keyFile}}
 	cfg.Workers.Enabled = nil
+	cfg.Projects = []config.Project{{Name: "p", Repo: "o/r", BaseBranch: "main"}}
 
 	g, _ := build(t, cfg, func(d *Deps) { d.HealthAddr = "127.0.0.1:0" })
 	if !g.Discord || !g.GitHub {
@@ -153,9 +154,17 @@ func TestBuildWiresEnabledAdapters(t *testing.T) {
 	if len(g.Providers) != 0 {
 		t.Errorf("providers = %v, want none", g.Providers)
 	}
-	want := []string{"resources", "health", "recovery.startup", "queue", "recovery", "discord", "github.intake", "console"}
+	// Discord stops after the queue so drained status wake-ups are delivered.
+	want := []string{"resources", "health", "discord", "recovery.startup", "queue", "recovery", "github.intake", "console"}
 	if got := g.Components(); !slices.Equal(got, want) {
 		t.Errorf("components = %v, want %v", got, want)
+	}
+
+	// A valid GitHub App without projects skips intake instead of failing.
+	cfg.Projects = nil
+	g, _ = build(t, cfg, nil)
+	if !g.GitHub || slices.Contains(g.Components(), "github.intake") {
+		t.Errorf("github=%v components=%v, want github without intake", g.GitHub, g.Components())
 	}
 }
 
@@ -231,6 +240,40 @@ func TestSupervisorShutsDownOnFailureAndTimesOut(t *testing.T) {
 	})
 	if !errors.Is(err, boom) || !slices.Equal(stopped, []string{"ok"}) {
 		t.Errorf("err = %v, stopped = %v", err, stopped)
+	}
+}
+
+func TestSupervisorReturnsComponentStopErrors(t *testing.T) {
+	sup := &supervisor{log: slog.New(slog.NewTextHandler(io.Discard, nil)), stopTimeout: time.Second}
+	ctx, cancel := context.WithCancel(context.Background())
+	closeErr := errors.New("close failed")
+	done := make(chan error, 1)
+	go func() {
+		done <- sup.Run(ctx, []component{
+			{name: "clean", run: func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }},
+			{name: "dirty", run: func(ctx context.Context) error { <-ctx.Done(); return closeErr }},
+		})
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	err := <-done
+	if !errors.Is(err, closeErr) || strings.Contains(err.Error(), "clean") {
+		t.Fatalf("err = %v, want only dirty's close error", err)
+	}
+}
+
+func TestNotifierFailsRetryablyWhileDiscordUnavailable(t *testing.T) {
+	ctx := context.Background()
+	n := &notifier{discordEnabled: true}
+	fromDiscord := ports.JobNotification{Source: domain.SourceRef{Source: domain.SourceDiscord, Key: "guild/1/channel/2/message/3"}}
+	if err := n.NotifyJob(ctx, fromDiscord); err == nil || !domain.IsRetryable(err) {
+		t.Errorf("discord job update = %v, want retryable", err)
+	}
+	if err := n.NotifyJob(ctx, ports.JobNotification{Source: domain.SourceRef{Source: domain.SourceGitHub, Key: "x"}}); err != nil {
+		t.Errorf("github job update = %v, want nil", err)
+	}
+	if err := (&notifier{}).NotifyJob(ctx, fromDiscord); err != nil {
+		t.Errorf("discord disabled = %v, want nil", err)
 	}
 }
 

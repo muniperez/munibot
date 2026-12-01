@@ -255,7 +255,7 @@ func Build(ctx context.Context, d Deps) (*Graph, error) {
 
 	lc := lifecycle.New(lifecycle.Deps{Store: store, Queue: q, Bindings: binds, Principals: principals, Authorizer: policy, Clock: clock, IDs: ids, Logger: named("lifecycle")})
 	broker := newChatBroker()
-	notif := &notifier{console: broker}
+	notif := &notifier{console: broker, discordEnabled: cfg.Discord.Enabled}
 	chatSvc, err := chat.New(chat.Deps{
 		Store: store, Queue: q, Authorizer: policy, Notifier: notif, Router: unconfiguredChat{},
 		Clock: clock, IDs: ids, Logger: named("chat"), Redact: d.Secrets.redact, Holder: holder("chat"),
@@ -422,6 +422,12 @@ func Build(ctx context.Context, d Deps) (*Graph, error) {
 	if d.HealthAddr != "" {
 		g.components = append(g.components, healthComponent(d.HealthAddr, ready, named("health")))
 	}
+	// Discord starts before and stops after the queue, so status wake-ups
+	// drained on shutdown can still be delivered.
+	if cfg.Discord.Enabled {
+		g.Discord = true
+		g.components = append(g.components, discordComponent(discordToken, cfg.Discord.AllowedChannelIDs, store, cp, links, binds, notif, clock, named("discord")))
+	}
 	g.components = append(g.components,
 		component{name: "recovery.startup", start: func(ctx context.Context) error {
 			rep, err := rec.Pass(ctx, true)
@@ -455,11 +461,9 @@ func Build(ctx context.Context, d Deps) (*Graph, error) {
 			}
 		}},
 	)
-	if cfg.Discord.Enabled {
-		g.Discord = true
-		g.components = append(g.components, discordComponent(discordToken, cfg.Discord.AllowedChannelIDs, store, cp, links, binds, notif, clock, named("discord")))
-	}
-	if g.GitHub {
+	if g.GitHub && len(cfg.Projects) == 0 {
+		log.Info("github intake disabled: no projects configured")
+	} else if g.GitHub {
 		g.components = append(g.components, intakeComponent(cfg, store, ws, cp, gh, ids, clock, named("intake")))
 	}
 	g.components = append(g.components, component{name: "console", run: func(ctx context.Context) error {
@@ -512,8 +516,9 @@ func discordComponent(token string, channels []string, store ports.Store, cp por
 		if err != nil {
 			return err
 		}
+		// Kept after the gateway closes: REST delivery still works, and the
+		// queue may still be draining status wake-ups.
 		notif.discord.Store(n)
-		defer notif.discord.Store(nil)
 		conn, err := discord.NewGoConn(token)
 		if err != nil {
 			return err

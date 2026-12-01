@@ -174,35 +174,93 @@ func (f *fileSettings) Config(context.Context, domain.WorkspaceID) (config.Confi
 }
 
 func (f *fileSettings) load() (config.Config, string, error) {
+	cfg, b, err := f.loadRaw()
+	return cfg, revision(b), err
+}
+
+func (f *fileSettings) loadRaw() (config.Config, []byte, error) {
 	if f.path == "" {
-		return config.Config{}, "", domain.Permanent(domain.KindFailedPrecondition, "settings_no_file", "no configuration file is in use", nil)
+		return config.Config{}, nil, domain.Permanent(domain.KindFailedPrecondition, "settings_no_file", "no configuration file is in use", nil)
 	}
 	b, err := os.ReadFile(f.path)
 	if err != nil {
-		return config.Config{}, "", err
+		return config.Config{}, nil, err
 	}
 	cfg, err := config.Load(f.path)
 	if err != nil {
-		return config.Config{}, "", err
+		return config.Config{}, nil, err
 	}
-	return *cfg, revision(b), nil
+	return *cfg, b, nil
 }
 
 func (f *fileSettings) Apply(_ context.Context, _ domain.WorkspaceID, cfg config.Config, rev string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	_, cur, err := f.load()
+	eff, raw, err := f.loadRaw()
 	if err != nil {
 		return err
 	}
-	if cur != rev {
+	if revision(raw) != rev {
 		return domain.ErrConflict
 	}
-	b, err := yaml.Marshal(configMap(reflect.ValueOf(cfg)))
+	// Patch only the fields the caller changed into the file's own values, so
+	// defaults and environment overrides are never persisted.
+	file := map[string]any{}
+	if err := yaml.Unmarshal(raw, &file); err != nil {
+		return err
+	}
+	if file == nil {
+		file = map[string]any{}
+	}
+	patchChanged(file, asMap(configMap(reflect.ValueOf(eff))), asMap(configMap(reflect.ValueOf(cfg))))
+	b, err := yaml.Marshal(file)
 	if err != nil {
 		return err
 	}
 	return writeFileAtomic(f.path, b, 0o600)
+}
+
+func asMap(v any) map[string]any {
+	m, _ := v.(map[string]any)
+	return m
+}
+
+// patchChanged writes into dst every key whose value differs between old and
+// next, deleting keys absent from next. Unchanged keys in dst are untouched.
+func patchChanged(dst, old, next map[string]any) {
+	keys := map[string]bool{}
+	for k := range old {
+		keys[k] = true
+	}
+	for k := range next {
+		keys[k] = true
+	}
+	for k := range keys {
+		o, n := old[k], next[k]
+		if reflect.DeepEqual(o, n) {
+			continue
+		}
+		om, oIsMap := o.(map[string]any)
+		nm, nIsMap := n.(map[string]any)
+		if oIsMap && nIsMap {
+			sub, ok := dst[k].(map[string]any)
+			if !ok {
+				sub = map[string]any{}
+			}
+			patchChanged(sub, om, nm)
+			if len(sub) == 0 {
+				delete(dst, k)
+			} else {
+				dst[k] = sub
+			}
+			continue
+		}
+		if n == nil {
+			delete(dst, k)
+		} else {
+			dst[k] = n
+		}
+	}
 }
 
 func revision(b []byte) string {

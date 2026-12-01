@@ -57,13 +57,15 @@ func (s *supervisor) Run(ctx context.Context, comps []component) error {
 			r.cancel, r.done = cancel, make(chan error, 1)
 			go func(c component) {
 				err := c.run(rctx)
-				r.done <- err
 				if rctx.Err() == nil {
+					// Unprompted exit: reported once, as the shutdown cause.
 					if err == nil {
 						err = errors.New("exited")
 					}
 					failed <- fmt.Errorf("%s: %w", c.name, err)
+					err = nil
 				}
+				r.done <- err
 			}(c)
 		}
 		started = append(started, r)
@@ -93,7 +95,10 @@ func (s *supervisor) stopAll(ctx context.Context, started []*running) error {
 		if r.cancel != nil {
 			r.cancel()
 			select {
-			case <-r.done:
+			case err := <-r.done:
+				if err != nil && !errors.Is(err, context.Canceled) {
+					errs = append(errs, fmt.Errorf("stop %s: %w", r.c.name, err))
+				}
 			case <-sctx.Done():
 				errs = append(errs, fmt.Errorf("stop %s: timed out", r.c.name))
 			}
