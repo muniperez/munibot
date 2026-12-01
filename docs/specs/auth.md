@@ -32,7 +32,7 @@ reachability and provider credentials do not grant application permissions.
 - Public signup, hosted multi-tenant service, billing, or cross-instance identity.
 - Final policy for which GitHub issues are eligible for automatic intake, or
   when plans and external side effects require human approval; see
-  [Open decisions](#open-decisions).
+  [Orchestration](orchestration.md).
 - Authentication of the MuniBot service to Discord or GitHub. Those integrations
   authenticate the service and do not, by themselves, authenticate a human.
 
@@ -224,11 +224,12 @@ workspace isolation.
   then identify the human event actor from the stable GitHub user ID. Resolve
   and authorize that actor before treating an event as a user request or
   approval. Issue text, commit authorship strings, and GitHub installation
-  identity alone do not authenticate a requester. The exact eligibility rule
-  for unattended issue intake is an open decision; until set, unmapped or
-  unauthorized actors cannot trigger work. GitHub writes by MuniBot are
-  attributed to the initiating internal user in MuniBot audit records and to
-  the service identity at GitHub.
+  identity alone do not authenticate a requester. For polling, the verified
+  App integration reads the issue timeline; only a mapped, authorized actor on
+  the `munibot` label addition can trigger
+  [automatic intake](orchestration.md#github-intake).
+  GitHub writes by MuniBot are attributed to the initiating internal user in
+  MuniBot audit records and to the service identity at GitHub.
 
 ## Failure behavior
 
@@ -294,19 +295,17 @@ audit trail or orphan owned records.
 
 ## Open decisions
 
-These policies are intentionally not inferred from the architecture or issue.
-Resolve them in the relevant implementation/spec review before enabling the
+Items 1–2 are resolved in the orchestration spec. Resolve the remaining
+policies in the relevant implementation/spec review before enabling the
 corresponding behavior:
 
-1. **GitHub intake authorization:** Which event actor (issue author, assignee,
-   assigner, or another configured identity) is the requester? Are issues
-   from unmapped/public contributors ever eligible for automatic intake?
-   **Safe interim behavior:** reject intake as an authorized user request
-   unless a mapped actor and explicit eligibility policy are present.
-2. **Approval policy:** Which job stages and external effects require owner
-   or operator approval, including draft PR creation, merging, and cancellation?
-   The role matrix defines who may decide when a gate exists; it does not
-   define which gates exist.
+1. **GitHub intake authorization (resolved):** A mapped, authorized human
+   adding the `munibot` label is the requester; see
+   [GitHub intake](orchestration.md#github-intake).
+2. **Approval policy (resolved):** Jobs default to no approval gates and
+   publish draft PRs automatically. Plan and publication gates are
+   configurable; cancellation is separately authorized and MuniBot never
+   merges. See [Lifecycle and gates](orchestration.md#lifecycle-and-gates).
 3. **Identity-link proof and owner recovery:** What channel-specific challenge
    verifies Discord/GitHub account control, and how is access recovered if the
    only owner Tailscale identity is lost? Do not use email matching or a
