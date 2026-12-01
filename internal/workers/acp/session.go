@@ -97,6 +97,12 @@ func (s *session) run(text string) {
 		SessionId: s.native, Prompt: []acpsdk.ContentBlock{acpsdk.TextBlock(text)},
 	})
 	close(s.turnDone)
+	// The process is bound to the caller's context, so caller cancellation can
+	// kill it before watch records the stop; later symptoms such as an
+	// undeliverable reply must not outrank the cancellation.
+	if s.parent.Err() != nil {
+		s.fail(workers.ErrCancelled, "session context ended")
+	}
 	// Classify while the connection state still reflects how the turn ended.
 	var turnErr *workers.Error
 	if err != nil {
