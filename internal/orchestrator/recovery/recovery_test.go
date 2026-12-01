@@ -198,6 +198,8 @@ type fixture struct {
 	proj  domain.ProjectID
 	deps  Dependencies
 	opts  Options
+	// observed carries grace observations across recoverers built per pass.
+	observed map[domain.RunID]observation
 }
 
 func setup(t *testing.T) *fixture {
@@ -216,7 +218,8 @@ func setup(t *testing.T) *fixture {
 		Clock: clock, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	f.deps.Preserver = preserver{w: f.trees}
-	f.opts = Options{Holder: "recovery-test", Retention: time.Hour}
+	f.opts = Options{Holder: HolderID("recovery", "boot-2"), Boot: "boot-2", Retention: time.Hour, LaunchGrace: -1}
+	f.observed = make(map[domain.RunID]observation)
 	f.proj = ports.NewID[domain.ProjectID](ids)
 	must(t, store.CreateProject(f.ctx, domain.Project{
 		ID: f.proj, Ownership: f.owner, BaseRef: "main",
@@ -243,6 +246,7 @@ func (f *fixture) passErr(startup bool) (Report, error) {
 	f.t.Helper()
 	r, err := New(f.deps, f.opts)
 	must(f.t, err)
+	r.observed = f.observed
 	return r.Pass(f.ctx, startup)
 }
 
@@ -294,6 +298,16 @@ func (f *fixture) attempt(j domain.Job) (domain.Subtask, domain.Run, []domain.Le
 		leases = append(leases, l)
 	}
 	return task, run, leases
+}
+
+// attemptNoLeases records a crashed attempt without taking its leases.
+func (f *fixture) attemptNoLeases(j domain.Job) (domain.Subtask, domain.Run, []domain.Lease) {
+	f.t.Helper()
+	task, run, leases := f.attempt(j)
+	for _, l := range leases {
+		must(f.t, f.store.ReleaseLease(f.ctx, l.Key, l.Token))
+	}
+	return task, run, nil
 }
 
 var oneSlot = ports.SlotLimits{Global: 1, Workspace: 1, Provider: 1, Account: 1}
@@ -848,5 +862,80 @@ func TestLeakedSlotsReconciledAgainstRuns(t *testing.T) {
 	})
 	if !slices.Equal(rs.released, want) {
 		t.Fatalf("released %v, want %v", rs.released, want)
+	}
+}
+
+func TestPreviousBootHolderReclaimedAtStartup(t *testing.T) {
+	f := setup(t)
+	f.opts.LaunchGrace = time.Hour
+	j := f.job(domain.JobRunning)
+	_, run, _ := f.attempt(j) // Leases held by "old-daemon": boot unknown.
+	f.clock.Advance(2 * time.Minute)
+	if rep := f.pass(true); rep.RunsQuiescing != 1 || rep.RunsAbandoned != 0 || !f.boxes.running[run.SandboxID] {
+		t.Fatalf("unknown-boot holder reclaimed at startup: %+v", rep)
+	}
+
+	g := setup(t)
+	g.opts.LaunchGrace = time.Hour
+	j = g.job(domain.JobRunning)
+	ws := g.owner.WorkspaceID
+	_, run, _ = g.attempt(j)
+	for _, k := range []domain.LeaseKey{{WorkspaceID: ws, Kind: "job", ID: j.ID.String()}, {WorkspaceID: ws, Kind: "run", ID: run.ID.String()}} {
+		// Re-take the leases under previous-boot identities.
+		g.clock.Advance(2 * time.Minute)
+		_, err := g.store.AcquireLease(g.ctx, k, g.owner.OwnerID, HolderID("dispatch", "boot-1"), time.Minute)
+		must(t, err)
+	}
+	g.clock.Advance(2 * time.Minute)
+	if rep := g.pass(false); rep.RunsQuiescing != 1 || rep.RunsAbandoned != 0 {
+		t.Fatalf("periodic pass skipped the grace: %+v", rep)
+	}
+	if rep := g.pass(true); rep.RunsAbandoned != 1 || g.boxes.running[run.SandboxID] || !g.slotFree() {
+		t.Fatalf("previous-boot holder not reclaimed at startup: %+v", rep)
+	}
+}
+
+func TestSameBootHolderNotReclaimedAtStartup(t *testing.T) {
+	f := setup(t)
+	f.opts.LaunchGrace = time.Hour
+	j := f.job(domain.JobRunning)
+	f.attemptNoLeases(j)
+	// A component of this boot started launching, then its lease expired.
+	_, err := f.store.AcquireLease(f.ctx, domain.LeaseKey{WorkspaceID: f.owner.WorkspaceID, Kind: "job", ID: j.ID.String()},
+		f.owner.OwnerID, HolderID("dispatch", "boot-2"), time.Minute)
+	must(t, err)
+	f.clock.Advance(2 * time.Minute)
+	if rep := f.pass(true); rep.RunsQuiescing != 1 || rep.RunsAbandoned != 0 {
+		t.Fatalf("same-boot holder reclaimed: %+v", rep)
+	}
+}
+
+func TestGraceReclaimsOnlyAfterQuietPeriod(t *testing.T) {
+	f := setup(t)
+	f.opts.LaunchGrace = 10 * time.Minute
+	j := f.job(domain.JobRunning)
+	task, run, _ := f.attempt(j)
+	f.clock.Advance(2 * time.Minute)
+
+	if rep := f.pass(false); rep.RunsQuiescing != 1 || f.boxes.running[run.SandboxID] == false || f.slotFree() {
+		t.Fatalf("reclaimed before the grace: %+v", rep)
+	}
+	f.clock.Advance(6 * time.Minute)
+	// The old holder's in-flight create lands during the grace.
+	f.boxes.add("box-late", ports.ResourceOwner{WorkspaceID: f.owner.WorkspaceID, JobID: j.ID, SubtaskID: task.ID, RunID: run.ID})
+	f.clock.Advance(6 * time.Minute)
+	if rep := f.pass(false); rep.RunsQuiescing != 1 || rep.RunsAbandoned != 0 {
+		t.Fatalf("new resource did not restart the grace: %+v", rep)
+	}
+	f.clock.Advance(9 * time.Minute)
+	if rep := f.pass(false); rep.RunsQuiescing != 1 {
+		t.Fatalf("reclaimed before the restarted grace: %+v", rep)
+	}
+	f.clock.Advance(2 * time.Minute)
+	if rep := f.pass(false); rep.RunsAbandoned != 1 || f.boxes.running["box-late"] || f.boxes.running[run.SandboxID] || !f.slotFree() {
+		t.Fatalf("not reclaimed after a quiet grace: %+v", rep)
+	}
+	if len(f.observed) != 0 {
+		t.Fatalf("observation not cleared: %+v", f.observed)
 	}
 }

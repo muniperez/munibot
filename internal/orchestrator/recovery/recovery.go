@@ -5,8 +5,10 @@
 // A [Recoverer] pass, run at startup and then periodically:
 //
 //  1. Finds non-terminal runs whose leases are free (holder gone or lease
-//     expired). It takes over their leases, which fences the old holder,
-//     then lists and stops every attributed sandbox (and, for runs that do
+//     expired). It takes over their leases, which fences the old holder's
+//     store writes, and waits until the old holder is provably quiescent
+//     (a previous boot at startup, or LaunchGrace without new resources;
+//     see [pass.quiescent]) so no in-flight launch is missed. It then lists and stops every attributed sandbox (and, for runs that do
 //     not execute only in a sandbox, confirms the host session stopped),
 //     and preserves and retires (never forced) the attempt's checkout,
 //     found by attribution. Only then, in one transaction, does it mark the
@@ -100,6 +102,15 @@ type Options struct {
 	Retention time.Duration
 	// PageSize bounds each scan page; default 100.
 	PageSize int
+	// Boot identifies this daemon boot in lease holders (see [HolderID]).
+	// With it, the startup pass reclaims runs of previous-boot holders
+	// without waiting for LaunchGrace.
+	Boot string
+	// LaunchGrace is how long a run's leases must stay free, with no new
+	// attributed resource, before its resources and slot are reclaimed. It
+	// must exceed the longest sandbox or checkout launch. Default 5m; a
+	// negative value disables the wait.
+	LaunchGrace time.Duration
 	// SlotGrace is how long a reserved slot may exist without a run record
 	// before it is released; default LeaseTTL.
 	SlotGrace time.Duration
@@ -131,6 +142,8 @@ type Recoverer struct {
 	mu sync.Mutex
 	// restorePending repeats the full wake-up restore until one completes.
 	restorePending bool
+	// observed tracks runs waiting out LaunchGrace.
+	observed map[domain.RunID]observation
 }
 
 // Lease kinds used by other components. Recovery takes over the same keys
@@ -184,13 +197,19 @@ func New(deps Dependencies, opts Options) (*Recoverer, error) {
 	if opts.PageSize == 0 {
 		opts.PageSize = 100
 	}
+	if opts.LaunchGrace == 0 {
+		opts.LaunchGrace = 5 * time.Minute
+	}
+	if opts.LaunchGrace < 0 {
+		opts.LaunchGrace = 0
+	}
 	if opts.SlotGrace == 0 {
 		opts.SlotGrace = opts.LeaseTTL
 	}
 	if opts.Interval < 0 || opts.LeaseTTL < 0 || opts.StopGrace < 0 || opts.PageSize < 0 || opts.SlotGrace < 0 {
 		return nil, domain.Permanent(domain.KindInvalid, "recovery_configuration", "invalid recovery timing", nil)
 	}
-	return &Recoverer{Dependencies: deps, opts: opts}, nil
+	return &Recoverer{Dependencies: deps, opts: opts, observed: make(map[domain.RunID]observation)}, nil
 }
 
 // Report summarizes one pass.
@@ -198,6 +217,7 @@ type Report struct {
 	RunsAbandoned    int // runs confirmed stopped and finalized
 	RunsActive       int // runs whose leases are still held
 	RunsUncertain    int // runs whose stop could not be confirmed
+	RunsQuiescing    int // runs whose previous holder may still be launching
 	JobsRequeued     int
 	WakeupsRestored  int
 	SandboxesStopped int
@@ -226,7 +246,7 @@ func (r *Recoverer) Run(ctx context.Context) error {
 			r.Logger.Error("recovery pass incomplete", "startup", startup, "error", err)
 		}
 		r.Logger.Info("recovery pass", "startup", startup,
-			"runs_abandoned", rep.RunsAbandoned, "runs_active", rep.RunsActive, "runs_uncertain", rep.RunsUncertain,
+			"runs_abandoned", rep.RunsAbandoned, "runs_active", rep.RunsActive, "runs_uncertain", rep.RunsUncertain, "runs_quiescing", rep.RunsQuiescing,
 			"jobs_requeued", rep.JobsRequeued, "wakeups_restored", rep.WakeupsRestored,
 			"sandboxes_stopped", rep.SandboxesStopped, "sandboxes_removed", rep.SandboxesRemoved,
 			"worktrees_removed", rep.WorktreesRemoved, "slots_released", rep.SlotsReleased, "resources_kept", rep.ResourcesKept)
@@ -243,7 +263,7 @@ func (r *Recoverer) Pass(ctx context.Context, startup bool) (Report, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	restore := startup || r.restorePending
-	p := &pass{r: r}
+	p := &pass{r: r, startup: startup}
 	errs := []error{p.recoverRuns(ctx), p.expiredLeases(ctx), p.slots(ctx)}
 	jobsDone, err := p.jobs(ctx, restore)
 	errs = append(errs, err)
@@ -270,8 +290,11 @@ type jobKey struct {
 }
 
 type pass struct {
-	r   *Recoverer
-	rep Report
+	r       *Recoverer
+	startup bool
+	rep     Report
+	// expired holds the expired leases seen at the start of the pass.
+	expired map[domain.LeaseKey]domain.Lease
 }
 
 // leases acquires keys in order and returns a release func. A key held by a

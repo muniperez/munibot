@@ -17,6 +17,23 @@ const maxStopRounds = 3
 // recoverRuns finalizes open runs whose holders are gone.
 func (p *pass) recoverRuns(ctx context.Context) error {
 	var errs []error
+	// Expired leases name the holders a takeover replaces.
+	p.expired = make(map[domain.LeaseKey]domain.Lease)
+	if leases, err := p.r.Scanner.ScanExpiredLeases(ctx, maxLeasePages*p.r.opts.PageSize); err != nil {
+		errs = append(errs, fmt.Errorf("scan expired leases: %w", err))
+	} else {
+		for _, l := range leases {
+			p.expired[l.Key] = l
+		}
+	}
+	visited := make(map[domain.RunID]bool)
+	defer func() {
+		for id := range p.r.observed {
+			if !visited[id] {
+				delete(p.r.observed, id)
+			}
+		}
+	}()
 	var after domain.RunID
 	for {
 		page, err := p.r.Scanner.ScanActiveRuns(ctx, after, p.r.opts.PageSize)
@@ -24,6 +41,7 @@ func (p *pass) recoverRuns(ctx context.Context) error {
 			return errors.Join(append(errs, fmt.Errorf("scan active runs: %w", err))...)
 		}
 		for _, run := range page {
+			visited[run.ID] = true
 			if err := p.recoverRun(ctx, run); err != nil {
 				errs = append(errs, fmt.Errorf("recover run %s: %w", run.ID, err))
 			}
@@ -69,6 +87,7 @@ func (p *pass) recoverRun(ctx context.Context, scanned domain.Run) error {
 	keys = append(keys, domain.LeaseKey{WorkspaceID: ws, Kind: leaseRun, ID: scanned.ID.String()})
 	acquired, release, err := p.leases(ctx, scanned.OwnerID, keys...)
 	if isConflict(err) {
+		delete(p.r.observed, scanned.ID)
 		p.rep.RunsActive++
 		return nil
 	}
@@ -89,6 +108,14 @@ func (p *pass) recoverRun(ctx context.Context, scanned domain.Run) error {
 		return nil
 	}
 	log := p.r.Logger.With("workspace", ws.String(), "run", run.ID.String(), "kind", string(run.Kind))
+	if ok, err := p.quiescent(ctx, run, keys); err != nil || !ok {
+		// A previous holder may still be launching; reclaim nothing yet.
+		p.rep.RunsQuiescing++
+		if err != nil {
+			log.Warn("orphaned run kept open: quiescence unknown", "error", err)
+		}
+		return nil
+	}
 	// Every step below may be slow; leases are renewed between steps and the
 	// run is finalized (and its slot released) only after all succeed.
 	if err := p.confirmStopped(ctx, run, held); err != nil {
@@ -115,6 +142,7 @@ func (p *pass) recoverRun(ctx context.Context, scanned domain.Run) error {
 	}); err != nil {
 		return fmt.Errorf("finalize abandoned run: %w", err)
 	}
+	delete(p.r.observed, run.ID)
 	p.rep.RunsAbandoned++
 	p.rep.WakeupsRestored += len(wakes)
 	if requeued {
