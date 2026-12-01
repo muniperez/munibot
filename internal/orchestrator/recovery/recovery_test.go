@@ -460,6 +460,23 @@ func TestOrphanedChatSandboxIsReclaimed(t *testing.T) {
 	}
 }
 
+type reclaimingSandboxes struct {
+	*fakeSandboxes
+	calls int
+}
+
+func (r *reclaimingSandboxes) ReclaimLeftovers(context.Context) error { r.calls++; return nil }
+
+func TestPassReclaimsSandboxLeftovers(t *testing.T) {
+	f := setup(t)
+	rs := &reclaimingSandboxes{fakeSandboxes: f.boxes}
+	f.deps.Sandboxes = rs
+	f.pass(false)
+	if rs.calls != 1 {
+		t.Fatalf("ReclaimLeftovers calls = %d", rs.calls)
+	}
+}
+
 func TestLiveChatSandboxIsKept(t *testing.T) {
 	f := setup(t)
 	f.deps.Sessions = stopper{}

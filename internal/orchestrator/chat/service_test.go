@@ -695,3 +695,42 @@ func TestUnconfirmedChatSandboxReleaseHoldsRun(t *testing.T) {
 		t.Fatalf("run must stay open for recovery: %+v", runs)
 	}
 }
+
+func TestConfirmedChatSandboxReleaseSettlesCleanupUncertainty(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		outcome workers.Outcome
+		run     domain.RunStatus
+		chat    domain.ChatStatus
+	}{
+		{"success", workers.OutcomeSuccess, domain.RunSucceeded, domain.ChatCompleted},
+		{"worker failure kept", workers.OutcomeFailed, domain.RunFailed, domain.ChatFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, nil)
+			sb := f.headless([]workers.Event{
+				{Kind: workers.EventAssistantMessage, Text: "answer"},
+				{Kind: workers.EventSessionFinished, Result: &workers.SessionResult{Outcome: tc.outcome, CleanupUncertain: true}},
+			}, false)
+			if _, err := f.svc.Submit(f.ctx, f.submission("m1", "hello")); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.drain(); err != nil {
+				t.Fatal(err)
+			}
+			if got := f.notifier.Chats[0].Message.Status; got != tc.chat {
+				t.Fatalf("chat status = %v, want %v", got, tc.chat)
+			}
+			run, err := f.store.GetRun(f.ctx, f.ws, sb.started[0].ID)
+			if err != nil || run.Status != tc.run {
+				t.Fatalf("run = %+v, %v", run, err)
+			}
+			ok, err := f.store.ReserveSlot(f.ctx, ports.SlotRequest{
+				Pool: ports.PoolChat, WorkspaceID: f.ws, Provider: "fake", AccountRef: "acct", Holder: ports.NewID[domain.RunID](f.ids),
+			}, ports.SlotLimits{Global: 1, Workspace: 1, Provider: 1, Account: 1})
+			if err != nil || !ok {
+				t.Fatalf("chat slot held after confirmed release: ok=%v err=%v", ok, err)
+			}
+		})
+	}
+}

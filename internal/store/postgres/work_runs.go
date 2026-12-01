@@ -105,15 +105,21 @@ func (s *WorkStore) UpdateRun(ctx context.Context, r domain.Run, expectedVersion
 		var status domain.RunStatus
 		var version int64
 		var jobID domain.JobID
-		err := q.QueryRow(ctx, `SELECT status, version, job_id FROM runs WHERE workspace_id = $1 AND id = $2 FOR UPDATE`,
-			r.WorkspaceID, r.ID).Scan(&status, &version, &jobID)
+		var kind domain.RunKind
+		var ownerID domain.UserID
+		err := q.QueryRow(ctx, `SELECT status, version, job_id, kind, owner_id FROM runs WHERE workspace_id = $1 AND id = $2 FOR UPDATE`,
+			r.WorkspaceID, r.ID).Scan(&status, &version, &jobID, &kind, &ownerID)
 		if err != nil {
 			return workErr("lock run", err)
 		}
-		// A run is written under its own lease or its job's lease.
+		// A run is written under its own lease or its job's lease; a
+		// jobless chat run under its owner's conversation lease.
 		targets := []fenceTarget{{"run", r.ID.String()}}
-		if !jobID.IsZero() {
+		switch {
+		case !jobID.IsZero():
 			targets = append(targets, fenceTarget{"job", jobID.String()})
+		case kind == domain.RunChat:
+			targets = append(targets, fenceTarget{"chat", ownerID.String()})
 		}
 		if err := s.requireFence(ctx, q, r.WorkspaceID, fence, targets...); err != nil {
 			return err

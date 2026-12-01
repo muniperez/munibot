@@ -161,6 +161,9 @@ type dockerSandboxes struct{ *docker.Manager }
 
 func (d dockerSandboxes) Launcher(b ports.Sandbox) workers.Launcher { return d.Manager.Launcher(b.ID) }
 
+// Recovery reclaims stale egress probes and networks through the manager.
+var _ recovery.LeftoverReclaimer = dockerSandboxes{}
+
 // Deps are the resources Build wires together. Run supplies production
 // values; tests supply in-memory fakes.
 type Deps struct {

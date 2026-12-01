@@ -206,6 +206,7 @@ func (m *Manager) egressNetworks(ctx context.Context) ([]network.Summary, error)
 // pruneEgressNetworks removes egress networks left without a sandbox, for
 // example after a crash between creating a network and its sandbox.
 func (m *Manager) pruneEgressNetworks(ctx context.Context) {
+	_ = m.removeStaleProbes(ctx) // they would keep their networks in use
 	nets, err := m.egressNetworks(ctx)
 	if err != nil {
 		m.opts.Logger.Warn("list egress networks for pruning", "error", err)

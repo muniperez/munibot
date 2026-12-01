@@ -71,7 +71,9 @@ func (m *Manager) CreateSandbox(ctx context.Context, spec ports.SandboxSpec) (po
 		}
 		defer func() {
 			if !created {
-				m.releaseEgressNetwork(context.WithoutCancel(ctx), netName)
+				cctx, cancel := cleanupContext(ctx)
+				defer cancel()
+				m.releaseEgressNetwork(cctx, netName)
 			}
 		}()
 	}
@@ -90,14 +92,29 @@ func (m *Manager) CreateSandbox(ctx context.Context, spec ports.SandboxSpec) (po
 		}
 	}
 	if err != nil {
-		if _, rmErr := m.engine.ContainerRemove(context.WithoutCancel(ctx), res.ID, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true}); rmErr != nil {
+		cctx, cancel := cleanupContext(ctx)
+		defer cancel()
+		if _, rmErr := m.engine.ContainerRemove(cctx, res.ID, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true}); rmErr != nil && !cerrdefs.IsNotFound(rmErr) {
+			// The attributed container may still exist; the caller's
+			// release or recovery retries its removal.
 			log.Warn("remove sandbox after failed start", "error", rmErr)
+			return ports.Sandbox{}, errors.Join(err, engineErr("remove sandbox after failed start", rmErr), ErrCleanupUncertain)
 		}
 		return ports.Sandbox{}, err
 	}
 	created = true
 	log.Info("sandbox started", "image", spec.Image, "network", create.HostConfig.NetworkMode, "provider", spec.Provider)
 	return ports.Sandbox{ID: res.ID, Owner: spec.Owner}, nil
+}
+
+// cleanupTimeout bounds cleanup after a failed create, which outlives the
+// caller's cancellation; a variable for tests.
+var cleanupTimeout = 30 * time.Second
+
+// cleanupContext detaches cleanup from ctx's cancellation but bounds it, so
+// a stalled engine cannot block the caller (and the slot it holds) forever.
+func cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 }
 
 // StopSandbox stops the container, killing it after grace, and returns once

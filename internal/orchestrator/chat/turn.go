@@ -349,14 +349,19 @@ func (s *service) session(ctx context.Context, t Target, msg domain.ChatMessage,
 			return s.Sandbox.StartChat(ctx, run, req)
 		}
 		// The sandbox is released after the session closes, whatever the
-		// outcome; an unconfirmed release keeps the run for recovery.
+		// outcome. A confirmed release proves every process of the session
+		// is gone, which settles any cleanup uncertainty the adapter
+		// reported; the session's own outcome and failure are kept. An
+		// unconfirmed release keeps the run for recovery.
 		defer func() {
 			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.SandboxCleanupTimeout)
 			defer cancel()
 			if err := s.Sandbox.ReleaseChat(cctx, run); err != nil {
 				res.uncertain = true
 				s.Logger.Warn("release chat sandbox", "run_id", runID, "error", err)
+				return
 			}
+			res.uncertain = false
 		}()
 	}
 
