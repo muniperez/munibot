@@ -62,13 +62,23 @@ func (h *Hosts) beginLaunch(ctx context.Context, o ports.ResourceOwner) (func(se
 	}, nil
 }
 
+// errLaunchUnsettled asks the caller to retry the stop confirmation later.
+func errLaunchUnsettled(msg string) error {
+	return domain.Transient(domain.KindUnavailable, "launch_unsettled", msg, nil)
+}
+
 // reconcileLaunches settles the job's matching intents once they are
-// quiescent: no in-process launch for the job is registered (a launch
-// registered for longer than Options.LaunchTimeout is treated as dead). A
-// Docker listing is only a snapshot, so the matching sandboxes are listed
-// and stopped again right before the intents are deleted, and the intents
-// are kept if a launch began meanwhile. Kept intents are retried at the
-// next stop confirmation.
+// quiescent, and otherwise returns a retryable error so no caller
+// finalizes while a sandbox may still appear.
+//
+// An intent is retained while an in-process launch for its job is
+// registered, however old it is. With none registered (including right
+// after a restart, when the registry is empty) it is retained until
+// LaunchTimeout has passed since the later of its creation and process
+// start, because Docker may still complete a create whose response was
+// lost. A Docker listing is only a snapshot, so the matching sandboxes are
+// listed and stopped again right before deleting, and a launch that began
+// meanwhile also yields the retryable error.
 func (h *Hosts) reconcileLaunches(ctx context.Context, ws domain.WorkspaceID, job domain.JobID, match func(ports.ResourceOwner) bool) error {
 	if h.d.Intents == nil {
 		return nil
@@ -77,23 +87,34 @@ func (h *Hosts) reconcileLaunches(ctx context.Context, ws domain.WorkspaceID, jo
 	if err != nil {
 		return err
 	}
-	inflight, begun := h.launchState(ws, job)
-	now := h.d.Clock.Now()
 	var settle []LaunchIntent
 	for _, in := range intents {
-		if !match(in.Owner) || (inflight > 0 && now.Sub(in.CreatedAt) < h.o.LaunchTimeout) {
-			continue
+		if match(in.Owner) {
+			settle = append(settle, in)
 		}
-		settle = append(settle, in)
 	}
 	if len(settle) == 0 {
 		return nil
 	}
+	inflight, begun := h.launchState(ws, job)
+	if inflight > 0 {
+		return errLaunchUnsettled("a sandbox creation is still in flight")
+	}
+	now := h.d.Clock.Now()
+	for _, in := range settle {
+		since := in.CreatedAt
+		if h.boot.After(since) {
+			since = h.boot
+		}
+		if now.Sub(since) < h.o.LaunchTimeout {
+			return errLaunchUnsettled("a sandbox creation may still complete")
+		}
+	}
 	if err := h.stopAll(ctx, match); err != nil {
 		return err
 	}
-	if after, begunNow := h.launchState(ws, job); (after > 0 && inflight == 0) || begunNow != begun {
-		return nil
+	if after, begunNow := h.launchState(ws, job); after > 0 || begunNow != begun {
+		return errLaunchUnsettled("a sandbox creation raced the reconciliation")
 	}
 	for _, in := range settle {
 		if err := h.d.Intents.SettleLaunch(ctx, ws, in.ID); err != nil {

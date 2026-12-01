@@ -146,6 +146,10 @@ type Hosts struct {
 	d Dependencies
 	o Options
 
+	// boot is when this process created the hosts; launch intents left by
+	// an earlier process age from it.
+	boot time.Time
+
 	mu sync.Mutex
 	// launches tracks in-process sandbox creations per job, so
 	// ConfirmStopped never confirms while one could still appear.
@@ -241,7 +245,7 @@ func New(d Dependencies, o Options) (*Hosts, error) {
 	if o.LeaseTTL < 0 || o.StopGrace < 0 || o.CapacityRetry < 0 || o.CleanupTimeout < 0 || o.LaunchTimeout < 0 {
 		return nil, invalid("host durations cannot be negative")
 	}
-	return &Hosts{d: d, o: o, launches: map[jobKey]*launchCount{}}, nil
+	return &Hosts{d: d, o: o, boot: d.Clock.Now(), launches: map[jobKey]*launchCount{}}, nil
 }
 
 func precondition(code, msg string) error {

@@ -234,6 +234,7 @@ type fixture struct {
 	t       *testing.T
 	ctx     context.Context
 	store   *portstest.Store
+	clock   *portstest.Clock
 	ids     *portstest.IDs
 	job     domain.Job
 	project domain.Project
@@ -267,7 +268,7 @@ func newFixture(t *testing.T, state domain.JobState, scripts ...[]workers.Event)
 		ID: ports.NewID[domain.JobID](ids), Ownership: own, RequestID: request.ID, ProjectID: project.ID,
 		State: state, Version: 3, RepositoryID: 1, BaseRef: "main", BaseSHA: base, HeadSHA: head, Policy: project.Policy,
 	}
-	f := &fixture{t: t, ctx: ctx, store: store, ids: ids, job: job, project: project, request: request}
+	f := &fixture{t: t, ctx: ctx, store: store, clock: clock, ids: ids, job: job, project: project, request: request}
 	f.must(store.CreateProject(ctx, project))
 	_, _, err := store.CreateRequest(ctx, request)
 	f.must(err)
@@ -977,7 +978,15 @@ func TestLaunchIntentsReconcileAmbiguousCreateAfterRestart(t *testing.T) {
 	// A restarted process has no in-memory launch state: only the durable
 	// intent says the ambiguous create must be reconciled.
 	f.h.launches = map[jobKey]*launchCount{}
+	f.h.boot = f.h.d.Clock.Now()
 	restarted := f.h
+	if ok, err := restarted.ConfirmStopped(f.ctx, f.job, f.fence); ok || domain.CodeOf(err) != "launch_unsettled" {
+		t.Fatalf("intent younger than LaunchTimeout since boot reconciled: %v %v", ok, err)
+	}
+	f.clock.Advance(restarted.o.LaunchTimeout + time.Second)
+	lease, err := f.store.AcquireLease(f.ctx, f.fence.Key, f.job.OwnerID, "pipeline", time.Minute)
+	f.must(err)
+	f.fence = lease.Fence()
 	f.boxes.stopErr = errors.New("engine unavailable")
 	if ok, err := restarted.ConfirmStopped(f.ctx, f.job, f.fence); ok || err == nil {
 		t.Fatalf("unverified stop confirmed: %v %v", ok, err)
@@ -1041,7 +1050,9 @@ func TestLaunchIntentKeptWhileAnInProcessLaunchIsInFlight(t *testing.T) {
 	}()
 	<-entered
 	match := func(o ports.ResourceOwner) bool { return o.JobID == f.job.ID }
-	f.must(f.h.reconcileLaunches(f.ctx, f.job.WorkspaceID, f.job.ID, match))
+	if err := f.h.reconcileLaunches(f.ctx, f.job.WorkspaceID, f.job.ID, match); domain.CodeOf(err) != "launch_unsettled" {
+		t.Fatalf("in-flight launch reconciled: %v", err)
+	}
 	if intents.len() != 1 {
 		t.Fatal("intent of a launch still in flight was settled")
 	}
@@ -1051,14 +1062,19 @@ func TestLaunchIntentKeptWhileAnInProcessLaunchIsInFlight(t *testing.T) {
 		t.Fatal("completed launch left its intent")
 	}
 
-	// An intent whose registered launch outlived LaunchTimeout is treated
-	// as dead and reconciled after stopping its sandboxes.
+	// A registered launch keeps its intent however old it is.
 	f.boxes.creating = nil
-	stale := LaunchIntent{ID: uuid.New(), Owner: owner, CreatedAt: f.h.d.Clock.Now().Add(-time.Hour)}
-	f.must(intents.RecordLaunch(f.ctx, stale))
+	f.clock.Advance(24 * time.Hour)
+	old := LaunchIntent{ID: uuid.New(), Owner: owner, CreatedAt: f.h.d.Clock.Now().Add(-time.Hour)}
+	f.must(intents.RecordLaunch(f.ctx, old))
 	f.h.launches[jobKey{owner.WorkspaceID, owner.JobID}] = &launchCount{inflight: 1, begun: 1}
+	if err := f.h.reconcileLaunches(f.ctx, f.job.WorkspaceID, f.job.ID, match); domain.CodeOf(err) != "launch_unsettled" || intents.len() != 1 {
+		t.Fatalf("registered launch aged out: %v, %d", err, intents.len())
+	}
+	// Once unregistered, an intent older than LaunchTimeout is reconciled.
+	f.h.launches[jobKey{owner.WorkspaceID, owner.JobID}].inflight = 0
 	f.must(f.h.reconcileLaunches(f.ctx, f.job.WorkspaceID, f.job.ID, match))
 	if intents.len() != 0 || !f.boxes.stopped["box-0"] {
-		t.Fatalf("stale intent not reconciled: %d %v", intents.len(), f.boxes.stopped)
+		t.Fatalf("old intent not reconciled: %d %v", intents.len(), f.boxes.stopped)
 	}
 }
