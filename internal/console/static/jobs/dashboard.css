@@ -1,0 +1,9 @@
+.jobs-dashboard { overflow-wrap: anywhere; }
+.jobs-heading, .jobs-dashboard form { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
+.jobs-dashboard section, .jobs-dashboard form { margin-block: 1.5rem; }
+.jobs-dashboard button { font: inherit; min-height: 2.75rem; padding: .5rem .75rem; }
+.jobs-dashboard dt { font-weight: 600; }
+.jobs-dashboard dd { margin-inline-start: 1rem; }
+.jobs-stack { padding-inline-start: 1.5rem; }
+.jobs-stack > li { padding-block: .5rem; }
+.jobs-event-summary { white-space: pre-wrap; }
