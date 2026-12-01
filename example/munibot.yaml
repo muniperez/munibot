@@ -75,8 +75,10 @@ workers:
       verified_at: 2026-01-01
       claims: [auth, streaming, cancel]
   # Ordered candidates per role; later entries are explicit, recorded
-  # fallbacks. projects.<name> overrides the default per role. OpenCode needs
-  # uncovered_model: true and is never a rescue for another CLI.
+  # fallbacks. projects.<name> (a configured project) overrides the default per
+  # role. OpenCode is never a route candidate or fallback; map a requested model
+  # no native CLI covers under opencode_models (needs an attested opencode
+  # account).
   routes:
     reviewer_distinct_provider: true
     default:

@@ -66,7 +66,7 @@ func (c *Config) Validate() error {
 	}
 
 	v.gitHub(c.GitHub)
-	v.workers(c.Workers)
+	v.workers(c.Workers, c.Projects)
 
 	v.absPath("sandbox.root", c.Sandbox.Root)
 	if c.Sandbox.SessionTimeout <= 0 {
@@ -156,31 +156,31 @@ func (v *validator) gitHub(g GitHub) {
 	v.secret("github.private_key", g.PrivateKey, true)
 }
 
-func (v *validator) workers(w Workers) {
+func (v *validator) workers(w Workers, projects []Project) {
 	enabled := map[string]bool{}
 	for i, name := range w.Enabled {
 		path := fmt.Sprintf("workers.enabled[%d]", i)
 		switch {
 		case !knownProviders[name]:
-			v.add(path, "unknown provider %q", name)
+			v.add(path, "unknown provider")
 		case enabled[name]:
-			v.add(path, "duplicates provider %q", name)
+			v.add(path, "duplicates an earlier provider")
 		}
 		enabled[name] = true
 	}
 
 	for name := range enabled {
 		if strings.TrimSpace(w.Versions[name]) == "" {
-			v.add("workers.versions."+name, "is required for enabled provider %q", name)
+			v.add("workers.versions."+name, "is required for an enabled provider")
 		}
 	}
 	for name := range w.Versions {
 		if !knownProviders[name] {
-			v.add("workers.versions."+name, "unknown provider %q", name)
+			v.add("workers.versions."+name, "unknown provider")
 		}
 	}
 
-	v.workerConfig(w)
+	v.workerConfig(w, projects)
 	v.pool("workers.capacity.work", w.Capacity.Work)
 	v.pool("workers.capacity.chat", w.Capacity.Chat)
 }
@@ -208,7 +208,7 @@ func (v *validator) projects(projects []Project) {
 		path := fmt.Sprintf("projects[%d]", i)
 		v.nonEmpty(path+".name", p.Name)
 		if p.Name != "" && seen[p.Name] {
-			v.add(path+".name", "duplicates project %q", p.Name)
+			v.add(path+".name", "duplicates an earlier project name")
 		}
 		seen[p.Name] = true
 

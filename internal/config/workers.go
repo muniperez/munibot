@@ -86,9 +86,19 @@ type Candidate struct {
 	Transport string `koanf:"transport"`
 	Model     string `koanf:"model"`
 	Account   string `koanf:"account"`
-	// UncoveredModel must be true for OpenCode candidates, asserting that no
-	// native CLI covers Model. OpenCode is never a rescue for another CLI.
-	UncoveredModel bool `koanf:"uncovered_model"`
+}
+
+// OpenCodeModel explicitly maps a requested model that no native CLI covers to
+// OpenCode. It is the only way OpenCode is selectable: OpenCode never appears
+// in Candidate lists and is never a fallback for a native CLI.
+type OpenCodeModel struct {
+	// RequestedModel is the model a job asks for; it must not be a model
+	// configured on any native route candidate.
+	RequestedModel string `koanf:"requested_model"`
+	Account        string `koanf:"account"`
+	Transport      string `koanf:"transport"`
+	// Model is the OpenCode-side model ID; defaults to RequestedModel.
+	Model string `koanf:"model"`
 }
 
 // RoleRoutes maps each role to its ordered candidates.
@@ -122,11 +132,23 @@ type Routes struct {
 	// ReviewerDistinctProvider asks routing to prefer a reviewer candidate whose
 	// provider differs from the implementer's (default true).
 	ReviewerDistinctProvider bool `koanf:"reviewer_distinct_provider"`
+	// OpenCodeModels maps uncovered requested models to OpenCode accounts.
+	OpenCodeModels []OpenCodeModel `koanf:"opencode_models"`
+}
+
+// OpenCodeFor returns the OpenCode mapping for a requested model, if any.
+func (r Routes) OpenCodeFor(model string) (OpenCodeModel, bool) {
+	for _, m := range r.OpenCodeModels {
+		if m.RequestedModel == model {
+			return m, true
+		}
+	}
+	return OpenCodeModel{}, false
 }
 
 // Configured reports whether any route is defined.
 func (r Routes) Configured() bool {
-	if len(r.Projects) > 0 {
+	if len(r.Projects) > 0 || len(r.OpenCodeModels) > 0 {
 		return true
 	}
 	for _, role := range Roles {
@@ -185,42 +207,42 @@ func applyWorkerDefaults(c *Config) {
 	}
 }
 
-func (v *validator) workerConfig(w Workers) {
+func (v *validator) workerConfig(w Workers, projects []Project) {
 	enabled := map[string]bool{}
 	for _, name := range w.Enabled {
 		enabled[name] = true
 	}
 
 	accounts := map[string]Account{}
-	homes := map[string]string{}
+	homes := map[string]int{}
 	for i, a := range w.Accounts {
 		path := fmt.Sprintf("workers.accounts[%d]", i)
 		if !idPattern.MatchString(a.ID) {
 			v.add(path+".id", "must be a lowercase identifier")
 		} else {
 			if _, dup := accounts[a.ID]; dup {
-				v.add(path+".id", "duplicates account %q", a.ID)
+				v.add(path+".id", "duplicates an earlier account id")
 			}
 			accounts[a.ID] = a
 		}
 		switch {
 		case !knownProviders[a.Provider]:
-			v.add(path+".provider", "unknown provider %q", a.Provider)
+			v.add(path+".provider", "unknown provider")
 		case !enabled[a.Provider]:
-			v.add(path+".provider", "provider %q is not in workers.enabled", a.Provider)
+			v.add(path+".provider", "provider is not in workers.enabled")
 		}
-		v.absPath(path+".executable", a.Executable)
+		v.cleanAbsPath(path+".executable", a.Executable, false)
 		v.nonEmpty(path+".version", a.Version)
-		v.absPath(path+".home_dir", a.HomeDir)
+		v.cleanAbsPath(path+".home_dir", a.HomeDir, false)
 		if a.HomeDir != "" {
 			clean := filepath.Clean(a.HomeDir)
 			if other, dup := homes[clean]; dup {
-				v.add(path+".home_dir", "must be isolated; shared with account %q", other)
+				v.add(path+".home_dir", "must be isolated; another account uses the same directory (accounts[%d])", other)
 			}
-			homes[clean] = a.ID
+			homes[clean] = i
 		}
-		if a.CredentialMount != "" && !filepath.IsAbs(a.CredentialMount) {
-			v.add(path+".credential_mount", "must be an absolute path inside the sandbox")
+		if a.CredentialMount != "" {
+			v.cleanAbsPath(path+".credential_mount", a.CredentialMount, true)
 		}
 		if a.Concurrency < 1 {
 			v.add(path+".concurrency", "must be at least 1")
@@ -233,11 +255,11 @@ func (v *validator) workerConfig(w Workers) {
 		a, ok := accounts[at.Account]
 		switch {
 		case !ok:
-			v.add(path+".account", "unknown account %q", at.Account)
+			v.add(path+".account", "references an unknown account")
 		case a.Provider != at.Provider:
-			v.add(path+".provider", "does not match provider of account %q", at.Account)
+			v.add(path+".provider", "does not match the referenced account's provider")
 		case a.Version != at.Version:
-			v.add(path+".version", "does not match pinned version of account %q", at.Account)
+			v.add(path+".version", "does not match the referenced account's pinned version")
 		}
 		if !transportPattern.MatchString(at.Transport) {
 			v.add(path+".transport", "must be %q or a headless mode name", TransportACP)
@@ -260,10 +282,10 @@ func (v *validator) workerConfig(w Workers) {
 		attested[key] = true
 	}
 
-	v.routes(w)
+	v.routes(w, projects)
 }
 
-func (v *validator) routes(w Workers) {
+func (v *validator) routes(w Workers, projects []Project) {
 	r := w.Routes
 	if !r.Configured() {
 		return
@@ -274,8 +296,55 @@ func (v *validator) routes(w Workers) {
 		}
 	}
 	v.roleRoutes("workers.routes.default", w, r.Default)
+	native := map[string]bool{}
+	collect := func(rr RoleRoutes) {
+		for _, role := range Roles {
+			for _, c := range rr.For(role) {
+				native[c.Model] = true
+			}
+		}
+	}
+	collect(r.Default)
+	for _, o := range r.Projects {
+		collect(o)
+	}
+	v.openCodeModels(w, native)
+	known := map[string]bool{}
+	for _, p := range projects {
+		known[p.Name] = true
+	}
 	for name, o := range r.Projects {
+		if !known[name] {
+			v.add("workers.routes.projects."+name, "is not a configured project name")
+		}
 		v.roleRoutes("workers.routes.projects."+name, w, o)
+	}
+}
+
+func (v *validator) openCodeModels(w Workers, native map[string]bool) {
+	seen := map[string]bool{}
+	for i, m := range w.Routes.OpenCodeModels {
+		p := fmt.Sprintf("workers.routes.opencode_models[%d]", i)
+		v.nonEmpty(p+".requested_model", m.RequestedModel)
+		if seen[m.RequestedModel] {
+			v.add(p+".requested_model", "duplicates an earlier mapping")
+		}
+		seen[m.RequestedModel] = true
+		if native[m.RequestedModel] {
+			v.add(p+".requested_model", "is covered by a native route; OpenCode is only for uncovered models")
+		}
+		if !transportPattern.MatchString(m.Transport) {
+			v.add(p+".transport", "must be %q or a headless mode name", TransportACP)
+		}
+		a, ok := w.Account(m.Account)
+		switch {
+		case !ok:
+			v.add(p+".account", "references an unknown account")
+		case a.Provider != providerOpenCode:
+			v.add(p+".account", "must reference an opencode account")
+		case !w.Attested(a.Provider, a.Version, a.ID, m.Transport):
+			v.add(p, "provider, version, account and transport are not attested; add a workers.attestations entry")
+		}
 	}
 }
 
@@ -290,18 +359,30 @@ func (v *validator) roleRoutes(path string, w Workers, rr RoleRoutes) {
 			a, ok := w.Account(c.Account)
 			switch {
 			case !ok:
-				v.add(p+".account", "unknown account %q", c.Account)
+				v.add(p+".account", "references an unknown account")
 			case a.Provider != c.Provider:
-				v.add(p+".provider", "does not match provider of account %q", c.Account)
+				v.add(p+".provider", "does not match the referenced account's provider")
 			case !w.AttestedCandidate(c):
 				v.add(p, "provider, version, account and transport are not attested; add a workers.attestations entry")
 			}
-			if c.Provider == providerOpenCode && !c.UncoveredModel {
-				v.add(p+".uncovered_model", "must be true: OpenCode is only for models no native CLI covers")
-			}
-			if c.Provider != providerOpenCode && c.UncoveredModel {
-				v.add(p+".uncovered_model", "applies only to the opencode provider")
+			if c.Provider == providerOpenCode {
+				v.add(p+".provider", "opencode cannot be a route candidate; map the model under workers.routes.opencode_models")
 			}
 		}
+	}
+}
+
+// cleanAbsPath requires a clean absolute path (no "..", ".", doubled or
+// trailing separators). Mount targets must also not be the filesystem root.
+func (v *validator) cleanAbsPath(path, value string, notRoot bool) {
+	switch {
+	case value == "":
+		v.add(path, "is required")
+	case !filepath.IsAbs(value):
+		v.add(path, "must be an absolute path")
+	case filepath.Clean(value) != value:
+		v.add(path, "must be a clean path without \"..\", \".\", or repeated or trailing separators")
+	case notRoot && value == string(filepath.Separator):
+		v.add(path, "must not be the filesystem root")
 	}
 }

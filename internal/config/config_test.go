@@ -301,6 +301,8 @@ func TestLoadUsesMunibotConfigEnv(t *testing.T) {
 }
 
 const workersYAML = minimalYAML + `
+projects:
+  - {name: example-app, repo: example-org/example-app}
 workers:
   enabled: [claude, codex, opencode]
   versions: {claude: "1.0", codex: "2.0", opencode: "3.0"}
@@ -313,12 +315,14 @@ workers:
     - {provider: codex, version: "2.0", account: x1, transport: acp, verified_at: 2026-01-02, claims: [auth]}
     - {provider: opencode, version: "3.0", account: o1, transport: acp, verified_at: 2026-01-02, claims: [auth]}
   routes:
+    opencode_models:
+      - {requested_model: uncovered-model, account: o1, transport: acp}
     default:
       planner: [{provider: claude, transport: acp, model: m, account: c1}]
-      implementer: [{provider: claude, transport: acp, model: m, account: c1}, {provider: opencode, transport: acp, model: u, account: o1, uncovered_model: true}]
+      implementer: [{provider: claude, transport: acp, model: m, account: c1}]
       reviewer: [{provider: codex, transport: acp, model: m, account: x1}]
     projects:
-      p:
+      example-app:
         reviewer: [{provider: claude, transport: acp, model: m, account: c1}]
 `
 
@@ -335,10 +339,10 @@ func TestWorkerRoutesLoad(t *testing.T) {
 	if !w.Routes.ReviewerDistinctProvider {
 		t.Error("reviewer_distinct_provider should default to true")
 	}
-	if got := w.Routes.For("p", RoleReviewer)[0].Provider; got != "claude" {
+	if got := w.Routes.For("example-app", RoleReviewer)[0].Provider; got != "claude" {
 		t.Errorf("project override provider = %q", got)
 	}
-	if got := w.Routes.For("p", RoleImplementer); len(got) != 2 {
+	if got := w.Routes.For("example-app", RoleImplementer); len(got) != 1 {
 		t.Errorf("project without override should use default, got %d candidates", len(got))
 	}
 	if w.Routes.For("other", RoleChat) != nil {
@@ -355,8 +359,13 @@ func TestWorkerRouteValidation(t *testing.T) {
 		{"unattested transport", `transport: acp, model: m, account: c1}]
       implementer`, `transport: exec, model: m, account: c1}]
       implementer`, "not attested"},
-		{"opencode without flag", "uncovered_model: true", "uncovered_model: false", "workers.routes.default.implementer[1].uncovered_model"},
-		{"unknown account", "account: x1}]\n    projects", "account: nope}]\n    projects", `unknown account "nope"`},
+		{"opencode as native fallback", "implementer: [{provider: claude, transport: acp, model: m, account: c1}]", "implementer: [{provider: claude, transport: acp, model: m, account: c1}, {provider: opencode, transport: acp, model: u, account: o1}]", "implementer[1].provider"},
+		{"opencode maps covered model", "requested_model: uncovered-model", "requested_model: m", "opencode_models[0].requested_model"},
+		{"unknown project override", "      example-app:\n        reviewer", "      ghost:\n        reviewer", "workers.routes.projects.ghost"},
+		{"unclean home", "home_dir: /h/x1", "home_dir: /h/../h/x1", "workers.accounts[1].home_dir"},
+		{"root mount", "credential_mount: /run/c", "credential_mount: /", "must not be the filesystem root"},
+		{"trailing slash mount", "credential_mount: /run/c", "credential_mount: /run/c/", "credential_mount"},
+		{"unknown account", "account: x1}]\n    projects", "account: nope}]\n    projects", "reviewer[0].account: references an unknown account"},
 		{"bad verified_at", `account: c1, transport: acp, verified_at: 2026-01-02`, `account: c1, transport: acp, verified_at: nonsense`, "workers.attestations[0].verified_at"},
 		{"shared home", "home_dir: /h/x1", "home_dir: /h/c1", "must be isolated"},
 		{"relative mount", "credential_mount: /run/c", "credential_mount: run/c", "credential_mount"},
@@ -383,5 +392,17 @@ func TestGitHubBotIdentityMustBePaired(t *testing.T) {
 	}
 	if _, err := Load(writeConfig(t, minimalYAML+"\ngithub:\n  oauth_client_id: Iv1.abc\n")); err != nil {
 		t.Fatalf("oauth client id alone should be valid: %v", err)
+	}
+}
+
+func TestValidationDoesNotEchoValues(t *testing.T) {
+	isolateEnv(t)
+	content := strings.Replace(workersYAML, "account: x1}]\n    projects", "account: sekrit-acct}]\n    projects", 1)
+	_, err := Load(writeConfig(t, content))
+	if err == nil || !strings.Contains(err.Error(), "workers.routes.default.reviewer[0].account") {
+		t.Fatalf("error = %v", err)
+	}
+	if strings.Contains(err.Error(), "sekrit-acct") {
+		t.Fatalf("error echoes a configured value: %v", err)
 	}
 }
