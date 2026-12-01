@@ -34,7 +34,9 @@ func scanLease(row pgx.Row) (domain.Lease, error) {
 }
 
 // AcquireLease claims key if it is free, released or expired. The fencing
-// token increases on every successful acquisition.
+// token increases on every successful acquisition. On conflict the existing
+// row is locked before its expiry is checked, and the new deadline is computed
+// after the lock is obtained, so a concurrent renewal is never overwritten.
 func (r *LeaseRepo) AcquireLease(ctx context.Context, key domain.LeaseKey, owner domain.UserID, holder string, ttl time.Duration) (domain.Lease, error) {
 	if key.WorkspaceID.IsZero() || key.Kind == "" || key.ID == "" || owner.IsZero() || holder == "" || ttl <= 0 {
 		return domain.Lease{}, domain.Permanent(domain.KindInvalid, "lease_invalid", "lease requires workspace, kind, id, owner, holder and a positive ttl", nil)
@@ -44,8 +46,8 @@ INSERT INTO orch_leases (workspace_id, kind, id, owner_id, holder, token, expire
 VALUES ($1, $2, $3, $4, $5, 1, clock_timestamp() + $6::interval, clock_timestamp())
 ON CONFLICT (workspace_id, kind, id) DO UPDATE
    SET owner_id = EXCLUDED.owner_id, holder = EXCLUDED.holder,
-       token = orch_leases.token + 1, expires_at = EXCLUDED.expires_at,
-       heartbeat_at = EXCLUDED.heartbeat_at, released_at = NULL
+       token = orch_leases.token + 1, expires_at = clock_timestamp() + $6::interval,
+       heartbeat_at = clock_timestamp(), released_at = NULL
  WHERE orch_leases.released_at IS NOT NULL OR orch_leases.expires_at <= clock_timestamp()
 RETURNING `+leaseColumns,
 		key.WorkspaceID, key.Kind, key.ID, owner, holder, ttl))
@@ -64,11 +66,15 @@ func (r *LeaseRepo) RenewLease(ctx context.Context, key domain.LeaseKey, token i
 		return domain.Lease{}, domain.Permanent(domain.KindInvalid, "lease_invalid", "lease ttl must be positive", nil)
 	}
 	l, err := scanLease(r.db.Querier(ctx).QueryRow(ctx, `
-UPDATE orch_leases
+WITH cur AS (
+  SELECT workspace_id, kind, id FROM orch_leases
+   WHERE workspace_id = $1 AND kind = $2 AND id = $3 FOR UPDATE)
+UPDATE orch_leases l
    SET expires_at = clock_timestamp() + $5::interval, heartbeat_at = clock_timestamp()
- WHERE workspace_id = $1 AND kind = $2 AND id = $3 AND token = $4
-   AND released_at IS NULL AND expires_at > clock_timestamp()
-RETURNING `+leaseColumns,
+  FROM cur
+ WHERE l.workspace_id = cur.workspace_id AND l.kind = cur.kind AND l.id = cur.id
+   AND l.token = $4 AND l.released_at IS NULL AND l.expires_at > clock_timestamp()
+RETURNING l.workspace_id, l.owner_id, l.kind, l.id, l.holder, l.token, l.expires_at`,
 		key.WorkspaceID, key.Kind, key.ID, token, ttl))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.Lease{}, leaseConflict("lease_lost")

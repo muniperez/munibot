@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/muniperez/munibot/internal/domain"
 	"github.com/muniperez/munibot/internal/store/postgres"
@@ -83,6 +84,7 @@ func TestQuota(t *testing.T) {
 
 	q := domain.QuotaRecord{Ownership: own, Provider: "claude", AccountRef: "acct", Scope: "model-x",
 		ResetAt: reset, LastObservedAt: reset, Source: "worker", AffectedJobs: []domain.JobID{job}}
+	q.Version = 99
 	if err := repo.PutQuotaRecord(ctx, q, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -94,6 +96,7 @@ func TestQuota(t *testing.T) {
 		t.Fatalf("get: %+v %v", got, err)
 	}
 	q.ClearedAt = time.Now().UTC()
+	q.Version = 99
 	if err := repo.PutQuotaRecord(ctx, q, 5); !errors.Is(err, domain.ErrConflict) {
 		t.Fatalf("stale version: %v", err)
 	}
@@ -103,6 +106,9 @@ func TestQuota(t *testing.T) {
 	got, _ = repo.GetQuotaRecord(ctx, own.WorkspaceID, "claude", "acct", "model-x")
 	if got.Version != 2 || got.Active(time.Now()) {
 		t.Fatalf("cleared: %+v", got)
+	}
+	if err := repo.PutQuotaRecord(ctx, q, 0); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("create over cleared hold: %v", err)
 	}
 	if _, err := repo.GetQuotaRecord(ctx, newID[domain.WorkspaceID](), "claude", "acct", "model-x"); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("cross-workspace get: %v", err)
@@ -166,6 +172,42 @@ func TestChat(t *testing.T) {
 		t.Fatalf("other owner update: %v", err)
 	}
 
+	bad := user(alice, "np")
+	bad.Route.Private = false
+	if _, _, err := repo.AppendChatMessage(ctx, bad); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("non-private route accepted: %v", err)
+	}
+	bad = user(alice, "nd")
+	bad.Route.Destination = ""
+	if _, _, err := repo.AppendChatMessage(ctx, bad); !errors.Is(err, domain.ErrInvalid) {
+		t.Fatalf("empty destination accepted: %v", err)
+	}
+
+	// A source key claimed by another owner conflicts without revealing it.
+	if _, _, err := repo.AppendChatMessage(ctx, user(bob, "k1")); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("cross-owner key: %v", err)
+	}
+	var raceErrs [6]error
+	var rg sync.WaitGroup
+	for i := range raceErrs {
+		owner := alice
+		if i%2 == 1 {
+			owner = bob
+		}
+		rg.Go(func() { _, _, raceErrs[i] = repo.AppendChatMessage(ctx, user(owner, "race")) })
+	}
+	rg.Wait()
+	for _, err := range raceErrs {
+		if err != nil && !errors.Is(err, domain.ErrConflict) {
+			t.Fatalf("race error is not a conflict: %v", err)
+		}
+	}
+	if l, _ := repo.ListChatMessages(ctx, ws, bob, 0, 10); len(l) > 0 && len(l) != 1 {
+		t.Fatalf("bob transcript: %v", l)
+	}
+	aliceBefore, _ := repo.ListChatMessages(ctx, ws, alice, 0, 100)
+	nBefore := len(aliceBefore)
+
 	var wg sync.WaitGroup
 	for i := range 8 {
 		wg.Go(func() {
@@ -176,7 +218,7 @@ func TestChat(t *testing.T) {
 	}
 	wg.Wait()
 	all, err := repo.ListChatMessages(ctx, ws, alice, 0, 100)
-	if err != nil || len(all) != 10 {
+	if err != nil || len(all) != nBefore+8 {
 		t.Fatalf("list: %d %v", len(all), err)
 	}
 	for i, m := range all {
@@ -184,8 +226,79 @@ func TestChat(t *testing.T) {
 			t.Fatalf("seq gap at %d: %d", i, m.Seq)
 		}
 	}
-	page, _ := repo.ListChatMessages(ctx, ws, alice, 6, 3)
-	if len(page) != 3 || page[0].Seq != 3 || page[2].Seq != 5 {
+	page, _ := repo.ListChatMessages(ctx, ws, alice, 4, 2)
+	if len(page) != 2 || page[0].Seq != 2 || page[1].Seq != 3 {
 		t.Fatalf("page: %+v", page)
+	}
+}
+
+func TestLeaseAcquireWaitsForRowLock(t *testing.T) {
+	ctx := context.Background()
+	pool := pgtest.New(t)
+	repo := postgres.NewLeaseRepo(postgres.New(pool))
+	ws, owner := newID[domain.WorkspaceID](), newID[domain.UserID]()
+	key := domain.LeaseKey{WorkspaceID: ws, Kind: "job", ID: "j1"}
+	l, err := repo.AcquireLease(ctx, key, owner, "a", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expire := `UPDATE orch_leases SET expires_at = now() - interval '1 second'`
+	lock := func() pgx.Tx {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM orch_leases FOR UPDATE`); err != nil {
+			t.Fatal(err)
+		}
+		return tx
+	}
+	if _, err := pool.Exec(ctx, expire); err != nil {
+		t.Fatal(err)
+	}
+
+	// A takeover blocked by a lock computes its deadline after the lock clears.
+	tx := lock()
+	type res struct {
+		l   domain.Lease
+		err error
+	}
+	done := make(chan res, 1)
+	go func() {
+		l, err := repo.AcquireLease(ctx, key, owner, "b", 10*time.Second)
+		done <- res{l, err}
+	}()
+	time.Sleep(500 * time.Millisecond)
+	var released time.Time
+	if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&released); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	r := <-done
+	if r.err != nil || r.l.ExpiresAt.Before(released.Add(10*time.Second)) {
+		t.Fatalf("takeover deadline %v before lock release %v + ttl: %v", r.l.ExpiresAt, released, r.err)
+	}
+
+	// A renewal that loses the race to a takeover must fail, not extend it.
+	if _, err := pool.Exec(ctx, expire); err != nil {
+		t.Fatal(err)
+	}
+	tx = lock()
+	renew := make(chan error, 1)
+	go func() {
+		_, err := repo.RenewLease(ctx, key, r.l.Token, time.Minute)
+		renew <- err
+	}()
+	time.Sleep(300 * time.Millisecond)
+	if _, err := tx.Exec(ctx, `UPDATE orch_leases SET token = token + 1, expires_at = now() + interval '1 minute'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-renew; !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("stale renew after takeover: %v (first token %d)", err, l.Token)
 	}
 }

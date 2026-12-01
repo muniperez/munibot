@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/muniperez/munibot/internal/domain"
 	"github.com/muniperez/munibot/internal/ports"
@@ -73,6 +74,11 @@ func uuidPtr(id interface {
 	return &u
 }
 
+func isUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505"
+}
+
 func chatNotFound() error {
 	return domain.Permanent(domain.KindNotFound, "not_found", "not found", nil)
 }
@@ -90,6 +96,9 @@ func (r *ChatRepo) AppendChatMessage(ctx context.Context, m domain.ChatMessage) 
 	if m.Role == domain.ChatUser {
 		if err := m.Source.Validate(); err != nil {
 			return domain.ChatMessage{}, false, err
+		}
+		if !m.Route.Private || m.Route.Destination == "" {
+			return domain.ChatMessage{}, false, domain.Permanent(domain.KindInvalid, "reply_route_not_private", "user turns require a private reply route", nil)
 		}
 	}
 	if m.Status == "" {
@@ -112,31 +121,18 @@ ON CONFLICT (workspace_id, owner_id) DO UPDATE SET last_seq = orch_chat_conversa
 			m.WorkspaceID, m.OwnerID); err != nil {
 			return fmt.Errorf("lock conversation: %w", err)
 		}
-		if m.Role == domain.ChatUser {
-			existing, err := scanChat(q.QueryRow(ctx, `SELECT `+chatColumns+` FROM orch_chat_messages
-WHERE workspace_id=$1 AND role='user' AND source=$2 AND source_key=$3`,
-				m.WorkspaceID, string(m.Source.Source), m.Source.Key))
-			if err == nil {
-				if existing.OwnerID != m.OwnerID {
-					return domain.Permanent(domain.KindConflict, "chat_source_conflict", "source event belongs to another conversation", nil)
-				}
-				stored = existing
-				return nil
-			}
-			if !errors.Is(err, pgx.ErrNoRows) {
-				return fmt.Errorf("lookup chat source: %w", err)
-			}
-		}
-		if err := q.QueryRow(ctx, `
-UPDATE orch_chat_conversations SET last_seq = last_seq + 1
-WHERE workspace_id=$1 AND owner_id=$2 RETURNING last_seq`, m.WorkspaceID, m.OwnerID).Scan(&m.Seq); err != nil {
+		if err := q.QueryRow(ctx, `SELECT last_seq + 1 FROM orch_chat_conversations
+WHERE workspace_id=$1 AND owner_id=$2`, m.WorkspaceID, m.OwnerID).Scan(&m.Seq); err != nil {
 			return fmt.Errorf("assign chat seq: %w", err)
 		}
 		if m.CreatedAt.IsZero() {
 			m.CreatedAt = time.Now().UTC()
 		}
-		_, err := q.Exec(ctx, `INSERT INTO orch_chat_messages (`+chatColumns+`)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)`,
+		// Only the partial unique index on user source keys is an arbiter, so
+		// a duplicate is detected atomically without reading any transcript.
+		tag, err := q.Exec(ctx, `INSERT INTO orch_chat_messages (`+chatColumns+`)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
+ON CONFLICT (workspace_id, source, source_key) WHERE role = 'user' DO NOTHING`,
 			m.ID, m.WorkspaceID, m.OwnerID, m.Seq, string(m.Role), string(m.Status), m.Content,
 			string(m.Source.Source), m.Source.Key, m.Source.EventID, m.Source.URL,
 			string(m.Route.Source), m.Route.Destination, string(m.Route.Recipient.Provider), m.Route.Recipient.Subject,
@@ -144,7 +140,28 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$
 			uuidPtr(m.ReplyTo), uuidPtr(m.RunID), uuidPtr(m.JobID),
 			m.CreatedAt, nullTime(m.CompletedAt))
 		if err != nil {
+			if isUniqueViolation(err) {
+				return domain.Permanent(domain.KindConflict, "chat_conflict", "chat message already exists", err)
+			}
 			return fmt.Errorf("insert chat message: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			// The key is claimed; replay only the caller's own message.
+			existing, err := scanChat(q.QueryRow(ctx, `SELECT `+chatColumns+` FROM orch_chat_messages
+WHERE workspace_id=$1 AND owner_id=$2 AND role='user' AND source=$3 AND source_key=$4`,
+				m.WorkspaceID, m.OwnerID, string(m.Source.Source), m.Source.Key))
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.Permanent(domain.KindConflict, "chat_source_conflict", "source event is already claimed", nil)
+			}
+			if err != nil {
+				return fmt.Errorf("lookup chat source: %w", err)
+			}
+			stored = existing
+			return nil
+		}
+		if _, err := q.Exec(ctx, `UPDATE orch_chat_conversations SET last_seq = $3
+WHERE workspace_id=$1 AND owner_id=$2`, m.WorkspaceID, m.OwnerID, m.Seq); err != nil {
+			return fmt.Errorf("advance chat seq: %w", err)
 		}
 		stored, created = m, true
 		return nil
