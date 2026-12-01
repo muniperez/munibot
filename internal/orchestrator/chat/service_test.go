@@ -357,3 +357,170 @@ func (r *recorder) Start(ctx context.Context, req workers.StartRequest) (workers
 	*r.prompts = append(*r.prompts, req.Prompt)
 	return r.Worker.Start(ctx, req)
 }
+
+type hookNotifier struct {
+	portstest.Notifier
+	before func()
+	ids    []domain.ChatMessageID
+}
+
+func (h *hookNotifier) NotifyChat(ctx context.Context, r ports.ChatReply) error {
+	h.ids = append(h.ids, r.Message.ID)
+	if h.before != nil {
+		h.before()
+	}
+	return h.Notifier.NotifyChat(ctx, r)
+}
+
+func (f *fixture) rebuild(n ports.Notifier, clock ports.Clock) {
+	f.t.Helper()
+	svc, err := chat.New(chat.Deps{
+		Store: f.store, Queue: f.store, Authorizer: f.authz, Notifier: n,
+		Router: f.router, Clock: clock, IDs: f.ids, LeaseHeartbeat: time.Hour,
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.svc = svc
+}
+
+func TestLostLeaseBlocksCommitAndRetryResendsSameReplyID(t *testing.T) {
+	f := newFixture(t, reply("answer"))
+	clock := portstest.NewClock(t0)
+	f.store = portstest.NewStore(clock)
+	n := &hookNotifier{}
+	f.rebuild(n, clock)
+	var starts []string
+	f.router.target.Worker = &recorder{Worker: f.router.target.Worker, prompts: &starts}
+	if _, err := f.svc.Submit(f.ctx, f.submission("m1", "hi")); err != nil {
+		t.Fatal(err)
+	}
+	w := f.store.TakeWakeups()[0]
+
+	// The lease expires and another holder takes the conversation while the
+	// reply is being sent; the late holder must not mark it delivered.
+	n.before = func() {
+		clock.Advance(domain.DefaultLeaseTTL + time.Second)
+		key := domain.LeaseKey{WorkspaceID: f.ws, Kind: "chat", ID: f.owner.String()}
+		if _, err := f.store.AcquireLease(f.ctx, key, f.owner, "other", time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.svc.HandleWakeup(f.ctx, w); err == nil {
+		t.Fatal("expected lease-lost error")
+	}
+	msgs, _ := f.store.ListChatMessages(f.ctx, f.ws, f.owner, 0, 10)
+	if msgs[0].Status != domain.ChatPending || !msgs[1].CompletedAt.IsZero() {
+		t.Fatalf("late holder committed: %+v", msgs)
+	}
+
+	// Once the other holder's lease expires, a retry resends with the same message ID, no rerun.
+	clock.Advance(2 * time.Hour)
+	n.before = nil
+	if err := f.svc.HandleWakeup(f.ctx, w); err != nil {
+		t.Fatal(err)
+	}
+	if len(n.ids) != 2 || n.ids[0] != n.ids[1] || n.ids[0] != msgs[1].ID {
+		t.Fatalf("delivery ids = %v", n.ids)
+	}
+	if len(starts) != 1 {
+		t.Fatalf("worker started %d times", len(starts))
+	}
+}
+
+func TestReplyFoundBeyondRecentWindow(t *testing.T) {
+	f := newFixture(t, reply("answer"))
+	var starts []string
+	f.router.target.Worker = &recorder{Worker: f.router.target.Worker, prompts: &starts}
+	if _, err := f.svc.Submit(f.ctx, f.submission("m1", "hi")); err != nil {
+		t.Fatal(err)
+	}
+	w := f.store.TakeWakeups()[0]
+	f.notifier.Err = errors.New("down")
+	if err := f.svc.HandleWakeup(f.ctx, w); err == nil {
+		t.Fatal("expected delivery error")
+	}
+	for i := range 150 {
+		if _, err := f.svc.Submit(f.ctx, f.submission("later-"+strings.Repeat("x", i+1), "queued")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.notifier.Err = nil
+	if err := f.svc.HandleWakeup(f.ctx, w); err != nil {
+		t.Fatal(err)
+	}
+	if len(starts) != 1 || len(f.notifier.Chats) != 1 {
+		t.Fatalf("starts = %d, replies = %d", len(starts), len(f.notifier.Chats))
+	}
+}
+
+func TestQueuedEarlierExchangeIsInLaterPrompt(t *testing.T) {
+	f := newFixture(t, reply("ok"))
+	var prompts []string
+	f.router.target.Worker = &recorder{Worker: f.router.target.Worker, prompts: &prompts}
+	for _, k := range []string{"a", "b"} {
+		if _, err := f.svc.Submit(f.ctx, f.submission(k, "question-"+k)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.drain(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prompts[1], "User: question-a\nAssistant: ok") {
+		t.Fatalf("second prompt lacks first exchange:\n%s", prompts[1])
+	}
+}
+
+func TestUncertainCleanupHoldsSlotAndRun(t *testing.T) {
+	script := []workers.Event{{Kind: workers.EventSessionFinished, Result: &workers.SessionResult{
+		Outcome: workers.OutcomeFailed, CleanupUncertain: true,
+	}}}
+	f := newFixture(t, script)
+	if _, err := f.svc.Submit(f.ctx, f.submission("m1", "hi")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.drain(); err != nil {
+		t.Fatal(err)
+	}
+	if f.notifier.Chats[0].Message.Status != domain.ChatFailed {
+		t.Fatal("turn should be visibly failed")
+	}
+	ok, err := f.store.ReserveSlot(f.ctx, ports.SlotRequest{
+		Pool: ports.PoolChat, WorkspaceID: f.ws, Provider: "fake", AccountRef: "acct", Holder: ports.NewID[domain.RunID](f.ids),
+	}, ports.SlotLimits{Global: 1, Workspace: 1, Provider: 1, Account: 1})
+	if err != nil || ok {
+		t.Fatalf("slot must stay held: ok=%v err=%v", ok, err)
+	}
+	runs, _ := f.store.Recovery().ScanActiveRuns(f.ctx, domain.RunID{}, 10)
+	if len(runs) != 1 || runs[0].Kind != domain.RunChat {
+		t.Fatalf("recovery runs = %+v", runs)
+	}
+}
+
+func TestNotifierNotFoundIsNotTreatedAsStale(t *testing.T) {
+	f := newFixture(t, reply("x"))
+	if _, err := f.svc.Submit(f.ctx, f.submission("m1", "hi")); err != nil {
+		t.Fatal(err)
+	}
+	f.notifier.Err = domain.Permanent(domain.KindNotFound, "gone", "channel gone", nil)
+	if err := f.drain(); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("err = %v, want not found surfaced", err)
+	}
+}
+
+func TestSecretsAreRedactedBeforePersistence(t *testing.T) {
+	secret := "ghp_" + strings.Repeat("a1", 18)
+	f := newFixture(t, reply("your token is "+secret+" and password=hunter2"))
+	if _, err := f.svc.Submit(f.ctx, f.submission("m1", "my key "+secret)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.drain(); err != nil {
+		t.Fatal(err)
+	}
+	msgs, _ := f.store.ListChatMessages(f.ctx, f.ws, f.owner, 0, 10)
+	for _, m := range msgs {
+		if strings.Contains(m.Content, secret) || strings.Contains(m.Content, "hunter2") {
+			t.Fatalf("unredacted content: %q", m.Content)
+		}
+	}
+}

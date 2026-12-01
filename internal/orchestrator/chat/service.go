@@ -98,7 +98,8 @@ type Deps struct {
 	Clock      ports.Clock
 	IDs        ports.IDGenerator
 	Logger     *slog.Logger
-	// Redact scrubs text before persistence; nil keeps text unchanged.
+	// Redact adds operator-specific scrubbing after [DefaultRedact], which
+	// is always applied before persistence; nil adds nothing.
 	Redact func(string) string
 	// Holder identifies this process in conversation leases.
 	Holder string
@@ -128,9 +129,6 @@ func New(d Deps) (Service, error) {
 	}
 	if d.Logger == nil {
 		d.Logger = slog.Default()
-	}
-	if d.Redact == nil {
-		d.Redact = func(s string) string { return s }
 	}
 	if d.Holder == "" {
 		d.Holder = "munibot"
@@ -193,7 +191,7 @@ func (s *service) Submit(ctx context.Context, in Submission) (domain.ChatMessage
 		Ownership: own,
 		Role:      domain.ChatUser,
 		Status:    domain.ChatPending,
-		Content:   s.Redact(text),
+		Content:   s.redact(text),
 		Source:    in.Event,
 		Route:     in.Route,
 		JobID:     in.JobID,
@@ -215,6 +213,14 @@ func (s *service) Submit(ctx context.Context, in Submission) (domain.ChatMessage
 		return domain.ChatMessage{}, err
 	}
 	return stored, nil
+}
+
+func (s *service) redact(text string) string {
+	text = DefaultRedact(text)
+	if s.Redact != nil {
+		text = s.Redact(text)
+	}
+	return text
 }
 
 func wakeup(m domain.ChatMessage) ports.Wakeup {
@@ -253,11 +259,14 @@ func (s *service) HandleWakeup(ctx context.Context, w ports.Wakeup) error {
 	if err != nil {
 		return err
 	}
-	err = s.runTurn(ctx, w.WorkspaceID, w.OwnerID, id)
-	if err != nil && errors.Is(err, domain.ErrNotFound) {
-		// A stale wake-up for a record outside (workspace, owner) is harmless.
-		s.Logger.Warn("chat wake-up target not found", "message_id", id)
-		return nil
+	msg, err := s.Store.Chat().GetChatMessage(ctx, w.WorkspaceID, w.OwnerID, id)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			// A stale wake-up for a record outside (workspace, owner) is harmless.
+			s.Logger.Warn("chat wake-up target not found", "message_id", id)
+			return nil
+		}
+		return fmt.Errorf("load chat turn: %w", err)
 	}
-	return err
+	return s.runTurn(ctx, msg)
 }
