@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/netip"
+	"sync"
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
@@ -18,9 +20,13 @@ import (
 
 // Manager implements ports.SandboxManager on a Docker Engine.
 type Manager struct {
-	engine Engine
-	opts   Options
-	res    resolved
+	engine  Engine
+	opts    Options
+	res     resolved
+	proxyMu sync.Mutex
+	// hostAddrs lists the host's interface addresses for the egress proxy
+	// to refuse; tests replace it.
+	hostAddrs func() ([]netip.Addr, error)
 }
 
 var _ ports.SandboxManager = (*Manager)(nil)
@@ -34,7 +40,12 @@ func NewManager(engine Engine, opts Options) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Manager{engine: engine, opts: o, res: res}, nil
+	if o.Egress.Network != "" {
+		if err := checkLocalEngine(engine); err != nil {
+			return nil, err
+		}
+	}
+	return &Manager{engine: engine, opts: o, res: res, hostAddrs: interfaceAddrs}, nil
 }
 
 func newSuffix() string { return uuid.NewString() }
@@ -54,10 +65,15 @@ func (m *Manager) CreateSandbox(ctx context.Context, spec ports.SandboxSpec) (po
 			}
 		}()
 	}
-	if spec.Network == ports.NetworkAllowlist {
-		if err := m.checkEgressNetwork(ctx); err != nil {
+	if netName := create.Config.Labels[LabelEgressNetwork]; netName != "" {
+		if err := m.prepareEgressNetwork(ctx, netName); err != nil {
 			return ports.Sandbox{}, err
 		}
+		defer func() {
+			if !created {
+				m.releaseEgressNetwork(context.WithoutCancel(ctx), netName)
+			}
+		}()
 	}
 	if err := launchguard.Check(ctx); err != nil {
 		return ports.Sandbox{}, err
@@ -82,22 +98,6 @@ func (m *Manager) CreateSandbox(ctx context.Context, spec ports.SandboxSpec) (po
 	created = true
 	log.Info("sandbox started", "image", spec.Image, "network", create.HostConfig.NetworkMode, "provider", spec.Provider)
 	return ports.Sandbox{ID: res.ID, Owner: spec.Owner}, nil
-}
-
-// checkEgressNetwork fails closed unless the configured egress network is
-// an internal network, so allowlist sandboxes can reach only the proxy.
-func (m *Manager) checkEgressNetwork(ctx context.Context) error {
-	res, err := m.engine.NetworkInspect(ctx, m.opts.Egress.Network, client.NetworkInspectOptions{})
-	if err != nil {
-		if cerrdefs.IsNotFound(err) {
-			return fmt.Errorf("egress network %q does not exist: %w", m.opts.Egress.Network, domain.ErrFailedPrecondition)
-		}
-		return engineErr("inspect egress network", err)
-	}
-	if !res.Network.Internal {
-		return fmt.Errorf("egress network %q must be created with --internal: %w", m.opts.Egress.Network, domain.ErrFailedPrecondition)
-	}
-	return nil
 }
 
 // StopSandbox stops the container, killing it after grace, and returns once
@@ -154,15 +154,19 @@ func (m *Manager) StopSandbox(ctx context.Context, id string, grace time.Duratio
 // RemoveSandbox force-removes the container and its anonymous volumes.
 // Removing a missing sandbox is a no-op.
 func (m *Manager) RemoveSandbox(ctx context.Context, id string) error {
-	_, git, err := m.managedState(ctx, id)
+	_, labels, err := m.managedLabels(ctx, id)
 	if err != nil {
 		if errors.Is(err, domain.ErrNotFound) {
 			return nil
 		}
 		return err
 	}
+	git := labels[LabelGit]
 	if _, err := m.engine.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true}); err != nil && !cerrdefs.IsNotFound(err) {
 		return engineErr("remove sandbox container", err)
+	}
+	if n := labels[LabelEgressNetwork]; n != "" {
+		m.releaseEgressNetwork(ctx, n)
 	}
 	if err := m.removeShadow(git); err != nil {
 		return fmt.Errorf("remove sandbox git metadata: %w", err)
@@ -203,17 +207,23 @@ func (m *Manager) ours(labels map[string]string) bool {
 // manage so callers cannot act on arbitrary containers by ID.
 // It also returns the sandbox's Git metadata label, if any.
 func (m *Manager) managedState(ctx context.Context, id string) (bool, string, error) {
+	running, labels, err := m.managedLabels(ctx, id)
+	return running, labels[LabelGit], err
+}
+
+// managedLabels is managedState returning all the sandbox's labels.
+func (m *Manager) managedLabels(ctx context.Context, id string) (bool, map[string]string, error) {
 	if id == "" {
-		return false, "", fmt.Errorf("sandbox ID is required: %w", domain.ErrInvalid)
+		return false, nil, fmt.Errorf("sandbox ID is required: %w", domain.ErrInvalid)
 	}
 	res, err := m.engine.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
 	if err != nil {
-		return false, "", engineErr("inspect sandbox container", err)
+		return false, nil, engineErr("inspect sandbox container", err)
 	}
 	if res.Container.Config == nil || !m.ours(res.Container.Config.Labels) {
-		return false, "", fmt.Errorf("container is not a sandbox managed by this instance: %w", domain.ErrNotFound)
+		return false, nil, fmt.Errorf("container is not a sandbox managed by this instance: %w", domain.ErrNotFound)
 	}
-	return res.Container.State != nil && res.Container.State.Running, res.Container.Config.Labels[LabelGit], nil
+	return res.Container.State != nil && res.Container.State.Running, res.Container.Config.Labels, nil
 }
 
 func (m *Manager) kill(ctx context.Context, id string) error {

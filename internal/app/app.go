@@ -350,6 +350,11 @@ func Build(ctx context.Context, d Deps) (*Graph, error) {
 		if err != nil {
 			return nil, fmt.Errorf("sandbox: %w", err)
 		}
+		if cfg.Workers.Routes.Configured() {
+			if err := m.CheckEgress(ctx); err != nil {
+				return nil, fmt.Errorf("sandbox egress: %w", err)
+			}
+		}
 		sbx = dockerSandboxes{m}
 	}
 
@@ -718,7 +723,8 @@ func (l *lazyWhoIs) WhoIs(ctx context.Context, addr string) (*apitype.WhoIsRespo
 func dockerOptions(cfg *config.Config, wtRoot string, log *slog.Logger) docker.Options {
 	o := docker.Options{
 		WorktreeRoot: wtRoot, AccountCredentials: accountCredentials(cfg.Workers), Logger: log,
-		Egress: docker.Egress{Network: cfg.Sandbox.Egress.Network, ProxyURL: cfg.Sandbox.Egress.ProxyURL},
+		Egress: docker.Egress{Network: cfg.Sandbox.Egress.Network, ProxyURL: cfg.Sandbox.Egress.ProxyURL,
+			AllowedHosts: slices.Clone(cfg.Sandbox.Egress.AllowedHosts)},
 	}
 	if uid := os.Getuid(); uid > 0 {
 		o.User = fmt.Sprintf("%d:%d", uid, os.Getgid())

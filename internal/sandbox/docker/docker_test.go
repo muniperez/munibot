@@ -29,28 +29,10 @@ const testImage = "alpine/git:v2.47.2"
 // digest reference of the test image.
 func dockerManager(t *testing.T) (m *Manager, root, image string) {
 	t.Helper()
-	testcontainers.SkipIfProviderIsNotHealthy(t)
-	engine, err := NewEngine()
-	if err != nil {
-		t.Skipf("docker client: %v", err)
-	}
-	t.Cleanup(func() { _ = engine.Close() })
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
-	if _, err := engine.ImageInspect(ctx, testImage); err != nil {
-		rc, err := engine.ImagePull(ctx, testImage, client.ImagePullOptions{})
-		if err != nil {
-			t.Skipf("pull %s: %v", testImage, err)
-		}
-		_, _ = io.Copy(io.Discard, rc)
-		_ = rc.Close()
-	}
-	inspect, err := engine.ImageInspect(ctx, testImage)
-	if err != nil || len(inspect.RepoDigests) == 0 {
-		t.Skipf("no repo digest for %s: %v", testImage, err)
-	}
+	engine := dockerEngine(t)
+	image = testImageDigest(t, engine)
 	root = realDir(t)
-	m, err = NewManager(engine, Options{
+	m, err := NewManager(engine, Options{
 		WorktreeRoot: root,
 		Instance:     "test-" + newSuffix()[:8],
 		Keepalive:    []string{"sleep", "3600"},
@@ -58,7 +40,57 @@ func dockerManager(t *testing.T) (m *Manager, root, image string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return m, root, inspect.RepoDigests[0]
+	return m, root, image
+}
+
+// dockerEngine connects to Docker, skipping the test when it is unavailable.
+func dockerEngine(t *testing.T) *client.Client {
+	t.Helper()
+	if !requireDocker() {
+		testcontainers.SkipIfProviderIsNotHealthy(t)
+	}
+	engine, err := NewEngine()
+	if err != nil {
+		skipDocker(t, "docker client: %v", err)
+	}
+	t.Cleanup(func() { _ = engine.Close() })
+	if _, err := engine.Ping(context.Background(), client.PingOptions{}); err != nil {
+		skipDocker(t, "docker ping: %v", err)
+	}
+	return engine
+}
+
+// requireDocker reports whether REQUIRE_DOCKER_TESTS=1 turns Docker test
+// skips into failures, as in CI.
+func requireDocker() bool { return os.Getenv("REQUIRE_DOCKER_TESTS") == "1" }
+
+func skipDocker(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if requireDocker() {
+		t.Fatalf("REQUIRE_DOCKER_TESTS=1: "+format, args...)
+	}
+	t.Skipf(format, args...)
+}
+
+// testImageDigest pulls the test image if needed and returns its digest
+// reference.
+func testImageDigest(t *testing.T, engine *client.Client) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	if _, err := engine.ImageInspect(ctx, testImage); err != nil {
+		rc, err := engine.ImagePull(ctx, testImage, client.ImagePullOptions{})
+		if err != nil {
+			skipDocker(t, "pull %s: %v", testImage, err)
+		}
+		_, _ = io.Copy(io.Discard, rc)
+		_ = rc.Close()
+	}
+	inspect, err := engine.ImageInspect(ctx, testImage)
+	if err != nil || len(inspect.RepoDigests) == 0 {
+		skipDocker(t, "no repo digest for %s: %v", testImage, err)
+	}
+	return inspect.RepoDigests[0]
 }
 
 // writableWorktree creates a worktree the sandbox user can write; on Linux,

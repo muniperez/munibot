@@ -19,6 +19,9 @@ import (
 	"testing"
 	"time"
 
+	cerrdefs "github.com/containerd/errdefs"
+	"github.com/moby/moby/client"
+
 	"github.com/muniperez/munibot/internal/config"
 	"github.com/muniperez/munibot/internal/console"
 	"github.com/muniperez/munibot/internal/domain"
@@ -300,5 +303,26 @@ func TestHealthHandler(t *testing.T) {
 	ready = true
 	if code, _ := get("/readyz"); code != http.StatusOK {
 		t.Errorf("readyz = %d", code)
+	}
+}
+
+// missingProxyEngine reports the egress proxy image as absent.
+type missingProxyEngine struct{ docker.Engine }
+
+func (missingProxyEngine) ImageInspect(context.Context, string, ...client.ImageInspectOption) (client.ImageInspectResult, error) {
+	return client.ImageInspectResult{}, cerrdefs.ErrNotFound
+}
+
+func TestBuildFailsWithoutEgressProxyImage(t *testing.T) {
+	cfg := baseConfig(t)
+	cfg.Sandbox.Egress = config.Egress{Network: "munibot-egress", ProxyURL: "http://egress-proxy:3128"}
+	store := portstest.NewStore(nil)
+	_, err := Build(context.Background(), Deps{
+		Config: cfg, StateDir: t.TempDir(), Store: store, Engine: missingProxyEngine{},
+		NewQueue: func(queue.Handler) (QueueRunner, error) { return &fakeQueue{Store: store}, nil },
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err == nil || !strings.Contains(err.Error(), "docker build -f deploy/egress-proxy/Dockerfile") {
+		t.Fatalf("err = %v, want the proxy image build instruction", err)
 	}
 }

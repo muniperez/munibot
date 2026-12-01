@@ -5,6 +5,8 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -20,6 +22,7 @@ import (
 
 	"github.com/muniperez/munibot/internal/domain"
 	"github.com/muniperez/munibot/internal/ports"
+	"github.com/muniperez/munibot/internal/sandbox/egress"
 )
 
 // Container labels used to attribute sandboxes for reconciliation.
@@ -33,9 +36,18 @@ const (
 	LabelProvider  = "io.munibot.provider"
 	LabelNetwork   = "io.munibot.network"
 	// LabelAllowedHosts lists the requested egress hosts, comma separated.
-	// It is a record only: neither Docker nor MuniBot enforces it, and the
-	// operator's proxy must be configured separately to apply it.
+	// The managed egress proxy enforces them (see Egress).
 	LabelAllowedHosts = "io.munibot.allowed-hosts"
+	// LabelEgressProxy marks this instance's managed egress proxy container;
+	// LabelEgressConfig records the configuration it was created with.
+	LabelEgressProxy  = "io.munibot.egress-proxy"
+	LabelEgressConfig = "io.munibot.egress-config"
+	// LabelEgressNetwork names an allowlist sandbox's private egress
+	// network on the sandbox container, and marks that network with the
+	// owning instance.
+	LabelEgressNetwork = "io.munibot.egress-network"
+	// LabelEgressProbe marks the short-lived egress readiness probe.
+	LabelEgressProbe = "io.munibot.egress-probe"
 	// LabelGit names a writable sandbox's per-sandbox Git metadata, whose
 	// task-branch commits are imported into the mirror on stop.
 	LabelGit = "io.munibot.git"
@@ -61,18 +73,38 @@ type AccountCredential struct {
 }
 
 // Egress configures NetworkAllowlist sandboxes. Docker cannot filter by
-// host name and MuniBot does not enforce the allowlist; only the operator's
-// proxy, configured outside MuniBot, can. Network must name a pre-created
-// Docker network created with --internal (no route out) whose only
-// reachable egress is the proxy at ProxyURL. Both are required, and the network is
-// verified to be internal before each allowlist sandbox is created; without
-// them allowlist requests fail closed.
+// host name, so the manager runs an allowlisting forward proxy (see
+// internal/sandbox/egress and deploy/egress-proxy) as the only route out.
+// Each allowlist sandbox gets its own Docker network, created with
+// --internal (no route out), IPv6 disabled, and no host-side bridge address,
+// shared only with the proxy; so sandboxes cannot reach each other or the
+// host. The proxy joins every such network under ProxyURL's host name as an
+// alias, plus OutboundNetwork for upstream access, and permits only
+// AllowedHosts. Without Network and ProxyURL, allowlist requests fail closed.
 type Egress struct {
+	// Network is the name prefix of the per-sandbox egress networks the
+	// manager creates and removes ("<Network>-<sandbox suffix>").
 	Network string
-	// ProxyURL is exported as HTTP(S)_PROXY. It must not contain
-	// credentials.
+	// ProxyURL is exported as HTTP(S)_PROXY. It must be http://<name>:<port>
+	// without credentials; <name> becomes the proxy's alias on Network.
 	ProxyURL string
+	// AllowedHosts is the proxy's allowlist: host names, optionally "*."
+	// wildcards or ":port" (default port 443). Empty denies all egress.
+	// A sandbox may request only hosts from this list.
+	AllowedHosts []string
+	// ProxyImage is the locally present proxy image, built from
+	// deploy/egress-proxy. It is never pulled. Default DefaultProxyImage.
+	ProxyImage string
+	// OutboundNetwork gives the proxy its route out. Default "bridge".
+	OutboundNetwork string
+	// AllowPrivateDestinations lets the proxy reach allowlisted names that
+	// resolve to private or other non-public addresses. Tests only.
+	AllowPrivateDestinations bool
 }
+
+// DefaultProxyImage is the image built by
+// "docker build -f deploy/egress-proxy/Dockerfile -t munibot-egress-proxy:local .".
+const DefaultProxyImage = "munibot-egress-proxy:local"
 
 // Options configures a Manager. Zero values select hardened defaults.
 type Options struct {
@@ -131,6 +163,8 @@ const (
 var (
 	safeSegment = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 	hostPattern = regexp.MustCompile(`^(\*\.)?[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?$`)
+	// proxyAlias is a DNS label sequence usable as a Docker network alias;
+	proxyAlias  = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`)
 	envName     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	sizePattern = regexp.MustCompile(`^[0-9]+[kmgKMG]?$`)
 	// digestRef requires an image reference pinned by content digest.
@@ -230,12 +264,28 @@ func (o Options) withDefaults() (Options, resolved, error) {
 	}
 	if o.Egress.Network != "" || o.Egress.ProxyURL != "" {
 		n := o.Egress.Network
-		if n == "" || slices.Contains(unsafeNetworks, strings.ToLower(n)) || strings.Contains(n, ":") {
-			return invalid("egress network %q must be an operator-created internal network", n)
+		if !safeSegment.MatchString(n) || len(n) > 64 || slices.Contains(unsafeNetworks, strings.ToLower(n)) {
+			return invalid("egress network prefix %q must be a short Docker network name", n)
 		}
 		u, err := url.Parse(o.Egress.ProxyURL)
 		if err != nil || u.User != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 			return invalid("egress proxy URL must be an http(s) URL without credentials")
+		}
+		if u.Scheme != "http" || !proxyAlias.MatchString(u.Hostname()) || net.ParseIP(u.Hostname()) != nil || u.Port() == "" || (u.Path != "" && u.Path != "/") {
+			return invalid("egress proxy URL must be http://<name>:<port>; the managed proxy serves plain HTTP under that network alias")
+		}
+		if _, err := egress.ParseAllowlist(o.Egress.AllowedHosts); err != nil {
+			return invalid("egress allowed hosts: %v", err)
+		}
+		if o.Egress.ProxyImage == "" {
+			o.Egress.ProxyImage = DefaultProxyImage
+		}
+		if o.Egress.OutboundNetwork == "" {
+			o.Egress.OutboundNetwork = "bridge"
+		}
+		on := strings.ToLower(o.Egress.OutboundNetwork)
+		if on == strings.ToLower(n) || on == "host" || on == "none" || strings.Contains(on, ":") {
+			return invalid("egress outbound network %q must be a separate network with a route out", o.Egress.OutboundNetwork)
 		}
 	}
 	if o.Logger == nil {
@@ -399,8 +449,13 @@ func (m *Manager) buildCreate(spec ports.SandboxSpec) (client.ContainerCreateOpt
 			if !hostPattern.MatchString(h) {
 				return zero, fmt.Errorf("allowed host %q: %w", h, domain.ErrInvalid)
 			}
+			if !slices.ContainsFunc(o.Egress.AllowedHosts, func(a string) bool { return strings.EqualFold(a, h) }) {
+				return zero, fmt.Errorf("allowed host %q is not on the egress proxy allowlist: %w", h, domain.ErrFailedPrecondition)
+			}
 		}
-		networkMode = container.NetworkMode(o.Egress.Network)
+		netName := o.Egress.Network + "-" + strings.TrimPrefix(name, "munibot-")
+		networkMode = container.NetworkMode(netName)
+		labels[LabelEgressNetwork] = netName
 		labels[LabelNetwork] = string(ports.NetworkAllowlist)
 		labels[LabelAllowedHosts] = strings.Join(spec.AllowedHosts, ",")
 		p := o.Egress.ProxyURL
@@ -421,6 +476,20 @@ func (m *Manager) buildCreate(spec ports.SandboxSpec) (client.ContainerCreateOpt
 		env = append(env, "GIT_DIR="+shadowTarget, "GIT_WORK_TREE="+o.WorkspaceDir)
 	}
 
+	var dns []netip.Addr
+	var dnsSearch []string
+	var sysctls map[string]string
+	if spec.Network == ports.NetworkAllowlist {
+		// Docker's embedded resolver still answers for the proxy alias;
+		// pointing its upstream at the sandbox's own loopback refuses every
+		// other name, so DNS cannot be used to tunnel out.
+		dns = []netip.Addr{netip.MustParseAddr("127.0.0.1")}
+		// "." drops the host's search domains, so bare names like the proxy
+		// alias are looked up as given.
+		dnsSearch = []string{"."}
+		// No IPv6, so not even link-local addresses reach the host bridge.
+		sysctls = map[string]string{"net.ipv6.conf.all.disable_ipv6": "1", "net.ipv6.conf.default.disable_ipv6": "1"}
+	}
 	memory := limits.MemoryMiB << 20
 	pids := limits.PIDs
 	init := true
@@ -453,6 +522,9 @@ func (m *Manager) buildCreate(spec ports.SandboxSpec) (client.ContainerCreateOpt
 				"/tmp":    tmpfsOpts + ",mode=1777",
 				o.HomeDir: fmt.Sprintf("%s,mode=0700,uid=%d,gid=%d", tmpfsOpts, ug.uid, ug.gid),
 			},
+			DNS:       dns,
+			DNSSearch: dnsSearch,
+			Sysctls:   sysctls,
 			Resources: container.Resources{
 				NanoCPUs:   int64(math.Round(limits.CPUs * 1e9)),
 				Memory:     memory,

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,8 +13,10 @@ import (
 	"strings"
 	"testing"
 
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/google/uuid"
 	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/image"
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
 
@@ -64,7 +67,15 @@ func newTestManager(t *testing.T, engine Engine, opts Options) *Manager {
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.hostAddrs = testHostAddrs
 	return m
+}
+
+// testHostAddrs stands in for the host's interfaces: loopback and
+// link-local entries are dropped from the proxy's deny list.
+func testHostAddrs() ([]netip.Addr, error) {
+	return []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("192.0.2.10"),
+		netip.MustParseAddr("fe80::1%eth0"), netip.MustParseAddr("2001:db8::5")}, nil
 }
 
 func TestBuildCreateIsHardened(t *testing.T) {
@@ -191,7 +202,9 @@ func TestBuildCreateRejectsUnsafeSpecs(t *testing.T) {
 
 func TestBuildCreateAllowlistUsesEgressNetwork(t *testing.T) {
 	root := realDir(t)
-	m := newTestManager(t, nopEngine{}, Options{WorktreeRoot: root, Egress: Egress{Network: "munibot-egress", ProxyURL: "http://proxy:3128"}})
+	m := newTestManager(t, nopEngine{}, Options{WorktreeRoot: root, Egress: Egress{
+		Network: "munibot-egress", ProxyURL: "http://proxy:3128", AllowedHosts: []string{"github.com", "*.npmjs.org:443", "api.example.com"},
+	}})
 	spec := ports.SandboxSpec{
 		Owner: testOwner(), Image: testImageRef, WorktreePath: subdir(t, root, "w"),
 		Network: ports.NetworkAllowlist, AllowedHosts: []string{"github.com", "*.npmjs.org:443"},
@@ -200,7 +213,8 @@ func TestBuildCreateAllowlistUsesEgressNetwork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.HostConfig.NetworkMode != "munibot-egress" || got.Config.NetworkDisabled {
+	if n := string(got.HostConfig.NetworkMode); n != got.Config.Labels[LabelEgressNetwork] ||
+		n != "munibot-egress-"+strings.TrimPrefix(got.Name, "munibot-") || got.Config.NetworkDisabled {
 		t.Fatalf("network = %q", got.HostConfig.NetworkMode)
 	}
 	if got.Config.Labels[LabelAllowedHosts] != "github.com,*.npmjs.org:443" || !slices.Contains(got.Config.Env, "HTTPS_PROXY=http://proxy:3128") {
@@ -210,24 +224,9 @@ func TestBuildCreateAllowlistUsesEgressNetwork(t *testing.T) {
 	if _, err := m.buildCreate(spec); !errors.Is(err, domain.ErrInvalid) {
 		t.Fatalf("malformed host err = %v", err)
 	}
-}
-
-func TestCreateSandboxRequiresInternalEgressNetwork(t *testing.T) {
-	root := realDir(t)
-	spec := ports.SandboxSpec{Owner: testOwner(), Image: testImageRef, WorktreePath: subdir(t, root, "w"), Network: ports.NetworkAllowlist}
-	for _, tc := range []struct {
-		name     string
-		internal bool
-		want     error
-	}{{"bridged network", false, domain.ErrFailedPrecondition}, {"internal network", true, nil}} {
-		t.Run(tc.name, func(t *testing.T) {
-			e := &createEngine{internal: tc.internal}
-			m := newTestManager(t, e, Options{WorktreeRoot: root, Egress: Egress{Network: "egress", ProxyURL: "http://proxy:3128"}})
-			_, err := m.CreateSandbox(context.Background(), spec)
-			if !errors.Is(err, tc.want) || (tc.want == nil) != e.created {
-				t.Fatalf("err = %v created = %v", err, e.created)
-			}
-		})
+	spec.AllowedHosts = []string{"evil.com"}
+	if _, err := m.buildCreate(spec); !errors.Is(err, domain.ErrFailedPrecondition) {
+		t.Fatalf("host outside the proxy allowlist err = %v", err)
 	}
 }
 
@@ -269,6 +268,12 @@ func TestNewManagerRejectsUnsafeOptions(t *testing.T) {
 		"host network":          {Egress: Egress{Network: "host", ProxyURL: proxy}},
 		"bridge network":        {Egress: Egress{Network: "bridge", ProxyURL: proxy}},
 		"container network":     {Egress: Egress{Network: "container:abc", ProxyURL: proxy}},
+		"https proxy":           {Egress: Egress{Network: "n", ProxyURL: "https://proxy:3128"}},
+		"proxy without port":    {Egress: Egress{Network: "n", ProxyURL: "http://proxy"}},
+		"proxy IP":              {Egress: Egress{Network: "n", ProxyURL: "http://10.0.0.2:3128"}},
+		"bad allowed host":      {Egress: Egress{Network: "n", ProxyURL: proxy, AllowedHosts: []string{"a,b"}}},
+		"outbound is egress":    {Egress: Egress{Network: "n", ProxyURL: proxy, OutboundNetwork: "n"}},
+		"outbound host":         {Egress: Egress{Network: "n", ProxyURL: proxy, OutboundNetwork: "host"}},
 		"relative cred":         {Credentials: map[string]CredentialHome{"x": {Root: "creds", Target: "/home/worker/.x"}}},
 		"cred overlaps root":    {Credentials: map[string]CredentialHome{"x": {Root: filepath.Join(root, "c"), Target: "/home/worker/.x"}}},
 		"negative default":      {DefaultLimits: ports.SandboxLimits{PIDs: -1}},
@@ -551,6 +556,7 @@ func (e *listEngine) ContainerInspect(context.Context, string, client.ContainerI
 type createEngine struct {
 	Engine
 	internal, managed, created bool
+	proxies                    int
 	started, removed           bool
 	attachErr, inspectErr      error
 	killErr                    error
@@ -561,9 +567,21 @@ func (e *createEngine) NetworkInspect(context.Context, string, client.NetworkIns
 	return client.NetworkInspectResult{Network: network.Inspect{Network: network.Network{Internal: e.internal}}}, nil
 }
 
-func (e *createEngine) ContainerCreate(context.Context, client.ContainerCreateOptions) (client.ContainerCreateResult, error) {
+func (e *createEngine) ContainerCreate(_ context.Context, o client.ContainerCreateOptions) (client.ContainerCreateResult, error) {
+	if o.Config.Labels[LabelEgressProxy] != "" {
+		e.proxies++
+		return client.ContainerCreateResult{ID: "proxy"}, nil
+	}
 	e.created = true
 	return client.ContainerCreateResult{ID: "sb"}, nil
+}
+
+func (e *createEngine) NetworkConnect(context.Context, string, client.NetworkConnectOptions) (client.NetworkConnectResult, error) {
+	return client.NetworkConnectResult{}, nil
+}
+
+func (e *createEngine) ImageInspect(context.Context, string, ...client.ImageInspectOption) (client.ImageInspectResult, error) {
+	return client.ImageInspectResult{InspectResponse: image.InspectResponse{ID: "sha256:proxy"}}, nil
 }
 
 func (e *createEngine) ContainerStart(context.Context, string, client.ContainerStartOptions) (client.ContainerStartResult, error) {
@@ -576,7 +594,10 @@ func (e *createEngine) ContainerRemove(context.Context, string, client.Container
 	return client.ContainerRemoveResult{}, nil
 }
 
-func (e *createEngine) ContainerInspect(context.Context, string, client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
+func (e *createEngine) ContainerInspect(_ context.Context, id string, _ client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
+	if strings.HasSuffix(id, "-egress-proxy") {
+		return client.ContainerInspectResult{}, cerrdefs.ErrNotFound
+	}
 	labels := map[string]string{LabelManaged: "true", LabelInstance: "default"}
 	return client.ContainerInspectResult{Container: container.InspectResponse{
 		Config: &container.Config{Labels: labels},

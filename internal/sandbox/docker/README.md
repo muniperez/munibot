@@ -45,14 +45,51 @@ exec with stdio attached (no shell, no TTY). Build the engine with
   environment because host ownership differs from the sandbox uid.
 - Network `none` by default. `allowlist` fails closed unless both
   `Options.Egress.Network` and `Options.Egress.ProxyURL` are configured.
-  The network must be operator-created with `docker network create
-  --internal` (verified on every allowlist create; `host`, `bridge`,
-  `container:*` and similar modes are rejected), and `HTTP(S)_PROXY` points
-  at `ProxyURL`. **The host allowlist is not enforced by this package or
-  MuniBot yet.** `AllowedHosts` is only recorded as the
-  `io.munibot.allowed-hosts` label. Docker cannot filter by host name, and
-  MuniBot does not run, configure, or check the proxy. Restricting egress to
-  the allowed hosts requires the operator to run and configure that proxy.
+  Each allowlist sandbox gets its own network, `<Egress.Network>-<suffix>`
+  (named by the `io.munibot.egress-network` label), created `--internal`
+  with IPv6 off and `com.docker.network.bridge.inhibit_ipv4` (no host-side
+  bridge address), shared only with the proxy and removed by
+  `RemoveSandbox`. So a sandbox has no route out and reaches neither other
+  sandboxes nor the host. The sandbox gets DNS server `127.0.0.1` (Docker's
+  embedded resolver still answers the proxy alias; every other name fails)
+  and IPv6 disabled by sysctl. `HTTP(S)_PROXY` points at `ProxyURL`, which
+  must be `http://<name>:<port>`. Egress networks with no sandbox that are
+  older than five minutes are pruned on the next allowlist create.
+- The manager runs the egress proxy itself (`prepareEgressNetwork`, before
+  each allowlist sandbox): one container per instance,
+  `munibot-<instance>-egress-proxy`, from `Options.Egress.ProxyImage`
+  (default `munibot-egress-proxy:local`, built from `deploy/egress-proxy`;
+  never pulled). It is created on `Options.Egress.OutboundNetwork` (default
+  `bridge`) and joined to each sandbox network under the `ProxyURL` host
+  name as an alias. Before the sandbox starts, the manager verifies the
+  network and the proxy's attachments, then runs a short-lived probe
+  container on the sandbox network that must resolve the alias and connect.
+  The proxy runs as `65534:65534` with a read-only root, all capabilities
+  dropped, and memory/PID/CPU limits. It is labeled `io.munibot.egress-proxy`
+  (not `io.munibot.managed`), so reconciliation never lists or removes it,
+  and `io.munibot.egress-config` records a hash of its image ID and
+  configuration: a missing, stopped, or outdated proxy is replaced. On
+  every allowlist create, the proxy (new or reused) is reattached to any
+  existing sandbox network it is missing from; attachment is retried, and
+  the new sandbox fails closed if its own attachment can't be verified. A container
+  with that name that lacks this instance's label is never touched
+  (`ErrFailedPrecondition`). `CheckEgress` reports a missing image or
+  outbound network at startup.
+- The proxy (`internal/sandbox/egress`) permits CONNECT and plain HTTP
+  (via `elazarl/goproxy`) only to `Options.Egress.AllowedHosts` (`host`,
+  `*.domain`, optionally `:port`; no port means 443 only) and refuses IP
+  literals unless listed. A CONNECT tunnel must begin with a TLS
+  ClientHello whose SNI equals the CONNECT host (none for a listed IP).
+  Each dial resolves once and connects to the vetted address, refusing
+  loopback, link-local (incl. metadata), multicast, unspecified, the
+  outbound network's gateways and the host's interface addresses
+  (`--deny`, from `net.InterfaceAddrs` when the proxy is (re)created;
+  `NewManager` therefore refuses a remote Engine when egress is set), and private, CGNAT/tailnet, or
+  other non-public addresses. Each denial is logged with the client
+  address, destination host:port, and SNI only. A sandbox's `AllowedHosts`
+  (recorded as the `io.munibot.allowed-hosts` label) must be a subset of
+  the proxy allowlist, or creation fails with `ErrFailedPrecondition`. An
+  empty allowlist denies all egress.
 - `io.munibot.*` labels (instance, workspace, job, subtask, run) used by
   `ListSandboxes` for orphan reconciliation. Lifecycle calls refuse
   containers that lack this instance's labels.

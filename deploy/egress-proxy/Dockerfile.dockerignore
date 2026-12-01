@@ -1,0 +1,6 @@
+*
+!go.mod
+!go.sum
+!internal/sandbox/egress
+!deploy/egress-proxy
+**/*_test.go
