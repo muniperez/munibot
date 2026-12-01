@@ -97,9 +97,13 @@ func (s *session) run(text string) {
 		SessionId: s.native, Prompt: []acpsdk.ContentBlock{acpsdk.TextBlock(text)},
 	})
 	close(s.turnDone)
+	// A delivery failure recorded before cancellation is the real outcome.
 	// The process is bound to the caller's context, so caller cancellation can
-	// kill it before watch records the stop; later symptoms such as an
-	// undeliverable reply must not outrank the cancellation.
+	// kill it before watch records the stop; later symptoms must not outrank
+	// the cancellation (the writer ignores failures after the context ends).
+	if s.conn.stdin.failed.Load() {
+		s.fail(workers.ErrSessionFailed, "a reply to the agent could not be delivered")
+	}
 	if s.parent.Err() != nil {
 		s.fail(workers.ErrCancelled, "session context ended")
 	}
