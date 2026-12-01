@@ -1,0 +1,15 @@
+{{define "title"}}Chat{{end}}
+{{define "content"}}
+<h1>Chat</h1>
+<section id="chat-log" aria-live="polite">
+{{range .Data.Turns}}{{if .FromUser}}<div class="chat-msg chat-user"><strong>You</strong><p>{{.Text}}</p></div>{{else}}<div class="chat-msg chat-bot"><strong>MuniBot</strong><p>{{.Text}}</p></div>{{end}}
+{{end}}
+</section>
+<form id="chat-form" hx-post="/chat/messages" hx-target="this" hx-swap="outerHTML">
+<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+<label for="chat-text">Message</label>
+<textarea id="chat-text" name="text" rows="3" maxlength="8192" required></textarea>
+<button type="submit">Send</button>
+</form>
+<script src="/static/chat/sse.js" defer></script>
+{{end}}
