@@ -392,6 +392,8 @@ func TestTamperedDotGitFailsClosed(t *testing.T) {
 				t.Fatal(err)
 			}
 			tamper(t, wt.Path, evil)
+			var calls [][]string
+			f.m.onGit = func(dir string, args []string) { calls = append(calls, args) }
 
 			if _, err := f.m.PreserveChanges(ctx, wt.Path); !errors.Is(err, domain.ErrPermissionDenied) {
 				t.Fatalf("PreserveChanges err = %v, want permission denied", err)
@@ -401,6 +403,9 @@ func TestTamperedDotGitFailsClosed(t *testing.T) {
 			}
 			if _, err := os.Stat(marker); err == nil {
 				t.Fatal("alternate gitdir code executed")
+			}
+			if len(calls) != 0 {
+				t.Fatalf("git invoked despite tampering: %v", calls)
 			}
 			ev := filepath.Join(f.m.cfg.Root, "evidence")
 			if ents, _ := os.ReadDir(ev); len(ents) != 1 {
@@ -428,5 +433,58 @@ func writeFile(t *testing.T, p, s string) {
 	t.Helper()
 	if err := os.WriteFile(p, []byte(s), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestHostGitUsesOnlyTrustedPaths(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	sha, err := f.m.FetchBase(ctx, f.repo, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt, err := f.m.CreateWorktree(ctx, spec(f, sha))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(wt.Path, "x.txt"), "x\n")
+	rec, err := f.m.recordForPath(wt.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls [][]string
+	f.m.onGit = func(dir string, args []string) {
+		if dir == wt.Path {
+			calls = append(calls, args)
+		}
+	}
+	if _, err := f.m.PreserveChanges(ctx, wt.Path); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) == 0 {
+		t.Fatal("expected worktree git calls")
+	}
+	for _, args := range calls {
+		if args[0] != "--git-dir="+f.m.adminDir(rec) || args[1] != "--work-tree="+wt.Path {
+			t.Fatalf("untrusted git invocation: %v", args)
+		}
+	}
+}
+
+func TestDotGitTrailingGarbageIsRefused(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	sha, _ := f.m.FetchBase(ctx, f.repo, "main")
+	wt, err := f.m.CreateWorktree(ctx, spec(f, sha))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := f.m.recordForPath(wt.Path)
+	writeFile(t, filepath.Join(wt.Path, ".git"), "gitdir: "+f.m.adminDir(rec)+"\n"+strings.Repeat("x", 8192))
+	if _, err := f.m.PreserveChanges(ctx, wt.Path); !errors.Is(err, domain.ErrPermissionDenied) {
+		t.Fatalf("err = %v, want permission denied", err)
+	}
+	if _, err := f.m.CreateWorktree(ctx, spec(f, sha)); !errors.Is(err, domain.ErrPermissionDenied) {
+		t.Fatalf("tainted create err = %v", err)
 	}
 }

@@ -55,6 +55,8 @@ type Manager struct {
 	log   *slog.Logger
 	mu    sync.Mutex
 	locks map[int64]*sync.Mutex
+	// onGit, when set (tests), observes every git invocation before it runs.
+	onGit func(dir string, args []string)
 }
 
 var _ ports.WorktreeManager = (*Manager)(nil)
@@ -285,6 +287,9 @@ func (m *Manager) PreserveChanges(ctx context.Context, path string) (string, err
 	l := m.repoLock(rec.Repository)
 	l.Lock()
 	defer l.Unlock()
+	if rec, err = m.readRecord(rec.ID); err != nil {
+		return "", err
+	}
 
 	snap, err := m.snapshot(ctx, rec)
 	if err != nil {
@@ -320,30 +325,34 @@ func (m *Manager) RemoveWorktree(ctx context.Context, path string, force bool) e
 	l := m.repoLock(rec.Repository)
 	l.Lock()
 	defer l.Unlock()
+	if rec, err = m.readRecord(rec.ID); err != nil {
+		return err
+	}
 
 	mirror := m.mirrorPath(rec.Repository)
-	if _, serr := os.Lstat(rec.Worktree.Path); serr == nil && !force {
-		snap, err := m.snapshot(ctx, rec)
-		if err != nil {
-			return err
-		}
-		if !snap.empty() && snap.hash() != rec.PreservedAs {
-			return domain.Permanent(domain.KindFailedPrecondition, "unpreserved_changes",
-				"worktree has unpreserved changes", nil)
-		}
-	}
-	if _, err := os.Lstat(rec.Worktree.Path); err == nil {
-		if rec.Tainted || m.checkDotGit(rec) != "" {
-			// Never let git follow the tampered pointer; delete the checkout
-			// directly and let prune drop the admin dir.
-			if err := os.RemoveAll(rec.Worktree.Path); err != nil {
-				return fmt.Errorf("remove tainted worktree: %w", err)
+	if _, serr := os.Lstat(rec.Worktree.Path); serr == nil {
+		// Verify (and record any taint) before touching the checkout.
+		verr := m.verifyDotGit(rec)
+		if !force {
+			if verr != nil {
+				return verr
 			}
-		} else if _, err := m.git(ctx, mirror, nil, "worktree", "remove", "--force", rec.Worktree.Path); err != nil {
+			snap, err := m.snapshot(ctx, rec)
+			if err != nil {
+				return err
+			}
+			if !snap.empty() && snap.hash() != rec.PreservedAs {
+				return domain.Permanent(domain.KindFailedPrecondition, "unpreserved_changes",
+					"worktree has unpreserved changes", nil)
+			}
+		}
+		// Never ask git to remove the checkout: it rereads the mutable
+		// <wt>/.git. RemoveAll does not follow symlinks.
+		if err := os.RemoveAll(rec.Worktree.Path); err != nil {
 			return fmt.Errorf("remove worktree: %w", err)
 		}
 	}
-	_, _ = m.git(ctx, mirror, nil, "worktree", "prune")
+	_, _ = m.git(ctx, mirror, nil, "--git-dir="+mirror, "worktree", "prune")
 	if err := os.Remove(m.recordPath(rec.ID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove worktree record: %w", err)
 	}
@@ -370,7 +379,7 @@ func (m *Manager) ListWorktrees(ctx context.Context) ([]ports.Worktree, error) {
 		if err != nil {
 			return nil, err
 		}
-		wt, err := m.toWorktree(ctx, rec)
+		wt, err := m.worktreeInfo(ctx, rec)
 		if err != nil {
 			return nil, err
 		}
@@ -510,12 +519,11 @@ func (m *Manager) snapshot(ctx context.Context, rec record) (snapshot, error) {
 // discardCheckout removes an attributed checkout that never became usable.
 func (m *Manager) discardCheckout(ctx context.Context, mirror, path string) error {
 	if _, err := os.Lstat(path); err == nil {
-		_, _ = m.git(ctx, mirror, nil, "worktree", "remove", "--force", path)
 		if err := os.RemoveAll(path); err != nil {
 			return fmt.Errorf("discard incomplete worktree: %w", err)
 		}
 	}
-	_, _ = m.git(ctx, mirror, nil, "worktree", "prune")
+	_, _ = m.git(ctx, mirror, nil, "--git-dir="+mirror, "worktree", "prune")
 	return nil
 }
 
@@ -547,7 +555,16 @@ func parseOptionalID[T domain.AnyID](s string) (T, error) {
 	return domain.ParseID[T](s)
 }
 
+// toWorktree returns a usable checkout, so it verifies the .git pointer first.
 func (m *Manager) toWorktree(ctx context.Context, rec record) (ports.Worktree, error) {
+	if err := m.verifyDotGit(rec); err != nil {
+		return ports.Worktree{}, err
+	}
+	return m.worktreeInfo(ctx, rec)
+}
+
+// worktreeInfo describes a worktree from host-owned state only.
+func (m *Manager) worktreeInfo(ctx context.Context, rec record) (ports.Worktree, error) {
 	owner := ports.ResourceOwner{}
 	var err error
 	if owner.WorkspaceID, err = parseOptionalID[domain.WorkspaceID](rec.Worktree.WorkspaceID); err != nil {
@@ -693,6 +710,9 @@ func (m *Manager) git(ctx context.Context, dir string, env []string, args ...str
 	if m.cfg.AllowLocalRemotes {
 		hardening = append(hardening, "-c", "protocol.file.allow=always")
 	}
+	if m.onGit != nil {
+		m.onGit(dir, args)
+	}
 	cmd := exec.CommandContext(ctx, m.cfg.GitPath, append(hardening, args...)...)
 	cmd.Dir = dir
 	cmd.Env = m.gitEnv()
@@ -725,18 +745,21 @@ func (m *Manager) gitWT(ctx context.Context, rec record, env []string, args ...s
 	return m.git(ctx, rec.Worktree.Path, env, full...)
 }
 
-// verifyDotGit fails closed unless <wt>/.git is a regular file naming exactly
-// the expected admin dir. On failure it marks the worktree tainted and saves
-// evidence under Root/evidence/<id>.
+// verifyDotGit fails closed unless <wt>/.git is a regular file whose bytes
+// are exactly the canonical pointer to the expected admin dir. On failure it
+// persists the taint and saves evidence under Root/evidence/<id>.
 func (m *Manager) verifyDotGit(rec record) error {
 	if rec.Tainted {
 		return taintedErr()
 	}
-	reason := m.checkDotGit(rec)
-	if reason == "" {
+	data, reason := m.readDotGit(rec)
+	if reason == "" && m.canonicalDotGit(rec, data) {
 		return nil
 	}
-	m.recordTaint(rec, reason)
+	if reason == "" {
+		reason = ".git content does not match expected gitdir"
+	}
+	m.recordTaint(rec, reason, data)
 	return taintedErr()
 }
 
@@ -745,53 +768,56 @@ func taintedErr() error {
 		"worktree .git pointer was tampered with; host git operations refused", nil)
 }
 
-func (m *Manager) checkDotGit(rec record) string {
-	dotGit := filepath.Join(rec.Worktree.Path, ".git")
-	info, err := os.Lstat(dotGit)
-	if err != nil {
-		return "cannot stat .git: " + err.Error()
+func (m *Manager) canonicalDotGit(rec record, data []byte) bool {
+	admin := m.adminDir(rec)
+	if string(data) == "gitdir: "+admin+"\n" {
+		return true
 	}
-	if !info.Mode().IsRegular() {
-		return fmt.Sprintf(".git is not a regular file (mode %s)", info.Mode())
+	// Git records the symlink-resolved path (e.g. /private/var on macOS).
+	if real, err := filepath.EvalSymlinks(admin); err == nil {
+		return string(data) == "gitdir: "+real+"\n"
 	}
-	f, err := os.OpenFile(dotGit, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return "cannot open .git: " + err.Error()
-	}
-	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, 4096))
-	if err != nil {
-		return "cannot read .git: " + err.Error()
-	}
-	want := "gitdir: " + m.adminDir(rec)
-	got := strings.TrimRight(string(b), "\r\n")
-	if got == want {
-		return ""
-	}
-	// Git may record the symlink-resolved path (e.g. /private/var on macOS).
-	if p, ok := strings.CutPrefix(got, "gitdir: "); ok && filepath.IsAbs(p) {
-		g, gerr := filepath.EvalSymlinks(p)
-		w, werr := filepath.EvalSymlinks(m.adminDir(rec))
-		if gerr == nil && werr == nil && g == w {
-			return ""
-		}
-	}
-	return ".git content does not match expected gitdir"
+	return false
 }
 
-func (m *Manager) recordTaint(rec record, reason string) {
+// readDotGit opens .git exactly once without following a final symlink or
+// blocking on a FIFO, checks the opened file is regular, and reads it in full
+// (bounded). A non-empty reason means the pointer is not acceptable; data then
+// holds whatever was read from the same descriptor.
+func (m *Manager) readDotGit(rec record) (data []byte, reason string) {
+	f, err := os.OpenFile(filepath.Join(rec.Worktree.Path, ".git"), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, "cannot open .git: " + err.Error()
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, "cannot stat .git: " + err.Error()
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Sprintf(".git is not a regular file (mode %s)", info.Mode())
+	}
+	data, err = io.ReadAll(io.LimitReader(f, maxDotGit+1))
+	if err != nil {
+		return data, "cannot read .git: " + err.Error()
+	}
+	if len(data) > maxDotGit {
+		return data[:maxDotGit], ".git is too large"
+	}
+	return data, ""
+}
+
+const maxDotGit = 4096
+
+func (m *Manager) recordTaint(rec record, reason string, content []byte) {
 	dir := filepath.Join(m.cfg.Root, "evidence", rec.ID)
 	if err := os.MkdirAll(dir, 0o750); err == nil {
 		ev := map[string]string{"reason": reason, "expected_gitdir": m.adminDir(rec)}
-		dotGit := filepath.Join(rec.Worktree.Path, ".git")
-		if t, err := os.Readlink(dotGit); err == nil {
+		if t, err := os.Readlink(filepath.Join(rec.Worktree.Path, ".git")); err == nil {
 			ev["symlink_target"] = t
-		} else if info, err := os.Lstat(dotGit); err == nil && info.Mode().IsRegular() {
-			if f, err := os.Open(dotGit); err == nil {
-				b, _ := io.ReadAll(io.LimitReader(f, 4096))
-				f.Close()
-				ev["content"] = string(b)
-			}
+		}
+		if content != nil {
+			ev["content"] = string(content)
 		}
 		if b, err := json.MarshalIndent(ev, "", "  "); err == nil {
 			_ = os.WriteFile(filepath.Join(dir, "dotgit.json"), b, 0o600)
