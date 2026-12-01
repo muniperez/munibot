@@ -488,3 +488,66 @@ func TestDotGitTrailingGarbageIsRefused(t *testing.T) {
 		t.Fatalf("tainted create err = %v", err)
 	}
 }
+
+func TestForceRemoveFreshlyTamperedCheckout(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	sha, _ := f.m.FetchBase(ctx, f.repo, "main")
+	wt, err := f.m.CreateWorktree(ctx, spec(f, sha))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := f.m.recordForPath(wt.Path)
+	evil := t.TempDir()
+	writeFile(t, filepath.Join(wt.Path, ".git"), "gitdir: "+evil+"\n")
+	mirror := f.m.mirrorPath(f.repo)
+	var calls [][]string
+	f.m.onGit = func(dir string, args []string) { calls = append(calls, append([]string{dir}, args...)) }
+
+	if err := f.m.RemoveWorktree(ctx, wt.Path, true); err != nil {
+		t.Fatalf("forced remove: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(f.m.cfg.Root, "evidence", rec.ID, "dotgit.json")); err != nil {
+		t.Fatalf("evidence not saved: %v", err)
+	}
+	if _, err := os.Lstat(wt.Path); !os.IsNotExist(err) {
+		t.Fatalf("checkout remains: %v", err)
+	}
+	if _, err := os.Lstat(f.m.adminDir(rec)); !os.IsNotExist(err) {
+		t.Fatalf("admin dir remains: %v", err)
+	}
+	if len(calls) == 0 {
+		t.Fatal("expected a mirror-side prune")
+	}
+	for _, c := range calls {
+		if c[0] != mirror || c[1] != "--git-dir="+mirror {
+			t.Fatalf("git ran outside the mirror: %v", c)
+		}
+	}
+	if _, err := f.m.readRecord(rec.ID); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("record should be gone: %v", err)
+	}
+}
+
+func TestRemoveKeepsRecordAndCheckoutWhenEvidenceFails(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	sha, _ := f.m.FetchBase(ctx, f.repo, "main")
+	wt, err := f.m.CreateWorktree(ctx, spec(f, sha))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := f.m.recordForPath(wt.Path)
+	writeFile(t, filepath.Join(wt.Path, ".git"), "gitdir: /elsewhere\n")
+	// A file where the evidence directory must go makes saving fail.
+	writeFile(t, filepath.Join(f.m.cfg.Root, "evidence"), "block")
+	if err := f.m.RemoveWorktree(ctx, wt.Path, true); err == nil || isTaintErr(err) {
+		t.Fatalf("err = %v, want evidence failure", err)
+	}
+	if _, err := os.Lstat(filepath.Join(wt.Path, ".git")); err != nil {
+		t.Fatalf("checkout deleted despite missing evidence: %v", err)
+	}
+	if _, err := f.m.readRecord(rec.ID); err != nil {
+		t.Fatalf("record lost: %v", err)
+	}
+}

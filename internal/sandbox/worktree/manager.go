@@ -333,6 +333,10 @@ func (m *Manager) RemoveWorktree(ctx context.Context, path string, force bool) e
 	if _, serr := os.Lstat(rec.Worktree.Path); serr == nil {
 		// Verify (and record any taint) before touching the checkout.
 		verr := m.verifyDotGit(rec)
+		if verr != nil && !isTaintErr(verr) {
+			// Evidence could not be saved: keep the checkout for retry.
+			return verr
+		}
 		if !force {
 			if verr != nil {
 				return verr
@@ -352,11 +356,38 @@ func (m *Manager) RemoveWorktree(ctx context.Context, path string, force bool) e
 			return fmt.Errorf("remove worktree: %w", err)
 		}
 	}
-	_, _ = m.git(ctx, mirror, nil, "--git-dir="+mirror, "worktree", "prune")
+	if err := m.removeAdminDir(rec); err != nil {
+		return err
+	}
+	if _, err := m.git(ctx, mirror, nil, "--git-dir="+mirror, "worktree", "prune"); err != nil {
+		return fmt.Errorf("prune worktrees: %w", err)
+	}
 	if err := os.Remove(m.recordPath(rec.ID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove worktree record: %w", err)
 	}
 	m.log.Info("worktree removed", "path", rec.Worktree.Path, "forced", force)
+	return nil
+}
+
+// removeAdminDir deletes the host-owned <mirror>/worktrees/<id> admin dir,
+// refusing to act if it or its parent is a symlink.
+func (m *Manager) removeAdminDir(rec record) error {
+	admin := m.adminDir(rec)
+	for _, p := range []string{filepath.Dir(admin), admin} {
+		info, err := os.Lstat(p)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("inspect worktree admin dir: %w", err)
+		}
+		if !info.IsDir() {
+			return domain.Permanent(domain.KindFailedPrecondition, "admin_dir_invalid", "worktree admin path is not a directory", nil)
+		}
+	}
+	if err := os.RemoveAll(admin); err != nil {
+		return fmt.Errorf("remove worktree admin dir: %w", err)
+	}
 	return nil
 }
 
@@ -759,8 +790,15 @@ func (m *Manager) verifyDotGit(rec record) error {
 	if reason == "" {
 		reason = ".git content does not match expected gitdir"
 	}
-	m.recordTaint(rec, reason, data)
+	if err := m.recordTaint(rec, reason, data); err != nil {
+		return err
+	}
 	return taintedErr()
+}
+
+func isTaintErr(err error) bool {
+	var de *domain.Error
+	return errors.As(err, &de) && de.Code == "worktree_tainted"
 }
 
 func taintedErr() error {
@@ -809,25 +847,31 @@ func (m *Manager) readDotGit(rec record) (data []byte, reason string) {
 
 const maxDotGit = 4096
 
-func (m *Manager) recordTaint(rec record, reason string, content []byte) {
+func (m *Manager) recordTaint(rec record, reason string, content []byte) error {
 	dir := filepath.Join(m.cfg.Root, "evidence", rec.ID)
-	if err := os.MkdirAll(dir, 0o750); err == nil {
-		ev := map[string]string{"reason": reason, "expected_gitdir": m.adminDir(rec)}
-		if t, err := os.Readlink(filepath.Join(rec.Worktree.Path, ".git")); err == nil {
-			ev["symlink_target"] = t
-		}
-		if content != nil {
-			ev["content"] = string(content)
-		}
-		if b, err := json.MarshalIndent(ev, "", "  "); err == nil {
-			_ = os.WriteFile(filepath.Join(dir, "dotgit.json"), b, 0o600)
-		}
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return fmt.Errorf("save tamper evidence: %w", err)
+	}
+	ev := map[string]string{"reason": reason, "expected_gitdir": m.adminDir(rec)}
+	if t, err := os.Readlink(filepath.Join(rec.Worktree.Path, ".git")); err == nil {
+		ev["symlink_target"] = t
+	}
+	if content != nil {
+		ev["content"] = string(content)
+	}
+	b, err := json.MarshalIndent(ev, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode tamper evidence: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "dotgit.json"), b, 0o600); err != nil {
+		return fmt.Errorf("save tamper evidence: %w", err)
 	}
 	rec.Tainted = true
 	if err := m.writeRecord(rec); err != nil {
-		m.log.Error("persist worktree taint", "id", rec.ID, "err", err)
+		return fmt.Errorf("record worktree taint: %w", err)
 	}
 	m.log.Warn("worktree tainted", "id", rec.ID, "reason", reason)
+	return nil
 }
 
 // redactErr strips token material from a git error.
