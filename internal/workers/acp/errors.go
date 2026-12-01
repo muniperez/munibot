@@ -29,16 +29,21 @@ func retryable(kind workers.ErrorKind) bool {
 }
 
 func (w *Worker) failure(kind workers.ErrorKind, diagnostic string, cause error) *workers.Error {
-	if kind == workers.ErrAuthenticationRequired || kind == workers.ErrAuthenticationRejected {
-		w.cfg.AuthCache.Invalidate()
-	}
+	w.invalidateOnAuth(kind)
 	return &workers.Error{
 		Kind: kind, Provider: w.cfg.Provider, Transport: workers.ACP,
 		Retryable: retryable(kind), Diagnostic: diagnostic, Cause: cause,
 	}
 }
 
+func (w *Worker) invalidateOnAuth(kind workers.ErrorKind) {
+	if kind == workers.ErrAuthenticationRequired || kind == workers.ErrAuthenticationRejected {
+		w.cfg.AuthCache.Invalidate(w.cfg.AuthAccount)
+	}
+}
+
 func (w *Worker) retag(e *workers.Error) *workers.Error {
+	w.invalidateOnAuth(e.Kind)
 	copy := *e
 	copy.Provider, copy.Transport = w.cfg.Provider, workers.ACP
 	return &copy

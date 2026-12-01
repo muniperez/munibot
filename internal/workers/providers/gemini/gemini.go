@@ -93,6 +93,12 @@ type Config struct {
 	// account and CLI version. Zero uses acp.DefaultAuthCacheTTL; negative
 	// disables caching. An authentication error from a session invalidates it.
 	AuthCacheTTL time.Duration
+	// AuthCache, when set, is shared with other bindings of the same account
+	// (for example the daemon's routing probe and each sandbox); AuthScope
+	// must then identify provider and account home so keys match. Without
+	// one, the worker keeps a private cache.
+	AuthCache *acp.AuthCache
+	AuthScope string
 	// Now is a clock for tests.
 	Now func() time.Time
 }
@@ -138,7 +144,11 @@ func New(cfg Config) (*acp.Worker, error) {
 	if cfg.StartupTimeout > 0 && probeTimeout > cfg.StartupTimeout {
 		probeTimeout = cfg.StartupTimeout
 	}
-	cache := acp.NewAuthCache(cfg.AuthCacheTTL, cfg.Now)
+	cache := cfg.AuthCache
+	if cache == nil {
+		cache = acp.NewAuthCache(cfg.AuthCacheTTL, cfg.Now)
+	}
+	account := acp.AuthAccount(cfg.AuthScope, cfg.CredentialRef)
 	isolated := homeLauncher{next: launcher, executable: cfg.Executable, home: cfg.ProviderHome}
 	if cfg.AuthCheck == nil && cfg.VerifyWithPrompt {
 		cfg.AuthCheck = func(ctx context.Context, _ workers.CredentialRef) (workers.Support, error) {
@@ -155,8 +165,9 @@ func New(cfg Config) (*acp.Worker, error) {
 		ProbeDir:      cfg.ProbeDir,
 		Launcher:      isolated,
 		Verification:  cfg.Verification,
-		Probe:         probe(cfg, cache),
+		Probe:         probe(cfg, cache, account),
 		AuthCache:     cache,
+		AuthAccount:   account,
 		SessionIDKey:  cfg.SessionIDKey,
 		Models:        cfg.Models,
 		Features: map[workers.Feature]workers.Support{
@@ -231,13 +242,14 @@ func classifyError(e *acpsdk.RequestError) (workers.ErrorKind, bool) {
 // probe reports the CLI version from the ACP initialize response and the
 // account state from AuthCheck. It never reports the version as verified; the
 // ACP adapter compares it with Verification.
-func probe(cfg Config, cache *acp.AuthCache) acp.Probe {
+func probe(cfg Config, cache *acp.AuthCache, account workers.CredentialRef) acp.Probe {
 	return func(ctx context.Context, in acp.ProbeInput) (acp.ProbeResult, error) {
 		auth := workers.Unknown
 		version := in.Initialize.AgentVersion
-		if cache.Fresh(in.CredentialRef, version) {
+		if cache.Fresh(account, version) {
 			auth = workers.Supported
 		} else if cfg.AuthCheck != nil {
+			gen := cache.Begin(account)
 			s, err := cfg.AuthCheck(ctx, in.CredentialRef)
 			if err != nil {
 				return acp.ProbeResult{}, &workers.Error{
@@ -247,7 +259,7 @@ func probe(cfg Config, cache *acp.AuthCache) acp.Probe {
 			}
 			auth = s
 			if s == workers.Supported {
-				cache.Remember(in.CredentialRef, version)
+				cache.Remember(account, version, gen)
 			}
 		}
 		return acp.ProbeResult{

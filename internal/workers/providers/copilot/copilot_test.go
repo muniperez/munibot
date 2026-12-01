@@ -221,7 +221,9 @@ func TestPromptVerifierUsesIsolatedCopilotAccount(t *testing.T) {
 		authenticated bool
 	}{
 		{"signed in", `echo 'MUNIBOT_AUTH_OK'`, true},
-		{"tolerant reply", `printf ' "munibot_auth_ok."\n\n'`, true},
+		{"tolerant reply", "printf ' \"MUNIBOT_AUTH_OK\".\\n\\n'", true},
+		{"symbol before token is not a match", `echo '🚫 MUNIBOT_AUTH_OK'`, false},
+		{"lowercase is not a match", `echo munibot_auth_ok`, false},
 		{"signed out", `echo 'Run copilot login'`, false},
 		{"failed command cannot authenticate", `echo 'MUNIBOT_AUTH_OK'; exit 1`, false},
 	} {
@@ -249,7 +251,7 @@ if [ "$1" = version ]; then echo 'GitHub Copilot CLI 1.0.117'; exit; fi
 				if err != nil || res.Authentication != workers.Supported || res.CredentialRef != testRef {
 					t.Fatalf("verification = %+v, %v", res, err)
 				}
-			} else if tt.name == "signed out" {
+			} else if tt.reply != "" && tt.name != "failed command cannot authenticate" {
 				if err != nil || res.Authentication != workers.Unknown {
 					t.Fatalf("mismatch must be unknown, not rejected: %+v, %v", res, err)
 				}
@@ -299,7 +301,7 @@ echo MUNIBOT_AUTH_OK
 	if prompts() != 2 {
 		t.Fatalf("live prompts after TTL = %d, want 2", prompts())
 	}
-	cfg.AuthCache.Invalidate()
+	cfg.AuthCache.Invalidate(cfg.AuthAccount)
 	probe()
 	if prompts() != 3 {
 		t.Fatalf("live prompts after invalidation = %d, want 3", prompts())

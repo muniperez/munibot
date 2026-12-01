@@ -16,7 +16,6 @@ import (
 	"regexp"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/muniperez/munibot/internal/workers"
 	"github.com/muniperez/munibot/internal/workers/acp"
@@ -79,6 +78,12 @@ type Config struct {
 	// account and CLI version. Zero uses acp.DefaultAuthCacheTTL; negative
 	// disables caching. An authentication error from a session invalidates it.
 	AuthCacheTTL time.Duration
+	// AuthCache, when set, is shared with other bindings of the same account
+	// (for example the daemon's routing probe and each sandbox); AuthScope
+	// must then identify provider and account home so keys match. Without
+	// one, the worker keeps a private cache.
+	AuthCache *acp.AuthCache
+	AuthScope string
 	// Now is a clock for tests.
 	Now func() time.Time
 }
@@ -139,8 +144,12 @@ func ACPConfig(cfg Config) (acp.Config, error) {
 	}
 	launcher := &isolatedLauncher{inner: inner, home: filepath.Clean(cfg.Home), passToken: cfg.PassToken}
 	env := launcher.allowlist(nil)
-	cache := acp.NewAuthCache(cfg.AuthCacheTTL, cfg.Now)
-	p := &prober{cfg: cfg, launcher: launcher, env: env, cache: cache}
+	cache := cfg.AuthCache
+	if cache == nil {
+		cache = acp.NewAuthCache(cfg.AuthCacheTTL, cfg.Now)
+	}
+	account := acp.AuthAccount(cfg.AuthScope, cfg.CredentialRef)
+	p := &prober{cfg: cfg, launcher: launcher, env: env, cache: cache, account: account}
 	return acp.Config{
 		Provider:      workers.ProviderCopilot,
 		CredentialRef: cfg.CredentialRef,
@@ -157,6 +166,7 @@ func ACPConfig(cfg Config) (acp.Config, error) {
 		},
 		Probe:        p.probe,
 		AuthCache:    cache,
+		AuthAccount:  account,
 		SessionIDKey: cfg.SessionIDKey,
 		Models:       cfg.Models,
 		ControlLimits: "Tool permission requests are mediated over ACP session/request_permission. " +
@@ -197,6 +207,7 @@ type prober struct {
 	launcher workers.Launcher
 	env      []string
 	cache    *acp.AuthCache
+	account  workers.CredentialRef
 }
 
 var versionPattern = regexp.MustCompile(`^GitHub Copilot CLI (\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b`)
@@ -207,10 +218,11 @@ func (p *prober) probe(ctx context.Context, in acp.ProbeInput) (acp.ProbeResult,
 		return acp.ProbeResult{}, err
 	}
 	res := acp.ProbeResult{CLIVersion: version, Authentication: workers.Unknown}
-	if p.cache.Fresh(in.CredentialRef, version) {
+	if p.cache.Fresh(p.account, version) {
 		res.Authentication, res.CredentialRef = workers.Supported, in.CredentialRef
 		return res, nil
 	}
+	gen := p.cache.Begin(p.account)
 	var ok bool
 	switch {
 	case p.cfg.VerifyAccount != nil:
@@ -236,7 +248,7 @@ func (p *prober) probe(ctx context.Context, in acp.ProbeInput) (acp.ProbeResult,
 			Transport: workers.ACP, Diagnostic: "Copilot is not signed in for the configured account",
 		}
 	}
-	p.cache.Remember(in.CredentialRef, version)
+	p.cache.Remember(p.account, version, gen)
 	res.Authentication = workers.Supported
 	res.CredentialRef = in.CredentialRef
 	return res, nil
@@ -265,11 +277,14 @@ func (p *prober) verifyPrompt(ctx context.Context) (bool, error) {
 
 const authReply = "MUNIBOT_AUTH_OK"
 
-// normalizeReply ignores case, surrounding whitespace and punctuation, such as
-// a trailing period or quotes around the expected token.
+// normalizeReply accepts only the exact token, optionally wrapped in
+// whitespace, quotes or backticks and followed by "." or "!". Anything else,
+// including symbols or words around the token, is a mismatch.
 func normalizeReply(s string) string {
-	s = strings.TrimFunc(s, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
-	return strings.ToUpper(s)
+	s = strings.TrimSpace(s)
+	s = strings.TrimRight(s, ".!\"'`")
+	s = strings.TrimLeft(s, "\"'`")
+	return strings.TrimSpace(s)
 }
 
 func (p *prober) capture(ctx context.Context, dir string, args ...string) (string, error) {

@@ -27,6 +27,13 @@ type AuthCache struct {
 
 	mu      sync.Mutex
 	entries map[authKey]time.Time
+	gens    map[workers.CredentialRef]uint64
+}
+
+// AuthAccount scopes a credential reference so one process-wide cache can be
+// shared across bindings: scope should identify provider and account home.
+func AuthAccount(scope string, ref workers.CredentialRef) workers.CredentialRef {
+	return workers.CredentialRef(scope + "\x00" + string(ref))
 }
 
 // NewAuthCache returns a cache. A zero ttl uses DefaultAuthCacheTTL and a
@@ -38,7 +45,7 @@ func NewAuthCache(ttl time.Duration, now func() time.Time) *AuthCache {
 	if now == nil {
 		now = time.Now
 	}
-	return &AuthCache{ttl: ttl, now: now, entries: map[authKey]time.Time{}}
+	return &AuthCache{ttl: ttl, now: now, entries: map[authKey]time.Time{}, gens: map[workers.CredentialRef]uint64{}}
 }
 
 // Fresh reports whether a positive result for account and version is unexpired.
@@ -52,13 +59,29 @@ func (c *AuthCache) Fresh(account workers.CredentialRef, version string) bool {
 	return ok && c.now().Before(exp)
 }
 
-// Remember records a positive result for account and version.
-func (c *AuthCache) Remember(account workers.CredentialRef, version string) {
+// Begin returns the account's current generation. Capture it before a live
+// probe and pass it to Remember so a result that raced with Invalidate is
+// dropped.
+func (c *AuthCache) Begin(account workers.CredentialRef) uint64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.gens[account]
+}
+
+// Remember records a positive result for account and version unless the
+// account was invalidated since gen was captured with Begin.
+func (c *AuthCache) Remember(account workers.CredentialRef, version string, gen uint64) {
 	if c == nil || c.ttl < 0 {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.gens[account] != gen {
+		return
+	}
 	now := c.now()
 	for k, exp := range c.entries {
 		if !now.Before(exp) {
@@ -68,12 +91,18 @@ func (c *AuthCache) Remember(account workers.CredentialRef, version string) {
 	c.entries[authKey{account, version}] = now.Add(c.ttl)
 }
 
-// Invalidate drops every remembered result.
-func (c *AuthCache) Invalidate() {
+// Invalidate drops the account's remembered results for every version and
+// discards in-flight probe results begun earlier.
+func (c *AuthCache) Invalidate(account workers.CredentialRef) {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	clear(c.entries)
+	c.gens[account]++
+	for k := range c.entries {
+		if k.account == account {
+			delete(c.entries, k)
+		}
+	}
 }

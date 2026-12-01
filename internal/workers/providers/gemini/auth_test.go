@@ -62,7 +62,7 @@ func TestAuthProbeCachesPositiveResultOnly(t *testing.T) {
 	p := probe(Config{AuthCheck: func(context.Context, workers.CredentialRef) (workers.Support, error) {
 		calls++
 		return result, nil
-	}}, cache)
+	}}, cache, "acct")
 	in := acp.ProbeInput{CredentialRef: "acct", Initialize: acp.InitializeInfo{AgentVersion: "1.0.0"}}
 	for range 2 {
 		if r, err := p(t.Context(), in); err != nil || r.Authentication != workers.Supported {
@@ -72,7 +72,7 @@ func TestAuthProbeCachesPositiveResultOnly(t *testing.T) {
 	if calls != 1 {
 		t.Fatalf("auth checks = %d, want 1", calls)
 	}
-	cache.Invalidate()
+	cache.Invalidate("acct")
 	result = workers.Unknown
 	for range 2 {
 		if r, _ := p(t.Context(), in); r.Authentication != workers.Unknown {
