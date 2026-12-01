@@ -32,6 +32,10 @@ const DefaultConcurrency = 4
 // orchestrator's periodic scan rather than lost.
 const DefaultMaxAttempts = 10
 
+// DefaultAdvanceTimeout bounds a job.advance attempt while allowing long
+// planning, dispatch, and validation stages.
+const DefaultAdvanceTimeout = 6 * time.Hour
+
 // DefaultShutdownTimeout is how long Stop waits for in-flight handlers before
 // cancelling them.
 const DefaultShutdownTimeout = 30 * time.Second
@@ -59,6 +63,10 @@ type Options struct {
 	// MaxAttempts is the River attempt limit per job. Zero uses
 	// [DefaultMaxAttempts].
 	MaxAttempts int
+	// AdvanceTimeout bounds only job.advance. Set it above the longest
+	// configured stage, including dispatch waves and validation checks.
+	// Zero uses [DefaultAdvanceTimeout].
+	AdvanceTimeout time.Duration
 	// ShutdownTimeout is how long Stop waits for running handlers before
 	// cancelling their contexts. Zero uses [DefaultShutdownTimeout].
 	ShutdownTimeout time.Duration
@@ -99,6 +107,13 @@ func New(db *postgres.DB, opts Options) (*Queue, error) {
 	if maxAttempts == 0 {
 		maxAttempts = DefaultMaxAttempts
 	}
+	advanceTimeout := opts.AdvanceTimeout
+	if advanceTimeout < 0 {
+		return nil, errors.New("new queue: advance timeout cannot be negative")
+	}
+	if advanceTimeout == 0 {
+		advanceTimeout = DefaultAdvanceTimeout
+	}
 	shutdownTimeout := opts.ShutdownTimeout
 	if shutdownTimeout == 0 {
 		shutdownTimeout = DefaultShutdownTimeout
@@ -114,7 +129,7 @@ func New(db *postgres.DB, opts Options) (*Queue, error) {
 	q := &Queue{db: db, hasWrk: opts.Handler != nil, shutdownTimeout: shutdownTimeout}
 	if opts.Handler != nil {
 		workers := river.NewWorkers()
-		river.AddWorker(workers, &wakeupWorker[advanceArgs]{handler: opts.Handler})
+		river.AddWorker(workers, &wakeupWorker[advanceArgs]{handler: opts.Handler, timeout: advanceTimeout})
 		river.AddWorker(workers, &wakeupWorker[gateExpireArgs]{handler: opts.Handler})
 		river.AddWorker(workers, &wakeupWorker[deliveryReconcileArgs]{handler: opts.Handler})
 		river.AddWorker(workers, &wakeupWorker[notifyArgs]{handler: opts.Handler})

@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/riverqueue/river"
+
 	"github.com/muniperez/munibot/internal/domain"
 	"github.com/muniperez/munibot/internal/ports"
 	"github.com/muniperez/munibot/internal/queue"
@@ -14,11 +16,17 @@ import (
 )
 
 type recordHandler struct {
-	got chan ports.Wakeup
+	got chan recordedWakeup
 }
 
-func (h *recordHandler) Handle(_ context.Context, w ports.Wakeup) error {
-	h.got <- w
+type recordedWakeup struct {
+	w          ports.Wakeup
+	timeBudget time.Duration
+}
+
+func (h *recordHandler) Handle(ctx context.Context, w ports.Wakeup) error {
+	deadline, _ := ctx.Deadline()
+	h.got <- recordedWakeup{w: w, timeBudget: time.Until(deadline)}
 	return nil
 }
 
@@ -58,27 +66,39 @@ func wakeupFixture() ports.Wakeup {
 
 func TestEnqueueRunsHandlerWithReferences(t *testing.T) {
 	ctx := context.Background()
-	h := &recordHandler{got: make(chan ports.Wakeup, 1)}
+	h := &recordHandler{got: make(chan recordedWakeup, 1)}
 	db, q := newQueue(t, h)
 	if err := q.Start(ctx); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	t.Cleanup(func() { _ = q.Stop(context.Background()) })
 
-	want := wakeupFixture()
-	if err := db.WithTx(ctx, func(ctx context.Context) error {
-		return q.Enqueue(ctx, want)
-	}); err != nil {
-		t.Fatalf("enqueue: %v", err)
-	}
-
-	select {
-	case got := <-h.got:
-		if got != want {
-			t.Fatalf("handler got %+v, want %+v", got, want)
+	for _, tc := range []struct {
+		kind    ports.WakeupKind
+		timeout time.Duration
+	}{
+		{ports.WakeNotify, river.JobTimeoutDefault},
+		{ports.WakeJobAdvance, queue.DefaultAdvanceTimeout},
+	} {
+		want := wakeupFixture()
+		want.Kind = tc.kind
+		if err := db.WithTx(ctx, func(ctx context.Context) error {
+			return q.Enqueue(ctx, want)
+		}); err != nil {
+			t.Fatalf("enqueue: %v", err)
 		}
-	case <-time.After(20 * time.Second):
-		t.Fatal("handler was not called")
+
+		select {
+		case got := <-h.got:
+			if got.w != want {
+				t.Fatalf("handler got %+v, want %+v", got.w, want)
+			}
+			if got.timeBudget <= tc.timeout-20*time.Second || got.timeBudget > tc.timeout {
+				t.Fatalf("%s handler got deadline budget %s, want near %s", tc.kind, got.timeBudget, tc.timeout)
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatal("handler was not called")
+		}
 	}
 }
 
@@ -127,7 +147,7 @@ func TestEnqueueUniqueKeyDeduplicatesPendingWakeupsByKeyAlone(t *testing.T) {
 
 func TestEnqueueUniqueKeyAllowsFollowUpAfterCompletion(t *testing.T) {
 	ctx := context.Background()
-	h := &recordHandler{got: make(chan ports.Wakeup, 4)}
+	h := &recordHandler{got: make(chan recordedWakeup, 4)}
 	db, q := newQueue(t, h)
 	if err := q.Start(ctx); err != nil {
 		t.Fatalf("start: %v", err)
@@ -165,7 +185,7 @@ func TestEnqueueRejectsChatTurnMissingIDs(t *testing.T) {
 }
 
 func TestStartIgnoresCallerCancellation(t *testing.T) {
-	h := &recordHandler{got: make(chan ports.Wakeup, 1)}
+	h := &recordHandler{got: make(chan recordedWakeup, 1)}
 	db, q := newQueue(t, h)
 	startCtx, cancel := context.WithCancel(context.Background())
 	if err := q.Start(startCtx); err != nil {
