@@ -7,7 +7,7 @@
 // Every stage implements [seed.Stage] and talks to the host only through a
 // [Runner], normally [OpenSSH]. Stages run in this order:
 //
-//	configuring:      host_ready → docker → munibot → egress_proxy → postgres
+//	configuring:      host_ready → release → docker → munibot → egress_proxy → postgres
 //	joining_tailnet:  tailscale_host → daemon_tailnet → firewall
 //	enrolling_owner:  owner_enrollment
 //	verifying:        verify
@@ -47,6 +47,7 @@ import (
 // Stage names. They key journal records and must stay stable.
 const (
 	StageHostReady       = "bootstrap.host_ready"
+	StageRelease         = "bootstrap.release"
 	StageDocker          = "bootstrap.docker"
 	StageMuniBot         = "bootstrap.munibot"
 	StageEgressProxy     = "bootstrap.egress_proxy"
@@ -84,8 +85,33 @@ const (
 	SettingInstallerSHA256 = "release_installer_sha256"
 	// SettingChecksumsSHA256 is the hex SHA-256 of the pinned release's
 	// checksums.txt asset. Required; the release archive must match an
-	// entry in a checksums file with this digest.
+	// entry in a checksums file with this digest. In local artifact mode it
+	// is the digest of the checksums file seed generates for the archive.
 	SettingChecksumsSHA256 = "release_checksums_sha256"
+	// SettingReleaseSource selects where release artifacts come from:
+	// ReleaseSourcePublished (default) or ReleaseSourceLocal.
+	SettingReleaseSource = "release_source"
+	// SettingLocalArchive is the absolute path of a locally built linux
+	// release archive in the GoReleaser layout
+	// (munibot_<version>_linux_<arch>.tar.gz). Local artifact mode only.
+	SettingLocalArchive = "release_local_archive"
+	// SettingLocalInstaller is the absolute path of the deploy/install.sh
+	// to run. Local artifact mode only.
+	SettingLocalInstaller = "release_local_installer"
+	// SettingArchiveSHA256 is the hex SHA-256 of the local archive. Local
+	// artifact mode only.
+	SettingArchiveSHA256 = "release_archive_sha256"
+)
+
+// Release sources. See [SettingReleaseSource].
+const (
+	// ReleaseSourcePublished downloads the pinned release from GitHub. Plan
+	// and apply verify that it is published before any provider mutation.
+	ReleaseSourcePublished = "published"
+	// ReleaseSourceLocal uploads a locally built archive and installer over
+	// the bootstrap SSH channel, for pre-release validation. Use
+	// [LocalReleaseSettings] to fill in the settings.
+	ReleaseSourceLocal = "local"
 )
 
 // OwnerMethodEnrollmentCode is the [seed.Owner] method this package
@@ -177,6 +203,10 @@ type Config struct {
 	// HTTPClient is used by the default console probe. Defaults to a client
 	// with a 15s timeout and system roots.
 	HTTPClient *http.Client
+	// ReleaseHTTPClient checks that a published release is available while
+	// planning and before apply. Defaults to a client with a 30s timeout
+	// that follows redirects.
+	ReleaseHTTPClient *http.Client
 	// HealthPath defaults to DefaultHealthPath.
 	HealthPath string
 	// AddressOutput is the output key holding the server's public address.
@@ -224,6 +254,9 @@ func Stages(cfg Config) ([]seed.Stage, error) {
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = &http.Client{Timeout: 15 * time.Second}
 	}
+	if cfg.ReleaseHTTPClient == nil {
+		cfg.ReleaseHTTPClient = &http.Client{Timeout: 30 * time.Second}
+	}
 	if cfg.ProbeConsole == nil {
 		cfg.ProbeConsole = httpsProbe(cfg.HTTPClient, cfg.HealthPath)
 	}
@@ -245,6 +278,7 @@ func Stages(cfg Config) ([]seed.Stage, error) {
 	c := &cfg
 	return []seed.Stage{
 		hostReadyStage(c),
+		releaseStage(c),
 		dockerStage(c),
 		munibotStage(c),
 		egressProxyStage(c),
@@ -290,6 +324,14 @@ type settings struct {
 	enrollmentTTL time.Duration
 	installerSHA  string
 	checksumsSHA  string
+	// source is ReleaseSourcePublished or ReleaseSourceLocal. The local
+	// fields are set only in local artifact mode.
+	source         string
+	localArchive   string
+	localInstaller string
+	archiveSHA     string
+	archiveName    string
+	localArch      string
 }
 
 func parseSettings(in seed.Inputs) (settings, []error) {
@@ -302,6 +344,7 @@ func parseSettings(in seed.Inputs) (settings, []error) {
 		hostname:     strings.TrimSuffix(strings.ToLower(in.Access.Hostname), "."),
 		installerSHA: in.Settings[SettingInstallerSHA256],
 		checksumsSHA: in.Settings[SettingChecksumsSHA256],
+		source:       in.Settings[SettingReleaseSource],
 	}
 	if !releasePattern.MatchString(s.release) {
 		errs = append(errs, fmt.Errorf("settings.%s must be a pinned release tag such as v1.2.3, got %q", SettingReleaseVersion, s.release))
@@ -324,6 +367,7 @@ func parseSettings(in seed.Inputs) (settings, []error) {
 	if !sha256Pattern.MatchString(s.checksumsSHA) {
 		errs = append(errs, fmt.Errorf("settings.%s must be the 64-character lowercase hex SHA-256 of the release's checksums.txt", SettingChecksumsSHA256))
 	}
+	errs = append(errs, parseReleaseSource(in, &s)...)
 	if s.hostNode == "" {
 		s.hostNode = s.daemonNode + "-host"
 	}

@@ -77,10 +77,20 @@ release_dir="$cache_root/$tag"
 mkdir -p "$release_dir"
 chmod 700 "$cache_root" "$release_dir"
 
-curl --fail --silent --show-error --location "$release_url/$archive" --output "$release_dir/$archive" ||
-  fail "could not download release archive $archive"
-curl --fail --silent --show-error --location "$release_url/checksums.txt" --output "$release_dir/checksums.txt" ||
-  fail "could not download release checksums"
+# MUNIBOT_RELEASE_DIR names a directory that already holds the archive and
+# checksums.txt, such as artifacts staged by `munibot seed` in local artifact
+# mode. They are verified exactly like downloaded ones.
+if [ -n "${MUNIBOT_RELEASE_DIR:-}" ]; then
+  cp "$MUNIBOT_RELEASE_DIR/$archive" "$release_dir/$archive" ||
+    fail "local release directory $MUNIBOT_RELEASE_DIR has no $archive"
+  cp "$MUNIBOT_RELEASE_DIR/checksums.txt" "$release_dir/checksums.txt" ||
+    fail "local release directory $MUNIBOT_RELEASE_DIR has no checksums.txt"
+else
+  curl --fail --silent --show-error --location "$release_url/$archive" --output "$release_dir/$archive" ||
+    fail "could not download release archive $archive"
+  curl --fail --silent --show-error --location "$release_url/checksums.txt" --output "$release_dir/checksums.txt" ||
+    fail "could not download release checksums"
+fi
 
 checksum_line=$(awk -v name="$archive" '$2 == name { line = $0; count++ } END { if (count != 1) exit 1; print line }' "$release_dir/checksums.txt") ||
   fail "release checksums do not contain exactly one entry for $archive"

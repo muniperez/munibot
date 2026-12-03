@@ -205,6 +205,7 @@ func munibotStage(cfg *Config) *stage {
 					`trap 'rm -rf "$dir"; if [ -e `+configPath+`.seed-hold ]; then mv -f `+configPath+`.seed-hold `+configPath+`; fi' EXIT`,
 					releaseShell(h.s),
 					`release_url=`+shellQuote(fmt.Sprintf(releaseDownloadURL, h.s.release)),
+					localFetchShell(h.s),
 					`fetch `+shellQuote(fmt.Sprintf(installScriptURL, h.s.release))+` "$dir/install.sh"`,
 					`echo `+shellQuote(h.s.installerSHA+"  install.sh")+` | (cd "$dir" && sha256sum --check --status -) || { echo "install.sh does not match the approved digest" >&2; exit 4; }`,
 					`fetch "$release_url/checksums.txt" "$dir/checksums.txt"`,

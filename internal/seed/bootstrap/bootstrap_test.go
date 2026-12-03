@@ -60,6 +60,10 @@ type fakeHost struct {
 	munibotApplyErr                                                         string
 	presentedKey                                                            string
 
+	// staged holds local release artifacts uploaded by release.upload.
+	staged                           map[string][]byte
+	stagedAtInstall                  int
+	munibotApplyCmd                  string
 	config, hostKeyGot, daemonKeyGot string
 	calls                            []call
 	scans                            []Target
@@ -68,7 +72,7 @@ type fakeHost struct {
 
 func newFakeHost() *fakeHost {
 	return &fakeHost{
-		enrollState: "none", applies: map[string]int{}, transportFail: map[string]int{},
+		enrollState: "none", applies: map[string]int{}, transportFail: map[string]int{}, staged: map[string][]byte{},
 		lockdown: true, daemonDNS: daemonDNS, ownerVisible: true, presentedKey: publicSSHKey,
 	}
 }
@@ -164,7 +168,17 @@ func (f *fakeHost) Run(ctx context.Context, t Target, c Command) (Result, error)
 			return Result{ExitCode: exitUnsatisfied, Stdout: out}, nil
 		}
 		return code(exitUnsatisfied)
+	case "release.check":
+		if len(f.staged) == 3 {
+			return ok("")
+		}
+		return code(exitUnsatisfied)
+	case "release.upload":
+		_, rest, _ := strings.Cut(c.Script, `part="$staged/.`)
+		name, _, _ := strings.Cut(rest, `.part"`)
+		f.staged[name] = slices.Clone(c.Stdin)
 	case "munibot.apply":
+		f.stagedAtInstall, f.munibotApplyCmd = len(f.staged), c.Script
 		if f.munibotApplyExit != 0 {
 			return Result{ExitCode: f.munibotApplyExit, Stderr: f.munibotApplyErr}, nil
 		}
@@ -252,9 +266,12 @@ func (p providerStage) Check(ctx context.Context, sc *seed.StageContext) (bool, 
 }
 func (providerStage) Apply(context.Context, *seed.StageContext) error { return nil }
 
-const (
-	installerSHA = "1111111111111111111111111111111111111111111111111111111111111111"
-	checksumsSHA = "2222222222222222222222222222222222222222222222222222222222222222"
+// The synthetic published release v1.2.3 that fakeRelease serves.
+var (
+	installerBody = "#!/bin/sh\n# synthetic installer\n"
+	checksumsBody = strings.Repeat("3", 64) + "  munibot_1.2.3_linux_amd64.tar.gz\n" + strings.Repeat("4", 64) + "  munibot_1.2.3_linux_arm64.tar.gz\n"
+	installerSHA  = sha256Hex([]byte(installerBody))
+	checksumsSHA  = sha256Hex([]byte(checksumsBody))
 )
 
 func testInputs() seed.Inputs {
@@ -286,13 +303,16 @@ type harness struct {
 	probeErr  error
 	runID     string
 	digest    string
+	release   *fakeRelease
 }
 
 func newHarness(t *testing.T, h *fakeHost, provider ...providerStage) *harness {
 	t.Helper()
 	hs := &harness{t: t, host: h, journal: seed.NewMemoryJournal(), now: time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)}
+	hs.release = publishedRelease("v1.2.3")
 	stages, err := Stages(Config{
-		Runner: h,
+		Runner:            h,
+		ReleaseHTTPClient: &http.Client{Transport: hs.release},
 		DeliverEnrollment: func(_ context.Context, e Enrollment) error {
 			hs.delivered = append(hs.delivered, e)
 			return nil

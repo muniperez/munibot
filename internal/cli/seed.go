@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -694,6 +695,11 @@ type seedConfig struct {
 		EnrollmentTTL     string `yaml:"enrollment_ttl"`
 		SSHUser           string `yaml:"ssh_user"`
 		TailscaleHostName string `yaml:"tailscale_host_name"`
+		// LocalArchive and LocalInstaller select local artifact mode: a
+		// locally built linux archive and the deploy/install.sh to upload
+		// instead of downloading a published release.
+		LocalArchive   string `yaml:"local_archive"`
+		LocalInstaller string `yaml:"local_installer"`
 	} `yaml:"release"`
 	Secrets map[string]struct {
 		Source string `yaml:"source"`
@@ -743,6 +749,9 @@ func (c *seedConfig) inputs(baseDir string) (seed.Inputs, error) {
 	set(bootstrap.SettingReleaseVersion, c.Release.Version)
 	set(bootstrap.SettingInstallerSHA256, c.Release.InstallerSHA256)
 	set(bootstrap.SettingChecksumsSHA256, c.Release.ChecksumsSHA256)
+	if err := c.localRelease(baseDir, settings); err != nil {
+		return seed.Inputs{}, err
+	}
 	set(bootstrap.SettingEnrollmentTTL, c.Release.EnrollmentTTL)
 	set(bootstrap.SettingSSHUser, c.Release.SSHUser)
 	set(bootstrap.SettingHostNodeName, c.Release.TailscaleHostName)
@@ -796,6 +805,33 @@ func (c *seedConfig) inputs(baseDir string) (seed.Inputs, error) {
 		return seed.Inputs{}, errors.New("owner.tailscale_user is required (login name or numeric user ID)")
 	}
 	return in, in.Validate()
+}
+
+// localRelease fills the local artifact mode settings, including the
+// artifact digests, when release.local_archive is set. Pinned version and
+// digests in the config, if any, must match the local files.
+func (c *seedConfig) localRelease(baseDir string, settings map[string]string) error {
+	if c.Release.LocalArchive == "" && c.Release.LocalInstaller == "" {
+		return nil
+	}
+	if c.Release.LocalArchive == "" || c.Release.LocalInstaller == "" {
+		return errors.New("release.local_archive and release.local_installer must be set together")
+	}
+	local, err := bootstrap.LocalReleaseSettings(resolvePath(baseDir, c.Release.LocalArchive), resolvePath(baseDir, c.Release.LocalInstaller))
+	if err != nil {
+		return err
+	}
+	for field, key := range map[string]string{
+		"release.version":          bootstrap.SettingReleaseVersion,
+		"release.installer_sha256": bootstrap.SettingInstallerSHA256,
+		"release.checksums_sha256": bootstrap.SettingChecksumsSHA256,
+	} {
+		if v := settings[key]; v != "" && v != local[key] {
+			return fmt.Errorf("%s %q does not match the local artifacts (%q); omit it or correct it", field, v, local[key])
+		}
+	}
+	maps.Copy(settings, local)
+	return nil
 }
 
 // resolvePath expands a leading ~/ and resolves relative paths against the

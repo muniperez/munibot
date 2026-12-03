@@ -1,0 +1,326 @@
+package bootstrap
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/muniperez/munibot/internal/seed"
+)
+
+// fakeRelease serves a synthetic GitHub release by URL, following no
+// network. Missing assets return 404.
+type fakeRelease struct {
+	mu       sync.Mutex
+	assets   map[string]string
+	requests []string
+}
+
+func publishedRelease(tag string) *fakeRelease {
+	base := fmt.Sprintf(releaseDownloadURL, tag)
+	return &fakeRelease{assets: map[string]string{
+		fmt.Sprintf(installScriptURL, tag):         installerBody,
+		base + "/checksums.txt":                    checksumsBody,
+		base + "/munibot_1.2.3_linux_amd64.tar.gz": "archive-amd64",
+		base + "/munibot_1.2.3_linux_arm64.tar.gz": "archive-arm64",
+	}}
+}
+
+func (f *fakeRelease) remove(suffix string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for u := range f.assets {
+		if strings.HasSuffix(u, suffix) {
+			delete(f.assets, u)
+		}
+	}
+}
+
+func (f *fakeRelease) RoundTrip(r *http.Request) (*http.Response, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.requests = append(f.requests, r.URL.String())
+	body, ok := f.assets[r.URL.String()]
+	status := http.StatusOK
+	switch {
+	case !ok:
+		status, body = http.StatusNotFound, "Not Found"
+	case r.Header.Get("Range") != "":
+		status, body = http.StatusPartialContent, body[:1]
+	}
+	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}, Request: r}, nil
+}
+
+func (f *fakeRelease) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.requests)
+}
+
+// creatingProvider stands in for a billable provider stage and counts
+// create calls.
+type creatingProvider struct{ creates *int }
+
+func (creatingProvider) Name() string      { return "fake.server" }
+func (creatingProvider) Phase() seed.State { return seed.StateProvisioning }
+func (creatingProvider) Describe(context.Context, seed.PlanContext) (seed.StagePlan, error) {
+	return seed.StagePlan{Outputs: []string{DefaultAddressOutput}}, nil
+}
+func (p creatingProvider) Check(ctx context.Context, sc *seed.StageContext) (bool, error) {
+	if *p.creates == 0 {
+		return false, nil
+	}
+	return true, sc.RecordOutput(ctx, DefaultAddressOutput, publicIP)
+}
+func (p creatingProvider) Apply(context.Context, *seed.StageContext) error {
+	*p.creates++
+	return nil
+}
+
+// newReleaseHarness replaces the harness provider with one that counts
+// create calls.
+func newReleaseHarness(t *testing.T) (*harness, *int) {
+	t.Helper()
+	hs := newHarness(t, newFakeHost())
+	creates := new(int)
+	stages, err := Stages(Config{
+		Runner:            hs.host,
+		ReleaseHTTPClient: &http.Client{Transport: hs.release},
+		DeliverEnrollment: func(_ context.Context, e Enrollment) error { hs.delivered = append(hs.delivered, e); return nil },
+		ProbeConsole:      func(context.Context, string) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs.engine, err = seed.New(seed.Config{
+		Journal: hs.journal,
+		Stages:  append([]seed.Stage{creatingProvider{creates}}, stages...),
+		Secrets: seed.SecretSourceFunc(func(_ context.Context, ref seed.SecretRef) (seed.Secret, error) {
+			return seed.NewSecret("tskey-auth-synthetic-" + ref.Purpose), nil
+		}),
+		Sleep: func(context.Context, time.Duration) error { return nil },
+		Retry: seed.RetryPolicy{MaxAttempts: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hs, creates
+}
+
+func releaseCheck(p *seed.Plan) seed.Check {
+	for _, sp := range p.Stages {
+		if sp.Name == StageRelease && len(sp.Checks) > 0 {
+			return sp.Checks[0]
+		}
+	}
+	return seed.Check{}
+}
+
+func TestMissingReleaseBlocksBeforeProviderCreate(t *testing.T) {
+	for _, missing := range []string{"/deploy/install.sh", "/checksums.txt", "_linux_arm64.tar.gz"} {
+		t.Run(missing, func(t *testing.T) {
+			hs, creates := newReleaseHarness(t)
+			hs.release.remove(missing)
+			p, d, err := hs.engine.Plan(context.Background(), testInputs())
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := releaseCheck(p)
+			if c.Status != seed.CheckFailed || !c.Blocking || !strings.Contains(c.Detail, "HTTP 404") ||
+				!strings.Contains(c.Detail, "v1.2.3") || !strings.Contains(c.Detail, "release.local_archive") {
+				t.Fatalf("release check = %+v", c)
+			}
+			_, err = hs.engine.Apply(context.Background(), seed.ApplyRequest{RunID: p.RunID, Digest: string(d)})
+			var blocked *seed.BlockedError
+			if !errors.As(err, &blocked) {
+				t.Fatalf("apply err = %v, want blocked", err)
+			}
+			if *creates != 0 || len(hs.host.calls) != 0 {
+				t.Fatalf("provider creates = %d, host calls = %d", *creates, len(hs.host.calls))
+			}
+		})
+	}
+}
+
+func TestReleaseRemovedAfterPlanBlocksApply(t *testing.T) {
+	hs, creates := newReleaseHarness(t)
+	p, d, err := hs.engine.Plan(context.Background(), testInputs())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := releaseCheck(p); c.Status != seed.CheckPassed || !strings.Contains(c.Detail, "verified") || !strings.Contains(c.Detail, "amd64, arm64") {
+		t.Fatalf("release check = %+v", c)
+	}
+	hs.release.remove("/checksums.txt")
+	if _, err := hs.engine.Apply(context.Background(), seed.ApplyRequest{RunID: p.RunID, Digest: string(d)}); err == nil {
+		t.Fatal("apply succeeded with the release gone")
+	}
+	if *creates != 0 {
+		t.Fatalf("provider creates = %d", *creates)
+	}
+}
+
+func TestReleaseDigestMismatchBlocks(t *testing.T) {
+	hs, creates := newReleaseHarness(t)
+	in := testInputs()
+	in.Settings[SettingInstallerSHA256] = strings.Repeat("9", 64)
+	p, d, err := hs.engine.Plan(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := releaseCheck(p); c.Status != seed.CheckFailed || !strings.Contains(c.Detail, SettingInstallerSHA256) {
+		t.Fatalf("release check = %+v", c)
+	}
+	if _, err := hs.engine.Apply(context.Background(), seed.ApplyRequest{RunID: p.RunID, Digest: string(d)}); err == nil || *creates != 0 {
+		t.Fatalf("apply err = %v, creates = %d", err, *creates)
+	}
+}
+
+func TestVerifiedReleaseProceeds(t *testing.T) {
+	hs, creates := newReleaseHarness(t)
+	run, err := hs.apply(testInputs())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.State != seed.StateComplete || *creates != 1 {
+		t.Fatalf("state = %s, creates = %d", run.State, *creates)
+	}
+	if releaseCheck(run.Plan).Status != seed.CheckPassed {
+		t.Fatalf("release check = %+v", releaseCheck(run.Plan))
+	}
+	if strings.Contains(hs.host.munibotApplyCmd, "MUNIBOT_RELEASE_DIR") {
+		t.Error("published install uses the local artifact path")
+	}
+}
+
+func writeLocalRelease(t *testing.T) (archive, installer string) {
+	t.Helper()
+	dir := t.TempDir()
+	archive = filepath.Join(dir, "munibot_1.2.3_linux_amd64.tar.gz")
+	installer = filepath.Join(dir, "install.sh")
+	if err := os.WriteFile(archive, []byte("synthetic local archive"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(installer, []byte("#!/bin/sh\n# local installer\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return archive, installer
+}
+
+func localInputs(t *testing.T, archive, installer string) seed.Inputs {
+	t.Helper()
+	set, err := LocalReleaseSettings(archive, installer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := testInputs()
+	for k, v := range set {
+		in.Settings[k] = v
+	}
+	return in
+}
+
+func TestLocalArtifactPlanUploadAndInstall(t *testing.T) {
+	archive, installer := writeLocalRelease(t)
+	hs, creates := newReleaseHarness(t)
+	in := localInputs(t, archive, installer)
+	if in.Settings[SettingReleaseVersion] != "v1.2.3" || in.Settings[SettingArchiveSHA256] != sha256Hex([]byte("synthetic local archive")) {
+		t.Fatalf("settings = %v", in.Settings)
+	}
+	p, d, err := hs.engine.Plan(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := releaseCheck(p); c.Status != seed.CheckPassed || c.Name != "local release artifacts" {
+		t.Fatalf("release check = %+v", c)
+	}
+	// The artifact digests are part of the approved digest.
+	other := localInputs(t, archive, installer)
+	other.Settings[SettingArchiveSHA256] = strings.Repeat("0", 64)
+	p2 := *p
+	p2.Inputs = other
+	if d2, _ := seed.ComputeDigest(&p2); d2 == d {
+		t.Fatal("archive digest is not part of the plan digest")
+	}
+
+	run, err := hs.engine.Apply(context.Background(), seed.ApplyRequest{RunID: p.RunID, Digest: string(d)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.State != seed.StateComplete || *creates != 1 {
+		t.Fatalf("state = %s, creates = %d", run.State, *creates)
+	}
+	if hs.release.count() != 0 {
+		t.Errorf("local mode made %d release HTTP requests", hs.release.count())
+	}
+	f := hs.host
+	want := map[string]string{
+		"install.sh":                       "#!/bin/sh\n# local installer\n",
+		"munibot_1.2.3_linux_amd64.tar.gz": "synthetic local archive",
+		"checksums.txt":                    sha256Hex([]byte("synthetic local archive")) + "  munibot_1.2.3_linux_amd64.tar.gz\n",
+	}
+	for name, body := range want {
+		if !bytes.Equal(f.staged[name], []byte(body)) {
+			t.Errorf("staged %s = %q, want %q", name, f.staged[name], body)
+		}
+	}
+	if sha256Hex(f.staged["checksums.txt"]) != in.Settings[SettingChecksumsSHA256] {
+		t.Error("generated checksums.txt does not match the plan digest")
+	}
+	if f.stagedAtInstall != 3 {
+		t.Errorf("munibot.apply ran with %d staged artifacts", f.stagedAtInstall)
+	}
+	for _, s := range []string{`staged='` + stagingRoot + `/v1.2.3'`, `fetch() { cp "$staged/`, `MUNIBOT_RELEASE_DIR="$staged"`, "export MUNIBOT_RELEASE_DIR"} {
+		if !strings.Contains(f.munibotApplyCmd, s) {
+			t.Errorf("munibot.apply script lacks %q", s)
+		}
+	}
+}
+
+func TestLocalArtifactChangedAfterPlanBlocks(t *testing.T) {
+	archive, installer := writeLocalRelease(t)
+	hs, creates := newReleaseHarness(t)
+	p, d, err := hs.engine.Plan(context.Background(), localInputs(t, archive, installer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(archive, []byte("rebuilt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hs.engine.Apply(context.Background(), seed.ApplyRequest{RunID: p.RunID, Digest: string(d)}); err == nil || *creates != 0 {
+		t.Fatalf("apply err = %v, creates = %d", err, *creates)
+	}
+}
+
+func TestLocalReleaseSettingsValidation(t *testing.T) {
+	archive, installer := writeLocalRelease(t)
+	if _, err := LocalReleaseSettings("relative.tar.gz", installer); err == nil {
+		t.Error("relative archive path accepted")
+	}
+	bad := filepath.Join(filepath.Dir(archive), "munibot_1.2.3_darwin_amd64.tar.gz")
+	if err := os.WriteFile(bad, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LocalReleaseSettings(bad, installer); err == nil {
+		t.Error("non-linux archive accepted")
+	}
+	in := localInputs(t, archive, installer)
+	in.Settings[SettingReleaseVersion] = "v1.2.4"
+	if _, errs := parseSettings(in); len(errs) == 0 {
+		t.Error("archive name that does not match the release tag accepted")
+	}
+	pub := testInputs()
+	pub.Settings[SettingLocalArchive] = archive
+	if _, errs := parseSettings(pub); len(errs) == 0 {
+		t.Error("local archive accepted for a published release")
+	}
+}

@@ -16,9 +16,17 @@ access:
 owner:
   tailscale_user: owner@example.com            # login name or numeric Tailscale user ID
 release:
+  # A published release. Plan checks that its installer, checksums.txt, and
+  # linux archives are reachable and match these digests before apply can
+  # create anything.
   version: v0.1.0
   installer_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
   checksums_sha256: "1111111111111111111111111111111111111111111111111111111111111111"
+  # Pre-release validation instead: remove the three lines above and name a
+  # locally built linux archive and the repo installer. Plan derives the
+  # version and digests; apply uploads them over the bootstrap SSH channel.
+  # local_archive: ../../dist/munibot_0.1.0-SNAPSHOT-abc1234_linux_amd64.tar.gz
+  # local_installer: ../install.sh
 secrets:
   hetzner_api_token:
     source: env
