@@ -2,11 +2,11 @@ package gemini
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
-	"log/slog"
-	"slices"
+	"net/http"
+	"os"
+	"strconv"
 	"time"
 
 	acpsdk "github.com/coder/acp-go-sdk"
@@ -24,52 +24,34 @@ const DefaultProbeTimeout = 25 * time.Second
 // credentials fail to load (docs/providers/gemini.md).
 const authRequiredCode = -32000
 
-// maxCheckOutput bounds what the sign-in check reads from the CLI.
-const maxCheckOutput = 1 << 20
+// apiKeyCheckURL lists models, which needs a valid key but generates nothing.
+const apiKeyCheckURL = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1"
 
-// verifySession starts the CLI in ACP mode with the isolated home and runs
-// initialize and session/new, which is where Gemini loads and checks the
-// selected credentials. Success is a positive sign-in; auth_required is a
-// signed-out account; anything else (including a timeout) is inconclusive.
-// No prompt is sent, so the check has no model cost.
-func verifySession(ctx context.Context, launcher homeLauncher, dir string, env []string, timeout time.Duration) (workers.Support, error) {
-	if timeout <= 0 {
-		timeout = DefaultProbeTimeout
+// signIn positively checks the account on the probed launch. It inspects the
+// stored login first (a signed-out login never reaches the CLI), validates
+// an API key with Google (Gemini 0.71.1 only checks that it is non-empty),
+// then runs session/new on the launch's own ACP connection, where Gemini
+// loads the selected credentials. Start reuses that session, so no second
+// process is started and nothing is torn down. No prompt is sent.
+func signIn(ctx context.Context, in acp.ProbeInput, loginHome string, client *http.Client) (workers.Support, error) {
+	if loginHome != "" {
+		l, err := readLogin(loginHome)
+		if err != nil {
+			return workers.Unknown, errors.New("Gemini sign-in check: the stored login could not be read")
+		}
+		if s := l.stored(); s != workers.Supported {
+			return s, nil
+		}
+		if l.usesAPIKey() {
+			if s, err := validateAPIKey(ctx, client, os.Getenv(apiKeyEnv)); s != workers.Supported {
+				return s, err
+			}
+		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	p, err := launcher.Start(ctx, workers.LaunchRequest{
-		Executable: launcher.executable, Args: slices.Clone(launchArgs), WorkingDir: dir, EnvAllowlist: env,
-	})
-	if err != nil {
-		return workers.Unknown, errors.New("Gemini sign-in check could not start")
+	if in.NewSession == nil {
+		return workers.Unknown, errors.New("Gemini sign-in check: no ACP connection")
 	}
-	stderrDone := make(chan struct{})
-	go func() {
-		defer close(stderrDone)
-		_, _ = io.Copy(io.Discard, p.Stderr())
-	}()
-	defer func() {
-		_ = p.Stdin().Close()
-		_ = p.Kill()
-		_ = p.Stdout().Close()
-		_ = p.Stderr().Close()
-		<-stderrDone
-		_ = p.Wait()
-	}()
-	conn := acpsdk.NewConnection(func(_ context.Context, method string, _ json.RawMessage) (any, *acpsdk.RequestError) {
-		return nil, acpsdk.NewMethodNotFound(method)
-	}, p.Stdin(), io.LimitReader(p.Stdout(), maxCheckOutput))
-	conn.SetLogger(slog.New(slog.DiscardHandler))
-	if _, err := acpsdk.SendRequest[acpsdk.InitializeResponse](conn, ctx, acpsdk.AgentMethodInitialize, acpsdk.InitializeRequest{
-		ProtocolVersion: acpsdk.ProtocolVersionNumber,
-		ClientInfo:      &acpsdk.Implementation{Name: "munibot", Version: acp.AdapterVersion},
-	}); err != nil {
-		return workers.Unknown, checkFailure(ctx, "Gemini sign-in check: ACP initialize failed")
-	}
-	_, err = acpsdk.SendRequest[acpsdk.NewSessionResponse](conn, ctx, acpsdk.AgentMethodSessionNew, acpsdk.NewSessionRequest{
-		Cwd: dir, McpServers: []acpsdk.McpServer{},
-	})
+	err := in.NewSession(ctx)
 	var re *acpsdk.RequestError
 	switch {
 	case err == nil:
@@ -77,14 +59,38 @@ func verifySession(ctx context.Context, launcher homeLauncher, dir string, env [
 	case errors.As(err, &re) && re.Code == authRequiredCode:
 		return workers.Unsupported, nil
 	}
-	return workers.Unknown, checkFailure(ctx, "Gemini sign-in check: ACP session/new failed")
+	// Agent errors are never wrapped: their text is untrusted.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return workers.Unknown, errors.Join(errors.New("Gemini sign-in check: ACP session/new failed"), ctxErr)
+	}
+	return workers.Unknown, errors.New("Gemini sign-in check: ACP session/new failed")
 }
 
-// checkFailure never wraps agent errors: their text is untrusted and may
-// contain credential material.
-func checkFailure(ctx context.Context, diagnostic string) error {
-	if err := ctx.Err(); err != nil {
-		return errors.Join(errors.New(diagnostic), err)
+// validateAPIKey asks the Gemini API to list models with the key. A rejected
+// key is signed out; anything but success is inconclusive. The key is sent
+// only in a header, never followed through a redirect, and never logged.
+func validateAPIKey(ctx context.Context, client *http.Client, key string) (workers.Support, error) {
+	if key == "" {
+		return workers.Unsupported, nil
 	}
-	return errors.New(diagnostic)
+	c := *client
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiKeyCheckURL, nil)
+	if err != nil {
+		return workers.Unknown, errors.New("Gemini API key check could not be built")
+	}
+	req.Header.Set("x-goog-api-key", key)
+	resp, err := c.Do(req)
+	if err != nil {
+		return workers.Unknown, errors.New("Gemini API key check failed")
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return workers.Supported, nil
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden:
+		return workers.Unsupported, nil
+	}
+	return workers.Unknown, errors.New("Gemini API key check: unexpected status " + strconv.Itoa(resp.StatusCode))
 }

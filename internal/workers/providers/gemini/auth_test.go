@@ -2,11 +2,14 @@ package gemini
 
 import (
 	"context"
+	"errors"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -17,211 +20,254 @@ import (
 	"github.com/muniperez/munibot/internal/workers/acp/acptest"
 )
 
-func TestSessionVerifierUsesACPSessionCreation(t *testing.T) {
+const (
+	oauthSettings  = `{"security":{"auth":{"selectedType":"oauth-personal"}}}`
+	apiKeySettings = `{"security":{"auth":{"selectedType":"gemini-api-key"}}}`
+	signedInCreds  = `{"refresh_token":"synthetic-refresh"}`
+)
+
+// writeLogin creates home/.gemini with the given files.
+func writeLogin(t *testing.T, home string, files map[string]string) {
+	t.Helper()
+	dir := filepath.Join(home, ".gemini")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+type roundTripper func(*http.Request) (*http.Response, error)
+
+func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func statusClient(t *testing.T, status int, seen *[]string) *http.Client {
+	return &http.Client{Transport: roundTripper(func(r *http.Request) (*http.Response, error) {
+		*seen = append(*seen, r.URL.Host)
+		if r.Header.Get("x-goog-api-key") != "synthetic-key" || r.Method != http.MethodGet || strings.Contains(r.URL.String(), "synthetic-key") {
+			t.Errorf("unexpected key check request: %s %s", r.Method, r.URL)
+		}
+		h := http.Header{}
+		if status == http.StatusFound {
+			h.Set("Location", "https://elsewhere.example/")
+		}
+		return &http.Response{StatusCode: status, Header: h, Body: io.NopCloser(strings.NewReader("{}")), Request: r}, nil
+	})}
+}
+
+func TestSignInUsesTheProbedConnection(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
-		opts    acptest.Options
+		err     error
 		want    workers.Support
 		wantErr bool
 	}{
-		{"signed in", acptest.Options{AgentVersion: "0.71.1"}, workers.Supported, false},
-		{"signed out", acptest.Options{AgentVersion: "0.71.1", NewSessionError: acpsdk.NewAuthRequired(nil)}, workers.Unsupported, false},
-		{"session error", acptest.Options{AgentVersion: "0.71.1", NewSessionError: acpsdk.NewInternalError(nil)}, workers.Unknown, true},
-		{"invalid protocol", acptest.Options{InitializeGarbage: true}, workers.Unknown, true},
-		{"missing CLI", acptest.Options{Missing: true}, workers.Unknown, true},
+		{"signed in", nil, workers.Supported, false},
+		{"signed out", acpsdk.NewAuthRequired(nil), workers.Unsupported, false},
+		{"session error", acpsdk.NewInternalError(map[string]any{"detail": "synthetic-secret"}), workers.Unknown, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			peer := acptest.New(tt.opts)
-			l := homeLauncher{next: peer, executable: "/opt/gemini", home: "/home/acct"}
-			got, err := verifySession(t.Context(), l, "/work", []string{"PATH", "GEMINI_API_KEY"}, 2*time.Second)
-			if got != tt.want || (err != nil) != tt.wantErr {
-				t.Fatalf("verifySession = %q, %v; want %q (error %t)", got, err, tt.want, tt.wantErr)
+			calls := 0
+			in := acp.ProbeInput{NewSession: func(context.Context) error { calls++; return tt.err }}
+			got, err := signIn(t.Context(), in, "", http.DefaultClient)
+			if got != tt.want || (err != nil) != tt.wantErr || calls != 1 {
+				t.Fatalf("signIn = %q, %v after %d sessions", got, err, calls)
 			}
-			for _, r := range peer.Launches() {
-				want := []string{"HOME=/home/acct", "NO_BROWSER=true", "/opt/gemini", "--approval-mode", "default", "--acp"}
-				if r.Executable != envCommand || !slices.Equal(r.Args, want) || r.WorkingDir != "/work" ||
-					!slices.Equal(r.EnvAllowlist, []string{"PATH", "GEMINI_API_KEY"}) {
-					t.Fatalf("launch = %+v", r)
-				}
+			if err != nil && strings.Contains(err.Error(), "synthetic-secret") {
+				t.Fatal("agent error text leaked")
 			}
-			deadline := time.Now().Add(2 * time.Second)
-			for peer.Live() != 0 && time.Now().Before(deadline) {
-				time.Sleep(5 * time.Millisecond)
+		})
+	}
+	if got, err := signIn(t.Context(), acp.ProbeInput{}, "", http.DefaultClient); got != workers.Unknown || err == nil {
+		t.Fatalf("without a connection: %q, %v", got, err)
+	}
+}
+
+func TestSignInValidatesAPIKeyBeforeTheSession(t *testing.T) {
+	t.Setenv(apiKeyEnv, "synthetic-key")
+	home := t.TempDir()
+	writeLogin(t, home, map[string]string{"settings.json": apiKeySettings})
+	for _, tt := range []struct {
+		status   int
+		want     workers.Support
+		sessions int
+	}{
+		{http.StatusOK, workers.Supported, 1},
+		{http.StatusBadRequest, workers.Unsupported, 0},
+		{http.StatusForbidden, workers.Unsupported, 0},
+		{http.StatusInternalServerError, workers.Unknown, 0},
+		{http.StatusFound, workers.Unknown, 0},
+	} {
+		var seen []string
+		sessions := 0
+		in := acp.ProbeInput{NewSession: func(context.Context) error { sessions++; return nil }}
+		got, _ := signIn(t.Context(), in, home, statusClient(t, tt.status, &seen))
+		if got != tt.want || sessions != tt.sessions {
+			t.Errorf("status %d: signIn = %q after %d sessions", tt.status, got, sessions)
+		}
+		if !slices.Equal(seen, []string{"generativelanguage.googleapis.com"}) {
+			t.Errorf("status %d: requests went to %v", tt.status, seen)
+		}
+	}
+}
+
+func TestStoredLogin(t *testing.T) {
+	t.Setenv(apiKeyEnv, "synthetic-key")
+	for _, tt := range []struct {
+		name     string
+		files    map[string]string
+		noKey    bool
+		want     workers.Support
+		wantRead bool
+	}{
+		{name: "no login", want: workers.Unsupported},
+		{name: "no selected type", files: map[string]string{"settings.json": `{}`, "oauth_creds.json": signedInCreds}, want: workers.Unsupported},
+		{name: "oauth without token", files: map[string]string{"settings.json": oauthSettings}, want: workers.Unsupported},
+		{name: "oauth without refresh token", files: map[string]string{"settings.json": oauthSettings, "oauth_creds.json": `{"access_token":"a"}`}, want: workers.Unsupported},
+		{name: "oauth signed in", files: map[string]string{"settings.json": oauthSettings, "oauth_creds.json": signedInCreds}, want: workers.Supported},
+		{name: "settings with comments", files: map[string]string{"settings.json": "// c\n{\"security\":{\"auth\":{\"selectedType\":\"gemini-api-key\",},},}", "oauth_creds.json": signedInCreds}, want: workers.Supported},
+		{name: "api key unset", files: map[string]string{"settings.json": apiKeySettings}, noKey: true, want: workers.Unsupported},
+		{name: "malformed settings", files: map[string]string{"settings.json": `{`}, wantRead: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.noKey {
+				t.Setenv(apiKeyEnv, "")
 			}
-			if peer.Live() != 0 {
-				t.Fatal("sign-in check left the CLI running")
+			home := t.TempDir()
+			if tt.files != nil {
+				writeLogin(t, home, tt.files)
+			}
+			l, err := readLogin(home)
+			if (err != nil) != tt.wantRead {
+				t.Fatalf("readLogin error = %v", err)
+			}
+			if err == nil && l.stored() != tt.want {
+				t.Fatalf("stored = %v, want %v", l.stored(), tt.want)
 			}
 		})
 	}
 }
 
-func TestSessionVerifierTimesOut(t *testing.T) {
-	peer := acptest.New(acptest.Options{InitializeHang: true})
-	start := time.Now()
-	got, err := verifySession(t.Context(), homeLauncher{next: peer, executable: "/opt/gemini", home: "/h"}, "/w", nil, 200*time.Millisecond)
-	if got != workers.Unknown || err == nil || time.Since(start) > 2*time.Second {
-		t.Fatalf("got %q, %v after %v", got, err, time.Since(start))
+// launchEnv returns the allowlist one launch receives for settings.
+func launchEnv(t *testing.T, home, settings string, requested []string) []string {
+	t.Helper()
+	writeLogin(t, home, map[string]string{"settings.json": settings, "oauth_creds.json": signedInCreds})
+	peer := acptest.New(acptest.Options{})
+	l := homeLauncher{next: peer, executable: "/opt/gemini", home: "/h", loginHome: home}
+	p, err := l.Start(t.Context(), workers.LaunchRequest{Executable: "/opt/gemini", WorkingDir: "/w", EnvAllowlist: requested})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = p.Stdin().Close()
+	_ = p.Kill()
+	_ = p.Wait()
+	return peer.Launches()[0].EnvAllowlist
+}
+
+func TestAPIKeyIsForwardedPerLaunchFromItsSettings(t *testing.T) {
+	home := t.TempDir()
+	requested := []string{"PATH", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_API_KEY"}
+	if got := launchEnv(t, home, apiKeySettings, requested); !slices.Equal(got, []string{"PATH", "GEMINI_API_KEY"}) {
+		t.Fatalf("api key settings: env = %v", got)
+	}
+	// The same launcher stops forwarding the key once settings change back.
+	if got := launchEnv(t, home, oauthSettings, requested); !slices.Equal(got, []string{"PATH"}) {
+		t.Fatalf("oauth settings: env = %v", got)
+	}
+	l := homeLauncher{next: acptest.New(acptest.Options{}), executable: "/opt/gemini", home: "/h"}
+	if p, err := l.Start(t.Context(), workers.LaunchRequest{Executable: "/opt/gemini", EnvAllowlist: requested}); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = p.Kill()
+		_ = p.Wait()
+	}
+	if got := withoutKeys(requested); !slices.Equal(got, []string{"PATH"}) {
+		t.Fatalf("without a login home: env = %v", got)
 	}
 }
 
 // seedRun launches a fake CLI through the seeding launcher on the host and
 // returns the files it finds in $HOME/.gemini.
-func seedRun(t *testing.T, cred string) (string, error) {
+func seedRun(t *testing.T, loginHome string, disposable bool) (string, string, error) {
 	t.Helper()
 	home := t.TempDir()
 	exe := filepath.Join(t.TempDir(), "gemini")
-	script := "#!/bin/sh\ncd \"$HOME/.gemini\" && for f in *; do printf '%s=%s;' \"$f\" \"$(cat \"$f\")\"; done\n"
+	script := "#!/bin/sh\nprintf 'home=%s\\n' \"$HOME\"; cd \"$HOME/.gemini\" && for f in *; do printf '%s=%s;' \"$f\" \"$(cat \"$f\")\"; done\n"
 	if err := os.WriteFile(exe, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	l := homeLauncher{next: workers.LocalLauncher{}, executable: exe, home: home, credDir: cred}
+	l := homeLauncher{next: workers.LocalLauncher{}, executable: exe, home: home, loginHome: loginHome, seed: true, disposable: disposable}
 	p, err := l.Start(t.Context(), workers.LaunchRequest{Executable: exe, WorkingDir: home, EnvAllowlist: []string{"PATH"}})
 	if err != nil {
-		t.Fatal(err)
+		return "", "", err
 	}
 	_ = p.Stdin().Close()
 	go func() { _, _ = io.Copy(io.Discard, p.Stderr()) }()
 	out, _ := io.ReadAll(p.Stdout())
-	return string(out), p.Wait()
+	used, files, _ := strings.Cut(string(out), "\n")
+	return strings.TrimPrefix(used, "home="), files, p.Wait()
 }
 
 func TestSeedLoginCopiesStoredLoginIntoWritableHome(t *testing.T) {
-	cred := t.TempDir()
-	dir := filepath.Join(cred, ".gemini")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	outside := filepath.Join(t.TempDir(), "secret")
-	for name, data := range map[string]string{"oauth_creds.json": "synthetic-oauth", "google_accounts.json": "synthetic-accounts", "other.json": "ignored"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o400); err != nil {
-			t.Fatal(err)
+	login := t.TempDir()
+	writeLogin(t, login, map[string]string{"oauth_creds.json": signedInCreds, "google_accounts.json": "synthetic-accounts", "settings.json": oauthSettings, "other.json": "ignored"})
+	for _, disposable := range []bool{false, true} {
+		used, files, err := seedRun(t, login, disposable)
+		if err != nil {
+			t.Fatalf("launch: %v", err)
+		}
+		if files != "google_accounts.json=synthetic-accounts;oauth_creds.json="+signedInCreds+";settings.json="+oauthSettings+";" {
+			t.Fatalf("seeded home = %q", files)
+		}
+		if _, err := os.Stat(used); disposable && !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("disposable home %s was not removed: %v", used, err)
 		}
 	}
-	if err := os.WriteFile(outside, []byte("outside"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outside, filepath.Join(dir, "settings.json")); err != nil {
-		t.Fatal(err)
-	}
-	out, err := seedRun(t, cred)
-	if err != nil {
-		t.Fatalf("launch: %v (%s)", err, out)
-	}
-	if out != "google_accounts.json=synthetic-accounts;oauth_creds.json=synthetic-oauth;" {
-		t.Fatalf("seeded home = %q", out)
-	}
 }
 
-func TestSeedLoginRefusesOversizedFiles(t *testing.T) {
-	cred := t.TempDir()
-	dir := filepath.Join(cred, ".gemini")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+func TestSeedLoginRefusesUnsafeFiles(t *testing.T) {
+	outside := filepath.Join(t.TempDir(), "creds.json")
+	if err := os.WriteFile(outside, []byte(signedInCreds), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "oauth_creds.json"), make([]byte, maxSeedBytes+1), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if out, err := seedRun(t, cred); err == nil {
-		t.Fatalf("oversized login was seeded: %q", out)
-	}
-}
-
-func TestSeedLoginRefusesSymlinkedDirectory(t *testing.T) {
-	real := t.TempDir()
-	if err := os.WriteFile(filepath.Join(real, "oauth_creds.json"), []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cred := t.TempDir()
-	if err := os.Symlink(real, filepath.Join(cred, ".gemini")); err != nil {
-		t.Fatal(err)
-	}
-	if out, err := seedRun(t, cred); err != nil || strings.Contains(out, "oauth_creds") {
-		t.Fatalf("symlinked credential directory: %q, %v", out, err)
-	}
-}
-
-func TestSelectsAPIKey(t *testing.T) {
-	for _, tt := range []struct {
-		settings string
-		want     bool
-	}{
-		{`{"security":{"auth":{"selectedType":"gemini-api-key"}}}`, true},
-		{`{"security":{"auth":{"selectedType":"oauth-personal"}}}`, false},
-		{`// comment` + "\n" + `{"security":{"auth":{"selectedType":"gemini-api-key",},},}`, true},
-		{`{"security":`, false},
-		{"", false},
+	for name, setup := range map[string]func(t *testing.T, dir string){
+		"symlinked file": func(t *testing.T, dir string) {
+			if err := os.Symlink(outside, filepath.Join(dir, "oauth_creds.json")); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"oversized file": func(t *testing.T, dir string) {
+			if err := os.WriteFile(filepath.Join(dir, "google_accounts.json"), make([]byte, maxSeedBytes+1), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"fifo": func(t *testing.T, dir string) {
+			if err := syscall.Mkfifo(filepath.Join(dir, "google_accounts.json"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
 	} {
-		home := t.TempDir()
-		if tt.settings != "" {
-			if err := os.MkdirAll(filepath.Join(home, ".gemini"), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(home, ".gemini", "settings.json"), []byte(tt.settings), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if got := SelectsAPIKey(home); got != tt.want {
-			t.Errorf("SelectsAPIKey(%q) = %t", tt.settings, got)
-		}
-	}
-}
-
-func TestCheckStoredLogin(t *testing.T) {
-	const oauth = `{"security":{"auth":{"selectedType":"oauth-personal"}}}`
-	const apiKey = `{"security":{"auth":{"selectedType":"gemini-api-key"}}}`
-	t.Setenv(apiKeyEnv, "synthetic-key")
-	for _, tt := range []struct {
-		name     string
-		settings string
-		creds    string
-		env      []string
-		want     workers.Support
-	}{
-		{name: "no settings", want: workers.Unsupported},
-		{name: "no selected type", settings: `{}`, creds: `{"refresh_token":"r"}`, want: workers.Unsupported},
-		{name: "oauth without token", settings: oauth, want: workers.Unsupported},
-		{name: "oauth without refresh token", settings: oauth, creds: `{"access_token":"a"}`, want: workers.Unsupported},
-		{name: "oauth signed in", settings: oauth, creds: `{"refresh_token":"r"}`, want: workers.Supported},
-		{name: "api key not forwarded", settings: apiKey, env: []string{"PATH"}, want: workers.Unsupported},
-		{name: "api key forwarded", settings: apiKey, env: []string{"PATH", apiKeyEnv}, want: workers.Supported},
-		{name: "malformed settings", settings: `{`, want: workers.Unknown},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			home := t.TempDir()
-			dir := filepath.Join(home, ".gemini")
-			if err := os.MkdirAll(dir, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			for name, body := range map[string]string{"settings.json": tt.settings, "oauth_creds.json": tt.creds} {
-				if body != "" {
-					if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
-						t.Fatal(err)
-					}
-				}
-			}
-			if got, _ := checkStoredLogin(home, tt.env); got != tt.want {
-				t.Fatalf("checkStoredLogin = %v, want %v", got, tt.want)
+		t.Run(name, func(t *testing.T) {
+			login := t.TempDir()
+			writeLogin(t, login, map[string]string{"settings.json": oauthSettings})
+			setup(t, filepath.Join(login, ".gemini"))
+			if _, files, err := seedRun(t, login, false); err == nil {
+				t.Fatalf("unsafe login was seeded: %q", files)
 			}
 		})
 	}
-	t.Run("symlinked token", func(t *testing.T) {
-		home, other := t.TempDir(), t.TempDir()
-		dir := filepath.Join(home, ".gemini")
-		if err := os.MkdirAll(dir, 0o700); err != nil {
+	t.Run("symlinked directory", func(t *testing.T) {
+		real := t.TempDir()
+		writeLogin(t, real, map[string]string{"settings.json": oauthSettings, "oauth_creds.json": signedInCreds})
+		login := t.TempDir()
+		if err := os.Symlink(filepath.Join(real, ".gemini"), filepath.Join(login, ".gemini")); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(oauth), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		target := filepath.Join(other, "creds.json")
-		if err := os.WriteFile(target, []byte(`{"refresh_token":"r"}`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(target, filepath.Join(dir, "oauth_creds.json")); err != nil {
-			t.Fatal(err)
-		}
-		if got, _ := checkStoredLogin(home, nil); got == workers.Supported {
-			t.Fatal("symlinked token was accepted")
+		if _, files, err := seedRun(t, login, false); err == nil {
+			t.Fatalf("symlinked .gemini was seeded: %q", files)
 		}
 	})
 }
@@ -231,10 +277,10 @@ func TestAuthProbeCachesPositiveResultOnly(t *testing.T) {
 	cache := acp.NewAuthCache(0, func() time.Time { return now })
 	calls := 0
 	result := workers.Supported
-	p := probe(Config{AuthCheck: func(context.Context, workers.CredentialRef) (workers.Support, error) {
+	p := probe(func(context.Context, acp.ProbeInput) (workers.Support, error) {
 		calls++
 		return result, nil
-	}}, cache, "acct")
+	}, cache, "acct")
 	in := acp.ProbeInput{CredentialRef: "acct", Initialize: acp.InitializeInfo{AgentVersion: "1.0.0"}}
 	for range 2 {
 		if r, err := p(t.Context(), in); err != nil || r.Authentication != workers.Supported {

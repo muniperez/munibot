@@ -168,43 +168,51 @@ func TestCopilotSandboxSeedsWritableHomeFromCredentialMount(t *testing.T) {
 // Gemini also runs in the writable tmpfs home seeded from the read-only
 // mount, and GEMINI_API_KEY is forwarded only when the account's own settings
 // select the metered API key route.
-func TestGeminiSandboxSeedsWritableHomeAndOptsIntoAPIKey(t *testing.T) {
-	for _, apiKey := range []bool{false, true} {
-		home := t.TempDir()
+func TestGeminiSandboxSeedsWritableHomeAndForwardsKeyPerLaunch(t *testing.T) {
+	home := t.TempDir()
+	settings := filepath.Join(home, ".gemini", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(settings), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".gemini", "oauth_creds.json"), []byte(`{"refresh_token":"synthetic"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := config.Candidate{Provider: "gemini", Transport: "acp", Model: "flash", Account: "g"}
+	cfg := config.Workers{
+		Enabled:      []string{"gemini"},
+		Accounts:     []config.Account{{ID: "g", Provider: "gemini", Version: "0.71.1", Executable: "/bin/sh", HomeDir: home, CredentialMount: "/run/munibot/credentials/gemini"}},
+		Attestations: []config.Attestation{{Provider: "gemini", Version: "0.71.1", Account: "g", Transport: "acp", VerifiedAt: "2026-02-03", Claims: []string{"auth"}}},
+		Routes:       config.Routes{Default: config.RoleRoutes{Planner: []config.Candidate{c}}},
+	}
+	regs, _ := buildRegistrations(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if len(regs) != 1 {
+		t.Fatalf("registrations = %d", len(regs))
+	}
+	l := &recordingLauncher{}
+	w, err := regs[0].Build(l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The same worker follows the settings each launch reads.
+	for _, apiKey := range []bool{true, false} {
+		selected := "oauth-personal"
 		if apiKey {
-			if err := os.MkdirAll(filepath.Join(home, ".gemini"), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(home, ".gemini", "settings.json"), []byte(`{"security":{"auth":{"selectedType":"gemini-api-key"}}}`), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			selected = "gemini-api-key"
 		}
-		c := config.Candidate{Provider: "gemini", Transport: "acp", Model: "flash", Account: "g"}
-		cfg := config.Workers{
-			Enabled:      []string{"gemini"},
-			Accounts:     []config.Account{{ID: "g", Provider: "gemini", Version: "0.71.1", Executable: "/bin/sh", HomeDir: home, CredentialMount: "/run/munibot/credentials/gemini"}},
-			Attestations: []config.Attestation{{Provider: "gemini", Version: "0.71.1", Account: "g", Transport: "acp", VerifiedAt: "2026-02-03", Claims: []string{"auth"}}},
-			Routes:       config.Routes{Default: config.RoleRoutes{Planner: []config.Candidate{c}}},
-		}
-		regs, _ := buildRegistrations(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
-		if len(regs) != 1 {
-			t.Fatalf("registrations = %d", len(regs))
-		}
-		l := &recordingLauncher{}
-		w, err := regs[0].Build(l)
-		if err != nil {
+		if err := os.WriteFile(settings, []byte(`{"security":{"auth":{"selectedType":"`+selected+`"}}}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		l.reqs = nil
 		_, _ = w.Capabilities(t.Context())
 		if len(l.reqs) == 0 {
 			t.Fatal("no sandbox launch")
 		}
 		r := l.reqs[0]
-		if len(r.Args) < 8 || !slices.Equal(r.Args[:3], []string{"HOME=" + sandboxHome, "NO_BROWSER=true", "/bin/sh"}) ||
-			r.Args[6] != "/run/munibot/credentials/gemini/.gemini" || r.Args[7] != filepath.Join(sandboxCLIDir, "gemini") {
+		if len(r.Args) < 7 || !slices.Equal(r.Args[:4], []string{"HOME=" + sandboxHome, "NO_BROWSER=true", "/bin/sh", "-c"}) ||
+			r.Args[5] != "gemini-seed" || r.Args[6] != filepath.Join(sandboxCLIDir, "gemini") {
 			t.Fatalf("sandbox launch = %q", r.Args)
 		}
-		if got := slices.Contains(r.EnvAllowlist, "GEMINI_API_KEY"); got != apiKey {
+		if slices.Contains(r.EnvAllowlist, "GOOGLE_API_KEY") || slices.Contains(r.EnvAllowlist, "GEMINI_API_KEY") != apiKey {
 			t.Fatalf("api key route %t: allowlist = %q", apiKey, r.EnvAllowlist)
 		}
 	}

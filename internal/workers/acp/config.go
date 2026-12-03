@@ -61,6 +61,13 @@ type ProbeInput struct {
 	CredentialRef workers.CredentialRef
 	// WorkingDir is the launch's working directory.
 	WorkingDir string
+	// NewSession runs session/new (in WorkingDir, with no MCP servers) on
+	// the probed connection, for providers whose CLI checks sign-in only
+	// when it creates a session. Agent errors are returned unchanged (match
+	// *acpsdk.RequestError; never surface their text). A Start that is not a
+	// resume uses this session instead of creating another, so the check
+	// needs no second process. Repeated calls reuse the first session.
+	NewSession func(context.Context) error
 }
 
 // ProbeResult is returned by a provider readiness probe for one launch.

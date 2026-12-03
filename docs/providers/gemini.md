@@ -86,16 +86,16 @@ recheck them when the pinned version changes.
 | Fact | Status | Effect on this adapter |
 |---|---|---|
 | ACP start flag | **Confirmed for 0.71.1:** `--acp`; `--experimental-acp` is a deprecated alias | The adapter passes `--acp`. |
-| Sign-in check | **Confirmed for 0.71.1:** there is no status command; ACP `session/new` loads the selected credentials and returns `auth_required` when signed out | `VerifySignIn` runs `initialize` and `session/new` (no prompt). See [Sign-in check](#sign-in-check). |
+| Sign-in check | **Confirmed for 0.71.1:** there is no status command; ACP `session/new` loads the selected credentials and returns `auth_required` when signed out | `VerifySignIn` runs `session/new` (no prompt) on the launch's own ACP connection, and Start reuses that session. See [Sign-in check](#sign-in-check). |
 | Subscription vs metered billing for each sign-in mode, and for ACP runs | **Unverified** | Nothing is inferred. Subscription billing is not claimed. |
-| `GEMINI_API_KEY` in the allowlist | Routes to metered API billing if used | The default allowlist is `PATH` only. `serve` adds `GEMINI_API_KEY` only for an account whose own settings select `gemini-api-key`. |
+| `GEMINI_API_KEY` in the allowlist | Routes to metered API billing if used. **Confirmed for 0.71.1:** the CLI only checks that the key is non-empty | `GEMINI_API_KEY`, `GOOGLE_API_KEY` and `GOOGLE_GENAI_API_KEY` are stripped from every launch. `GEMINI_API_KEY` is added back per launch only when the settings that launch reads select `gemini-api-key`. The sign-in check validates the key with Google first. |
 | ACP session model selection | `unstable_setSessionModel` is documented, but the mapping to MuniBot model IDs is unverified | Not used. Only models listed in `Config.Models` (from configured routes) are accepted, and the session's model is passed as `--model <id>` when the ACP process starts. Without `Models`, requests with a model are refused. |
 | Permission requests and pause in ACP | Unverified. Reported as `Unknown` on purpose. Policy that requires mediation fails closed. | The ACP adapter still pauses on permission requests, but MuniBot does not treat that as verified. |
 | Approval mode and sandbox under ACP | `--approval-mode default` is forced. Its ACP behavior and `--sandbox` are unverified. | Recorded as `ControlLimits`. |
 | Cancellation completion bound | Unverified | Uses the ACP adapter's cancel grace and teardown defaults. |
 | Resume | `loadSession` is documented; `resume` semantics are not | The adapter offers resume only when the agent advertises it. |
 | Usage and quota signals | Headless `stats` exists in JSON output; ACP usage and quota signals are unverified. A 429 whose data has `reason: QUOTA_EXHAUSTED` maps to `quota_exhausted`, and any other 429 maps to `rate_limited`. Both the 429 code and the reason string are unverified against Gemini. | Usage is reported as unknown. Throttling is mapped only through this rule. |
-| Credential storage location and refresh | **Confirmed for 0.71.1:** `~/.gemini/oauth_creds.json`, refreshed in place; the home must be writable | Every launch sets `HOME` to the account's provider home. Sandboxes seed a writable home from the stored login. |
+| Credential storage location and refresh | **Confirmed for 0.71.1:** `~/.gemini/oauth_creds.json`, refreshed in place; the home must be writable | Every launch sets `HOME` to a writable home seeded from the stored login (the sandbox tmpfs home, or a disposable directory for host probes). |
 | Pinned versions | 0.71.1 source checked; no live run yet | Pinned versions are required by `New`. |
 
 ## Isolation, approvals and throttling
@@ -106,15 +106,20 @@ recheck them when the pinned version changes.
   so the child HOME is the provider home and no browser is opened. Only the
   pinned executable can be launched. `EnvAllowlist` names host variables
   (default `PATH`).
-- **Sandbox home.** A sandbox's credential mount is read-only, but Gemini
-  writes refreshed tokens and session state under `~/.gemini`. With
-  `Config.CredentialDir` (the mount), each launch first runs a small
-  `/bin/sh` step that copies `.gemini/oauth_creds.json`,
-  `google_accounts.json` and `settings.json` from the mount into the
-  writable tmpfs home (mode `0600`, `umask 077`). It skips missing files and
-  symlinked files, refuses a symlinked source or destination `.gemini`, and
-  fails the launch on a file over 64 KiB. Nothing is written back: the
-  refresh token does not rotate, so the stored login stays valid.
+- **Seeded home.** The stored login (`Config.LoginHome`, the daemon-side
+  `home_dir`) is never the session home, because Gemini writes refreshed
+  tokens, chat records and session state under `~/.gemini`. With
+  `SeedLogin` (sandboxes) or `DisposableHome` (host probes, in a new
+  `os.MkdirTemp` directory removed when the process exits), the daemon reads
+  `.gemini/oauth_creds.json`, `google_accounts.json` and `settings.json` in
+  Go: descriptor-relative opens with `O_NOFOLLOW` (shared with Codex in
+  `internal/workers/loginfile`), regular files only, at most 64 KiB each,
+  size enforced on the open descriptor. A symlinked `.gemini` or file, a
+  FIFO or an oversized file fails the launch. It sends the files on the
+  process's stdin; a small `/bin/sh` step writes them to `$HOME/.gemini`
+  (`umask 077`, refusing a symlinked destination) and execs the CLI, so no
+  login appears in arguments. Nothing is written back: the refresh token
+  does not rotate, so the stored login stays valid.
 - **Approvals.** `--approval-mode default` is fixed. Permission mediation is
   reported `Unknown`, so a policy that requires it is refused. Enable it only
   after it is verified on the pinned build.
@@ -124,25 +129,33 @@ recheck them when the pinned version changes.
 
 ## Sign-in check
 
-With `VerifySignIn`, the account check has two steps. Neither sends a prompt,
-so neither has a model cost.
+With `VerifySignIn`, the account check has up to three steps. None sends a
+prompt, so none has a model cost.
 
-1. **Stored login (no launch).** With `Config.LoginHome` (the daemon-side
-   account home; `serve` passes `home_dir`), MuniBot reads
-   `.gemini/settings.json` (JSON with comments) and, for `oauth-personal`,
-   `.gemini/oauth_creds.json`, without following symlinks and at most 64 KiB
-   each. No selected type, a Google login without a `refresh_token`, or
-   `gemini-api-key` without a forwarded, non-empty `GEMINI_API_KEY` is
-   signed out (`Unsupported`), and the CLI is not started for the check.
-   Every launch (probes and sessions) is also refused with
-   `authentication_required` while Login with Google is selected without a
-   refresh token, or the settings cannot be read, because the CLI would run
-   its interactive sign-in on the ACP stream.
-2. **CLI confirmation.** The CLI runs `initialize` and `session/new` in the
-   account's home (the seeded sandbox home or the host provider home).
-   Success is a positive sign-in. `auth_required` is signed out. Anything
-   else, including a timeout or a token Google rejects, is `Unknown`, which
-   fails closed. Agent output is never included in errors.
+1. **Stored login (no launch).** MuniBot reads `Config.LoginHome` as
+   described in [Seeded home](#isolation-approvals-and-throttling). No
+   selected type, a Google login without a `refresh_token`, or
+   `gemini-api-key` without a non-empty `GEMINI_API_KEY` in the daemon's
+   environment is signed out (`Unsupported`). Every launch (probes and
+   sessions) is also refused with `authentication_required` while Login with
+   Google is selected without a refresh token, because the CLI would run its
+   interactive sign-in on the ACP stream, and with
+   `configuration_invalid` when the login cannot be read safely.
+2. **API key (only for `gemini-api-key`).** Gemini 0.71.1 accepts any
+   non-empty key in `session/new`, so the daemon validates it itself with
+   `GET https://generativelanguage.googleapis.com/v1beta/models?pageSize=1`
+   and the `x-goog-api-key` header (no generation, no redirects, within the
+   probe timeout; the key is never logged). `200` passes; `400`, `401` and
+   `403` are signed out; anything else is `Unknown`. This request is from
+   the daemon host. Sessions in a sandbox also need
+   `generativelanguage.googleapis.com` in the egress allowlist.
+3. **CLI confirmation.** The ACP probe runs `session/new` on the same
+   connection the session will use (in its seeded home), and Start reuses
+   that session, so no extra process is started or killed. Killing a
+   process under Docker stops its whole sandbox. Success is a positive
+   sign-in. `auth_required` is signed out. Anything else, including a
+   timeout or a token Google rejects, is `Unknown`, which fails closed.
+   Agent output is never included in errors.
 
 A positive result is cached per account and CLI version for
 `Config.AuthCacheTTL` (default 10m) and dropped on an authentication error.
@@ -154,8 +167,8 @@ Login with Google, or put
 login. Keep the default plaintext file storage; a keychain login cannot be
 copied into a sandbox. For the metered API key route, select
 `gemini-api-key` in that account's settings and set `GEMINI_API_KEY` in the
-daemon's environment. A Google login whose refresh token was revoked passes
-step 1 and fails step 2 as `Unknown` (the CLI falls back to the interactive
+daemon's environment (it is validated as in step 2). A Google login whose refresh token was revoked passes
+step 1 and fails step 3 as `Unknown` (the CLI falls back to the interactive
 flow); sign in again.
 
 ## Enabling the adapter

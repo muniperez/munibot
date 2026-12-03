@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -183,7 +186,26 @@ func TestContract(t *testing.T) {
 	})
 }
 
-func TestSignedOutLoginSkipsSignInLaunch(t *testing.T) {
+// writeLogin creates home/.gemini with the given files.
+func writeLogin(t *testing.T, home string, files map[string]string) {
+	t.Helper()
+	dir := filepath.Join(home, ".gemini")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+const (
+	oauthSettings = `{"security":{"auth":{"selectedType":"oauth-personal"}}}`
+	signedInCreds = `{"refresh_token":"synthetic-refresh"}`
+)
+
+func TestSignedOutLoginCreatesNoSession(t *testing.T) {
 	peer := acptest.New(acptest.Options{AgentVersion: version})
 	c := config(t, peer)
 	c.AuthCheck = nil
@@ -200,10 +222,55 @@ func TestSignedOutLoginSkipsSignInLaunch(t *testing.T) {
 	if caps.Authentication != workers.Unsupported {
 		t.Fatalf("authentication = %v, want unsupported", caps.Authentication)
 	}
-	// Only the capability probe's own initialize ran; the stored login
-	// showed the account signed out without a sign-in launch.
-	if n := len(peer.Launches()); n != 1 {
-		t.Fatalf("%d launches, want 1", n)
+	if l, s := len(peer.Launches()), peer.Sessions(); l != 1 || s != 0 {
+		t.Fatalf("%d launches and %d sessions, want 1 and 0", l, s)
+	}
+}
+
+// TestSignInRunsOnTheSessionConnection: the sign-in check uses the launch's
+// own ACP connection, and Start reuses the session it created, so no second
+// process is started (or killed: in a sandbox, a kill stops the container).
+func TestSignInRunsOnTheSessionConnection(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		opts acptest.Options
+		want workers.ErrorKind
+	}{
+		{"signed in", acptest.Options{AgentVersion: version}, ""},
+		{"signed out", acptest.Options{AgentVersion: version, NewSessionError: acpsdk.NewAuthRequired(nil)}, workers.ErrAuthenticationRejected},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			peer := acptest.New(tt.opts)
+			c := config(t, peer)
+			c.AuthCheck = nil
+			c.VerifySignIn = true
+			c.LoginHome = t.TempDir()
+			writeLogin(t, c.LoginHome, map[string]string{"settings.json": oauthSettings, "oauth_creds.json": signedInCreds})
+			w, err := gemini.New(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := w.Start(t.Context(), request(t))
+			if tt.want != "" {
+				if !errors.Is(err, tt.want) {
+					t.Fatalf("Start error = %v, want %s", err, tt.want)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				for range s.Events() {
+				}
+				_ = s.Close()
+				if n := peer.Sessions(); n != 1 {
+					t.Fatalf("%d sessions, want the sign-in session reused", n)
+				}
+			}
+			if n := len(peer.Launches()); n != 1 {
+				t.Fatalf("%d launches, want 1", n)
+			}
+			verifyLaunches(peer)(t)
+		})
 	}
 }
 
@@ -413,15 +480,56 @@ func TestSessionModelIsPassedToCLI(t *testing.T) {
 	}
 }
 
-// TestSandboxHomeIsSeededFromCredentialMount: in a sandbox the account's
-// login is a read-only credential mount, which need not exist on the host.
-// HOME must be the writable sandbox home and each launch must seed it from
-// the mount's .gemini before running the pinned CLI.
-func TestSandboxHomeIsSeededFromCredentialMount(t *testing.T) {
-	const mount, home = "/run/munibot/credentials/gemini", "/home/worker"
+// seedCapture records the first stdin write of each launch (the seeded
+// login) and passes the rest to the fake ACP peer.
+type seedCapture struct {
+	peer  *acptest.Peer
+	mu    sync.Mutex
+	seeds [][]byte
+}
+
+func (c *seedCapture) Start(ctx context.Context, req workers.LaunchRequest) (workers.Process, error) {
+	p, err := c.peer.Start(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return &seedProcess{Process: p, c: c}, nil
+}
+
+type seedProcess struct {
+	workers.Process
+	c      *seedCapture
+	seeded bool
+}
+
+func (p *seedProcess) Stdin() io.WriteCloser { return seedWriter{p} }
+
+type seedWriter struct{ p *seedProcess }
+
+func (w seedWriter) Write(b []byte) (int, error) {
+	if !w.p.seeded {
+		w.p.seeded = true
+		w.p.c.mu.Lock()
+		w.p.c.seeds = append(w.p.c.seeds, slices.Clone(b))
+		w.p.c.mu.Unlock()
+		return len(b), nil
+	}
+	return w.p.Process.Stdin().Write(b)
+}
+
+func (w seedWriter) Close() error { return w.p.Process.Stdin().Close() }
+
+// TestSandboxHomeIsSeededFromStoredLogin: in a sandbox HOME is the writable
+// tmpfs home, and each launch seeds it through stdin with the login the
+// daemon read from LoginHome, before running the pinned CLI.
+func TestSandboxHomeIsSeededFromStoredLogin(t *testing.T) {
+	const home = "/home/worker"
 	peer := acptest.New(acptest.Options{AgentVersion: version})
+	capture := &seedCapture{peer: peer}
 	c := config(t, peer)
-	c.ProviderHome, c.CredentialDir = home, mount
+	c.Launcher = capture
+	c.ProviderHome, c.LoginHome, c.SeedLogin = home, t.TempDir(), true
+	writeLogin(t, c.LoginHome, map[string]string{"settings.json": oauthSettings, "oauth_creds.json": signedInCreds})
 	w, err := gemini.New(c)
 	if err != nil {
 		t.Fatal(err)
@@ -436,14 +544,23 @@ func TestSandboxHomeIsSeededFromCredentialMount(t *testing.T) {
 		t.Fatal("no launch")
 	}
 	for _, l := range launches {
-		if len(l.Args) != 11 || l.Executable != "/usr/bin/env" ||
-			!slices.Equal(l.Args[:3], []string{"HOME=" + home, "NO_BROWSER=true", "/bin/sh"}) ||
-			!slices.Equal(l.Args[5:], []string{"gemini-login", mount + "/.gemini", executable, "--approval-mode", "default", "--acp"}) {
+		if len(l.Args) != 10 || l.Executable != "/usr/bin/env" ||
+			!slices.Equal(l.Args[:4], []string{"HOME=" + home, "NO_BROWSER=true", "/bin/sh", "-c"}) ||
+			!slices.Equal(l.Args[5:], []string{"gemini-seed", executable, "--approval-mode", "default", "--acp"}) {
 			t.Errorf("unexpected launch: %+v", l)
 		}
+		if strings.Contains(strings.Join(l.Args, " "), "synthetic-refresh") {
+			t.Error("login appeared in launch arguments")
+		}
 	}
-	c.CredentialDir = home
+	want := fmt.Sprintf("%d\n%s0\n%d\n%s", len(signedInCreds), signedInCreds, len(oauthSettings), oauthSettings)
+	capture.mu.Lock()
+	defer capture.mu.Unlock()
+	if len(capture.seeds) != len(launches) || string(capture.seeds[0]) != want {
+		t.Fatalf("seeds = %q", capture.seeds)
+	}
+	c.LoginHome = ""
 	if _, err := gemini.New(c); err == nil {
-		t.Fatal("credential directory equal to the provider home was accepted")
+		t.Fatal("seeding without a login home was accepted")
 	}
 }
