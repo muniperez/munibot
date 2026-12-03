@@ -144,7 +144,7 @@ func releaseShell(s settings) string {
 		`}`,
 		`verify_release() {`,
 		`  echo ` + shellQuote(s.checksumsSHA+"  checksums.txt") + ` | (cd "$1" && sha256sum --check --status -) || { echo "checksums.txt in $1 does not match the approved digest" >&2; return 1; }`,
-		`  line=$(awk -v name="$archive" '$2 == name { line = $0; n++ } END { if (n != 1) exit 1; print line }' "$1/checksums.txt") || { echo "checksums.txt has no single entry for $archive" >&2; return 1; }`,
+		`  line=$(awk -v name="$archive" ` + shellQuote(checksumEntryAWK) + ` "$1/checksums.txt") || { echo "checksums.txt has no single entry for $archive" >&2; return 1; }`,
 		`  printf '%s\n' "$line" | (cd "$1" && sha256sum --check --status -) || { echo "$archive in $1 does not match checksums.txt" >&2; return 1; }`,
 		`}`,
 	}, "\n")
@@ -199,47 +199,32 @@ func munibotStage(cfg *Config) *stage {
 				Name: "munibot.apply",
 				Script: script(
 					`umask 077`,
-					`dir=/run/munibot-seed/release`,
-					`rm -rf "$dir"`,
-					`install -d -m 0700 /run/munibot-seed "$dir"`,
+					// A private directory per invocation, under a lock shared
+					// with the local artifact upload, so a concurrent run can't
+					// replace files after they are verified.
+					seedLockShell,
+					`dir=$(mktemp -d /run/munibot-seed/release.XXXXXX)`,
 					`trap 'rm -rf "$dir"; if [ -e `+configPath+`.seed-hold ]; then mv -f `+configPath+`.seed-hold `+configPath+`; fi' EXIT`,
 					releaseShell(h.s),
 					`release_url=`+shellQuote(fmt.Sprintf(releaseDownloadURL, h.s.release)),
+					localFetchShell(h.s),
 					`fetch `+shellQuote(fmt.Sprintf(installScriptURL, h.s.release))+` "$dir/install.sh"`,
 					`echo `+shellQuote(h.s.installerSHA+"  install.sh")+` | (cd "$dir" && sha256sum --check --status -) || { echo "install.sh does not match the approved digest" >&2; exit 4; }`,
 					`fetch "$release_url/checksums.txt" "$dir/checksums.txt"`,
 					`fetch "$release_url/$archive" "$dir/$archive"`,
 					`verify_release "$dir" || exit 4`,
 					`tar -xzf "$dir/$archive" -C "$dir" munibot`,
+					// Re-check under the lock: another run may have installed
+					// since this stage's check.
+					`if [ -e /usr/local/bin/munibot ] && ! cmp -s "$dir/munibot" /usr/local/bin/munibot; then echo "/usr/local/bin/munibot is not the verified MuniBot $tag binary (another run may have installed a different version); remove it or upgrade separately" >&2; exit 4; fi`,
 					// install.sh restarts the service when a config exists; hold
 					// it aside so nothing from the release runs before the
 					// post-install check.
 					`if [ -e `+configPath+` ]; then mv -f `+configPath+` `+configPath+`.seed-hold; fi`,
-					// The installer downloads the assets again; its curl is a
-					// shim that records a definitive not-found, which maps to
-					// operator action like fetch does.
-					`real_curl=$(command -v curl)`,
-					`install -d -m 0700 "$dir/bin"`,
-					`cat > "$dir/bin/curl" <<'SHIM'`,
-					`#!/bin/sh`,
-					// Record only the status and the requested URL; the effective
-					// URL after a redirect may carry a signed query string.
-					`out=$("$REAL_CURL" -q "$@" -w '%{http_code}') && exit 0`,
-					`rc=$?`,
-					`case "$out" in 404|410)`,
-					`  for a in "$@"; do case "$a" in https://*) printf '%s %s\n' "$out" "${a%%\?*}" > "$SEED_NOTFOUND"; break ;; esac; done ;;`,
-					`esac`,
-					`exit $rc`,
-					`SHIM`,
-					`chmod 0700 "$dir/bin/curl"`,
-					`PATH="$dir/bin:$PATH" REAL_CURL="$real_curl" SEED_NOTFOUND="$dir/notfound" sh "$dir/install.sh" "$tag" || {`,
-					`  rc=$?`,
-					`  if [ -s "$dir/notfound" ]; then`,
-					`    echo "pinned artifact not found (HTTP $(cat "$dir/notfound")) (release $tag); restore or publish the same artifact and resume, or create a new plan for a different pin" >&2`,
-					`    exit 4`,
-					`  fi`,
-					`  exit $rc`,
-					`}`,
+					// Install offline from the files verified above, in both
+					// release modes; the installer must not download them again.
+					`grep -q MUNIBOT_RELEASE_DIR "$dir/install.sh" || { echo "install.sh for $tag cannot install from verified files (MUNIBOT_RELEASE_DIR); pin a release whose installer supports it" >&2; exit 4; }`,
+					`MUNIBOT_RELEASE_DIR="$dir" sh "$dir/install.sh" "$tag"`,
 					`if ! verify_release "$cache" || ! cmp -s "$dir/munibot" /usr/local/bin/munibot; then`,
 					`  systemctl disable --now munibot.service >/dev/null 2>&1 || true`,
 					`  rm -f /usr/local/bin/munibot`,

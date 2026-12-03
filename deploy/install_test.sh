@@ -160,6 +160,17 @@ mkdir -p "$INSTALL_TEST_SANDBOX"
 grep -F '/usr/local/bin/munibot' "$INSTALL_TEST_SANDBOX/install.log" >/dev/null
 grep -F '/etc/systemd/system/munibot.service' "$INSTALL_TEST_SANDBOX/install.log" >/dev/null
 
+# A staged release directory is installed without downloading anything.
+export INSTALL_TEST_SANDBOX="$work_dir/local-sandbox"
+export INSTALL_TEST_BASE_URL="$server_url/missing/releases"
+export XDG_CACHE_HOME="$work_dir/local-cache"
+mkdir -p "$INSTALL_TEST_SANDBOX"
+MUNIBOT_RELEASE_DIR="$work_dir/good" "$repo_root/deploy/install.sh" "$tag" >"$work_dir/local.log" 2>&1 || {
+  cat "$work_dir/local.log" >&2
+  exit 1
+}
+grep -F '/usr/local/bin/munibot' "$INSTALL_TEST_SANDBOX/install.log" >/dev/null
+
 export INSTALL_TEST_SANDBOX="$work_dir/bad-sandbox"
 export INSTALL_TEST_BASE_URL="$server_url/bad/releases"
 export XDG_CACHE_HOME="$work_dir/bad-cache"
@@ -171,4 +182,4 @@ fi
 grep -F 'checksum verification failed' "$work_dir/bad.log" >/dev/null
 test ! -f "$INSTALL_TEST_SANDBOX/install.log"
 
-printf 'installer accepted a valid checksum and rejected an invalid checksum\n'
+printf 'installer accepted a valid checksum and a staged release directory, and rejected an invalid checksum\n'

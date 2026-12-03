@@ -169,6 +169,25 @@ age -r <recipient> munibot.dump > munibot.dump.age
 
 **Restore order:** provision or reuse a host with the same pinned `munibot` version; restore config, secret files, and Tailscale state; stop `munibot`; restore the database (`pg_restore --clean --if-exists`); start `munibot`; verify. **Restore check:** `/readyz` returns `ready`; the console loads over the tailnet and the Jobs page lists prior jobs; `systemctl status munibot` shows no restart loop. Rehearse a restore before relying on a backup. Back up before every upgrade.
 
+## Seed release artifacts
+
+`munibot seed` installs one pinned MuniBot release on the new host. The `release` block of the seed config picks where it comes from. Stage `bootstrap.release` checks it during `seed plan`, again when `seed apply` starts, and again before `seed resume` creates or repairs any provider resource, before any provider call, so a release that can't be installed never leaves you with a billable server.
+
+**Published release (default).** Set `release.version`, `release.installer_sha256` (the SHA-256 of the tag's `deploy/install.sh`), and `release.checksums_sha256` (the SHA-256 of the release's `checksums.txt`). The release must already be published on GitHub. Plan downloads the installer and `checksums.txt`, compares them with the pinned digests, and probes the linux archive for the server's architecture. The architecture comes from `hetzner.server_type`: the `cax` family is `arm64` and every other family is `amd64`. The installer must support offline installs (`MUNIBOT_RELEASE_DIR`); releases whose installer doesn't fail this check. During apply, `bootstrap.munibot` downloads the installer, `checksums.txt`, and the archive once, verifies them, and runs the installer offline from those verified files, so nothing is downloaded twice. The plan shows the result as the `release availability` check:
+
+- `passed`: the release is verified for the server's architecture.
+- `failed`: plan names the missing or mismatched asset, its URL, and the HTTP status or digest; a redirect target such as a signed download URL is never shown. Apply and resume print the same details, refuse the plan, and create nothing. Publish the release, pin one that's published, or use local artifacts.
+
+**Local artifacts (pre-release validation).** To validate a build that isn't published, build the linux archive for the server's architecture from the checkout, for example with `goreleaser release --snapshot --clean`. Then point the config at the archive and at the repo installer, and leave out `version`, `installer_sha256`, and `checksums_sha256`:
+
+```yaml
+release:
+  local_archive: dist/munibot_0.1.0-SNAPSHOT-abc1234_linux_amd64.tar.gz  # GoReleaser name; no other layout is accepted
+  local_installer: deploy/install.sh
+```
+
+Relative paths resolve against the config file's directory. Plan derives the release tag from the archive name. It records the SHA-256 of the archive, of the installer, and of a one-line `checksums.txt` that seed generates for the archive, and all three are part of the digest. If you rebuild either file after planning, apply is refused as stale; plan again. During apply, `bootstrap.release` uploads the three files over the pinned bootstrap SSH connection to `/var/lib/munibot-seed/artifacts/<tag>/` and verifies them on the host. `bootstrap.munibot` then installs from there, with no download and the same post-install verification. The host architecture must match the archive. If it doesn't, the stage stops for operator action. The installer must support `MUNIBOT_RELEASE_DIR`; use `deploy/install.sh` from the same checkout.
+
 ## Upgrades
 
 Upgrades are explicit; nothing upgrades itself, and resuming a seed run never changes an installed version.
@@ -222,4 +241,5 @@ What to do about it:
 | `/readyz` is 503 | Read `journalctl -u munibot` for `not ready`; usually Postgres is unreachable or `database.url` is wrong. |
 | Provider is not selectable | Check the account `version` equals the attested version, the `transport` is attested, and the provider is in `workers.enabled`. |
 | Labeled issue ignored | The label must be `munibot`, the issue repo must match a configured project's `repo`, the labeler's GitHub identity must be linked to the owner, and the GitHub App must be installed on the repo. |
+| Seed plan blocked on `release availability` | The pinned release, its installer, or an archive is not published, or a digest is wrong. The detail names the asset and URL. Publish it, fix the digest, or use local artifacts (see [Seed release artifacts](#seed-release-artifacts)). Nothing was created. |
 | Enrollment code expired | Codes are single-use and valid for 1 hour by default. Run `munibot seed resume RUN_ID --digest DIGEST` for the existing run (same digest as the original approval); it continues the run and delivers a new code on your terminal. |

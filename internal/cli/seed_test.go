@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -529,4 +531,64 @@ func (*outputStage) Apply(ctx context.Context, sc *seed.StageContext) error {
 		return err
 	}
 	return sc.RecordOutput(ctx, bootstrap.OutputTailnetSSHKeys, "ssh-ed25519 AAAA")
+}
+
+func TestSeedConfigLocalReleaseArtifacts(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "munibot_0.1.0-SNAPSHOT-abc1234_linux_amd64.tar.gz"), []byte("archive"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "install.sh"), []byte("#!/bin/sh\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	local := func(s string) string {
+		s = strings.Replace(s, "  version: v0.1.0\n", "", 1)
+		s = regexp.MustCompile(`  (installer|checksums)_sha256: \w+\n`).ReplaceAllString(s, "")
+		return strings.Replace(s, "release:\n", "release:\n  local_archive: "+filepath.Join(dir, "munibot_0.1.0-SNAPSHOT-abc1234_linux_amd64.tar.gz")+"\n  local_installer: "+filepath.Join(dir, "install.sh")+"\n", 1)
+	}
+	c, err := loadSeedConfig(writeSeedConfig(t, local))
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, err := c.inputs(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := func(b string) string { h := sha256.Sum256([]byte(b)); return hex.EncodeToString(h[:]) }
+	want := map[string]string{
+		bootstrap.SettingReleaseSource:   bootstrap.ReleaseSourceLocal,
+		bootstrap.SettingReleaseVersion:  "v0.1.0-SNAPSHOT-abc1234",
+		bootstrap.SettingArchiveSHA256:   sum("archive"),
+		bootstrap.SettingInstallerSHA256: sum("#!/bin/sh\n"),
+		bootstrap.SettingChecksumsSHA256: sum(sum("archive") + "  munibot_0.1.0-SNAPSHOT-abc1234_linux_amd64.tar.gz\n"),
+	}
+	for k, v := range want {
+		if in.Settings[k] != v {
+			t.Errorf("%s = %q, want %q", k, in.Settings[k], v)
+		}
+	}
+
+	// A pinned version that disagrees with the archive is rejected.
+	c, err = loadSeedConfig(writeSeedConfig(t, func(s string) string {
+		return strings.Replace(local(s), "release:\n", "release:\n  version: v0.2.0\n", 1)
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.inputs(dir); err == nil || !strings.Contains(err.Error(), "release.version") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestSeedHetznerServerArch(t *testing.T) {
+	for _, c := range []struct{ typ, want string }{
+		{"cx22", "amd64"},
+		{"CAX11", "arm64"},
+		{"cpx31", "amd64"},
+		{"", ""},
+	} {
+		if got := (seedHetznerConfig{ServerType: c.typ}).serverArch(); got != c.want {
+			t.Errorf("serverArch(%q) = %q, want %q", c.typ, got, c.want)
+		}
+	}
 }

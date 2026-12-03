@@ -297,12 +297,28 @@ func (e *Engine) preflight(ctx context.Context, run *Run, d Digest) error {
 	if err != nil {
 		return fmt.Errorf("re-check plan preconditions: %w", err)
 	}
+	// A precondition that now fails, such as a pinned artifact that has
+	// disappeared, is reported with its details rather than as a stale plan.
+	if b := fresh.Blockers(); len(b) > 0 {
+		return &BlockedError{Blockers: b}
+	}
 	fd, err := ComputeDigest(fresh)
 	if err != nil {
 		return err
 	}
 	if fd != d {
 		return &StaleError{Changes: Diff(run.Plan, fresh)}
+	}
+	return nil
+}
+
+// recheckBlockers re-runs every stage's Describe and refuses to continue
+// while a blocking check fails. The digest is not compared: approved effects
+// are fixed and stages re-check their own postconditions.
+func (e *Engine) recheckBlockers(ctx context.Context, run *Run) error {
+	fresh, err := e.describe(ctx, run.ID, run.Plan.Inputs)
+	if err != nil {
+		return fmt.Errorf("re-check plan preconditions: %w", err)
 	}
 	if b := fresh.Blockers(); len(b) > 0 {
 		return &BlockedError{Blockers: b}
@@ -344,14 +360,16 @@ func (e *Engine) Apply(ctx context.Context, req ApplyRequest) (*Run, error) {
 		run.Approval = &Approval{Digest: d, Actor: req.Actor, At: e.now().UTC()}
 		e.logger.Info("seed plan approved", "run_id", run.ID, "digest", d)
 	}
-	return e.execute(ctx, run)
+	return e.execute(ctx, run, false)
 }
 
 // Resume continues an interrupted, blocked, or recoverably failed run that
 // was approved with the same digest. Every stage's postcondition is
 // re-checked; execution continues from the first unsatisfied one. Resume
 // never re-plans: if desired effects must change, create a new plan. If no
-// stage attempt was recorded yet, the full apply preflight runs again.
+// stage attempt was recorded yet, the full apply preflight runs again;
+// otherwise blocking checks are re-run before the first provisioning Apply
+// (see execute).
 func (e *Engine) Resume(ctx context.Context, req ApplyRequest) (*Run, error) {
 	if err := ValidateRunID(req.RunID); err != nil {
 		return nil, err
@@ -375,16 +393,34 @@ func (e *Engine) Resume(ctx context.Context, req ApplyRequest) (*Run, error) {
 		if err := e.preflight(ctx, run, d); err != nil {
 			return run, err
 		}
+		e.logger.Info("seed run resuming", "run_id", run.ID, "state", run.State)
+		return e.execute(ctx, run, false)
 	}
 	e.logger.Info("seed run resuming", "run_id", run.ID, "state", run.State)
-	return e.execute(ctx, run)
+	return e.execute(ctx, run, true)
 }
 
-func (e *Engine) execute(ctx context.Context, run *Run) (*Run, error) {
+// execute runs the plan's stages in order. With recheck, which resume of a
+// started run sets, blocking checks are re-run once before the first
+// provisioning Apply, including drift repair of a stage that had succeeded,
+// so a precondition that failed since approval stops the run before any
+// provider mutation.
+func (e *Engine) execute(ctx context.Context, run *Run, recheck bool) (*Run, error) {
+	gate := func() error {
+		if !recheck {
+			return nil
+		}
+		recheck = false
+		return e.recheckBlockers(ctx, run)
+	}
 	for _, sp := range run.Plan.Stages {
 		stage := e.byName[sp.Name]
 		rec := run.Stage(sp.Name)
-		if err := e.runStage(ctx, run, stage, sp, rec); err != nil {
+		if err := e.runStage(ctx, run, stage, sp, rec, gate); err != nil {
+			var blocked *BlockedError
+			if errors.As(err, &blocked) {
+				return run, blocked
+			}
 			return run, e.fail(ctx, run, sp.Name, err)
 		}
 	}
@@ -427,7 +463,7 @@ func missingRecords(run *Run, sp StagePlan) []string {
 	return missing
 }
 
-func (e *Engine) runStage(ctx context.Context, run *Run, stage Stage, sp StagePlan, rec *StageRecord) error {
+func (e *Engine) runStage(ctx context.Context, run *Run, stage Stage, sp StagePlan, rec *StageRecord, gate func() error) error {
 	if rec.Status == StageSucceeded {
 		ok, err := stage.Check(ctx, e.stageContext(run, sp, rec.Attempts))
 		if err == nil && ok && len(missingRecords(run, sp)) == 0 {
@@ -449,7 +485,7 @@ func (e *Engine) runStage(ctx context.Context, run *Run, stage Stage, sp StagePl
 		if _, err := e.append(ctx, Event{RunID: run.ID, Type: EventStageStarted, Stage: sp.Name, Attempt: rec.Attempts}); err != nil {
 			return err
 		}
-		applied, err := e.attempt(ctx, stage, sc)
+		applied, err := e.attempt(ctx, stage, sc, gate)
 		if err == nil {
 			if missing := missingRecords(run, sp); len(missing) > 0 {
 				err = fmt.Errorf("%w: %s", ErrMissingRecord, strings.Join(missing, ", "))
@@ -482,13 +518,18 @@ func (e *Engine) runStage(ctx context.Context, run *Run, stage Stage, sp StagePl
 
 // attempt runs one Check → Apply → Check cycle. applied reports whether
 // Apply was called.
-func (e *Engine) attempt(ctx context.Context, stage Stage, sc *StageContext) (applied bool, err error) {
+func (e *Engine) attempt(ctx context.Context, stage Stage, sc *StageContext, gate func() error) (applied bool, err error) {
 	ok, err := stage.Check(ctx, sc)
 	if err != nil {
 		return false, fmt.Errorf("check: %w", err)
 	}
 	if ok {
 		return false, nil
+	}
+	if sc.Stage.Phase == StateProvisioning {
+		if err := gate(); err != nil {
+			return false, err
+		}
 	}
 	if err := stage.Apply(ctx, sc); err != nil {
 		return true, fmt.Errorf("apply: %w", err)
