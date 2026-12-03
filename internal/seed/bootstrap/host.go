@@ -199,9 +199,11 @@ func munibotStage(cfg *Config) *stage {
 				Name: "munibot.apply",
 				Script: script(
 					`umask 077`,
-					`dir=/run/munibot-seed/release`,
-					`rm -rf "$dir"`,
-					`install -d -m 0700 /run/munibot-seed "$dir"`,
+					// A private directory per invocation, under a lock shared
+					// with the local artifact upload, so a concurrent run can't
+					// replace files after they are verified.
+					seedLockShell,
+					`dir=$(mktemp -d /run/munibot-seed/release.XXXXXX)`,
 					`trap 'rm -rf "$dir"; if [ -e `+configPath+`.seed-hold ]; then mv -f `+configPath+`.seed-hold `+configPath+`; fi' EXIT`,
 					releaseShell(h.s),
 					`release_url=`+shellQuote(fmt.Sprintf(releaseDownloadURL, h.s.release)),

@@ -297,12 +297,41 @@ func (e *Engine) preflight(ctx context.Context, run *Run, d Digest) error {
 	if err != nil {
 		return fmt.Errorf("re-check plan preconditions: %w", err)
 	}
+	// A precondition that now fails, such as a pinned artifact that has
+	// disappeared, is reported with its details rather than as a stale plan.
+	if b := fresh.Blockers(); len(b) > 0 {
+		return &BlockedError{Blockers: b}
+	}
 	fd, err := ComputeDigest(fresh)
 	if err != nil {
 		return err
 	}
 	if fd != d {
 		return &StaleError{Changes: Diff(run.Plan, fresh)}
+	}
+	return nil
+}
+
+// recheckBlockers re-runs every stage's Describe on resume of a started run
+// that still has provider mutations ahead, and refuses to continue while a
+// blocking check fails. The digest is not compared: approved effects are
+// fixed and later stages re-check their own postconditions.
+func (e *Engine) recheckBlockers(ctx context.Context, run *Run) error {
+	pending := false
+	for _, sp := range run.Plan.Stages {
+		if sp.Phase != StateProvisioning {
+			continue
+		}
+		if rec := run.Stage(sp.Name); rec == nil || rec.Status != StageSucceeded {
+			pending = true
+		}
+	}
+	if !pending {
+		return nil
+	}
+	fresh, err := e.describe(ctx, run.ID, run.Plan.Inputs)
+	if err != nil {
+		return fmt.Errorf("re-check plan preconditions: %w", err)
 	}
 	if b := fresh.Blockers(); len(b) > 0 {
 		return &BlockedError{Blockers: b}
@@ -351,7 +380,10 @@ func (e *Engine) Apply(ctx context.Context, req ApplyRequest) (*Run, error) {
 // was approved with the same digest. Every stage's postcondition is
 // re-checked; execution continues from the first unsatisfied one. Resume
 // never re-plans: if desired effects must change, create a new plan. If no
-// stage attempt was recorded yet, the full apply preflight runs again.
+// stage attempt was recorded yet, the full apply preflight runs again;
+// otherwise, while a provisioning stage is unfinished, blocking checks are
+// re-run so a precondition that failed since approval stops the resume
+// before any provider mutation.
 func (e *Engine) Resume(ctx context.Context, req ApplyRequest) (*Run, error) {
 	if err := ValidateRunID(req.RunID); err != nil {
 		return nil, err
@@ -375,6 +407,8 @@ func (e *Engine) Resume(ctx context.Context, req ApplyRequest) (*Run, error) {
 		if err := e.preflight(ctx, run, d); err != nil {
 			return run, err
 		}
+	} else if err := e.recheckBlockers(ctx, run); err != nil {
+		return run, err
 	}
 	e.logger.Info("seed run resuming", "run_id", run.ID, "state", run.State)
 	return e.execute(ctx, run)

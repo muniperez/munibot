@@ -101,6 +101,10 @@ const (
 	// SettingArchiveSHA256 is the hex SHA-256 of the local archive. Local
 	// artifact mode only.
 	SettingArchiveSHA256 = "release_archive_sha256"
+	// SettingServerArch is the linux architecture of the selected server
+	// type, amd64 or arm64. Required; the release must include the archive
+	// for it.
+	SettingServerArch = "server_arch"
 )
 
 // Release sources. See [SettingReleaseSource].
@@ -332,6 +336,8 @@ type settings struct {
 	archiveSHA     string
 	archiveName    string
 	localArch      string
+	// serverArch is the selected server type's architecture.
+	serverArch string
 }
 
 func parseSettings(in seed.Inputs) (settings, []error) {
@@ -345,6 +351,7 @@ func parseSettings(in seed.Inputs) (settings, []error) {
 		installerSHA: in.Settings[SettingInstallerSHA256],
 		checksumsSHA: in.Settings[SettingChecksumsSHA256],
 		source:       in.Settings[SettingReleaseSource],
+		serverArch:   in.Settings[SettingServerArch],
 	}
 	if !releasePattern.MatchString(s.release) {
 		errs = append(errs, fmt.Errorf("settings.%s must be a pinned release tag such as v1.2.3, got %q", SettingReleaseVersion, s.release))

@@ -665,6 +665,19 @@ func terminalPassword(prompt string) (string, error) {
 	return strings.TrimSpace(string(b)), nil
 }
 
+// seedHetznerConfig is the hetzner block of the seed config.
+type seedHetznerConfig struct {
+	ServerType string `yaml:"server_type"`
+	// Architecture is the server type's linux architecture, amd64 or
+	// arm64. Optional; derived from ServerType when empty.
+	Architecture        string `yaml:"architecture"`
+	Image               string `yaml:"image"`
+	ServerName          string `yaml:"server_name"`
+	SSHPublicKeyFile    string `yaml:"ssh_public_key_file"`
+	BootstrapSSH        bool   `yaml:"bootstrap_ssh"`
+	BootstrapSSHSources string `yaml:"bootstrap_ssh_sources"`
+}
+
 // seedConfig is the non-secret operator input file. Secrets appear only as
 // references.
 type seedConfig struct {
@@ -673,15 +686,8 @@ type seedConfig struct {
 		Project string `yaml:"project"`
 		Region  string `yaml:"region"`
 	} `yaml:"provider"`
-	Hetzner struct {
-		ServerType          string `yaml:"server_type"`
-		Image               string `yaml:"image"`
-		ServerName          string `yaml:"server_name"`
-		SSHPublicKeyFile    string `yaml:"ssh_public_key_file"`
-		BootstrapSSH        bool   `yaml:"bootstrap_ssh"`
-		BootstrapSSHSources string `yaml:"bootstrap_ssh_sources"`
-	} `yaml:"hetzner"`
-	Access struct {
+	Hetzner seedHetznerConfig `yaml:"hetzner"`
+	Access  struct {
 		NodeName string `yaml:"node_name"`
 		Hostname string `yaml:"hostname"`
 	} `yaml:"access"`
@@ -705,6 +711,21 @@ type seedConfig struct {
 		Source string `yaml:"source"`
 		Ref    string `yaml:"ref"`
 	} `yaml:"secrets"`
+}
+
+// serverArch is the configured architecture or, when unset, the one
+// Hetzner uses for the server type: the CAX family is arm64 (Ampere), every
+// other family is amd64.
+func (h seedHetznerConfig) serverArch() string {
+	switch {
+	case h.Architecture != "":
+		return h.Architecture
+	case h.ServerType == "":
+		return ""
+	case strings.HasPrefix(strings.ToLower(h.ServerType), "cax"):
+		return "arm64"
+	}
+	return "amd64"
 }
 
 func loadSeedConfig(path string) (*seedConfig, error) {
@@ -732,6 +753,7 @@ func (c *seedConfig) inputs(baseDir string) (seed.Inputs, error) {
 		}
 	}
 	set(hetzner.SettingServerType, c.Hetzner.ServerType)
+	set(bootstrap.SettingServerArch, c.Hetzner.serverArch())
 	set(hetzner.SettingImage, c.Hetzner.Image)
 	set(hetzner.SettingServerName, c.Hetzner.ServerName)
 	set(hetzner.SettingBootstrapSSHSources, c.Hetzner.BootstrapSSHSources)

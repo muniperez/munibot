@@ -68,7 +68,11 @@ func (f *fakeRelease) count() int {
 
 // creatingProvider stands in for a billable provider stage and counts
 // create calls.
-type creatingProvider struct{ creates *int }
+type creatingProvider struct {
+	creates *int
+	// failNext, when set, fails the next create without creating.
+	failNext *error
+}
 
 func (creatingProvider) Name() string      { return "fake.server" }
 func (creatingProvider) Phase() seed.State { return seed.StateProvisioning }
@@ -82,6 +86,11 @@ func (p creatingProvider) Check(ctx context.Context, sc *seed.StageContext) (boo
 	return true, sc.RecordOutput(ctx, DefaultAddressOutput, publicIP)
 }
 func (p creatingProvider) Apply(context.Context, *seed.StageContext) error {
+	if p.failNext != nil && *p.failNext != nil {
+		err := *p.failNext
+		*p.failNext = nil
+		return err
+	}
 	*p.creates++
 	return nil
 }
@@ -103,7 +112,7 @@ func newReleaseHarness(t *testing.T) (*harness, *int) {
 	}
 	hs.engine, err = seed.New(seed.Config{
 		Journal: hs.journal,
-		Stages:  append([]seed.Stage{creatingProvider{creates}}, stages...),
+		Stages:  append([]seed.Stage{creatingProvider{creates, &hs.providerFail}}, stages...),
 		Secrets: seed.SecretSourceFunc(func(_ context.Context, ref seed.SecretRef) (seed.Secret, error) {
 			return seed.NewSecret("tskey-auth-synthetic-" + ref.Purpose), nil
 		}),
@@ -126,7 +135,7 @@ func releaseCheck(p *seed.Plan) seed.Check {
 }
 
 func TestMissingReleaseBlocksBeforeProviderCreate(t *testing.T) {
-	for _, missing := range []string{"/deploy/install.sh", "/checksums.txt", "_linux_arm64.tar.gz"} {
+	for _, missing := range []string{"/deploy/install.sh", "/checksums.txt", "_linux_amd64.tar.gz"} {
 		t.Run(missing, func(t *testing.T) {
 			hs, creates := newReleaseHarness(t)
 			hs.release.remove(missing)
@@ -157,15 +166,96 @@ func TestReleaseRemovedAfterPlanBlocksApply(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c := releaseCheck(p); c.Status != seed.CheckPassed || !strings.Contains(c.Detail, "verified") || !strings.Contains(c.Detail, "amd64, arm64") {
+	if c := releaseCheck(p); c.Status != seed.CheckPassed || !strings.Contains(c.Detail, "verified") || !strings.Contains(c.Detail, "linux/amd64") {
 		t.Fatalf("release check = %+v", c)
 	}
 	hs.release.remove("/checksums.txt")
-	if _, err := hs.engine.Apply(context.Background(), seed.ApplyRequest{RunID: p.RunID, Digest: string(d)}); err == nil {
-		t.Fatal("apply succeeded with the release gone")
+	_, err = hs.engine.Apply(context.Background(), seed.ApplyRequest{RunID: p.RunID, Digest: string(d)})
+	var blocked *seed.BlockedError
+	if !errors.As(err, &blocked) || len(blocked.Blockers) != 1 {
+		t.Fatalf("apply err = %v, want the release blocker rather than a stale plan", err)
+	}
+	if detail := blocked.Blockers[0].Detail; !strings.Contains(detail, "HTTP 404") || !strings.Contains(detail, "v1.2.3/checksums.txt") || !strings.Contains(detail, "release.local_archive") {
+		t.Fatalf("blocker detail = %q", detail)
 	}
 	if *creates != 0 {
 		t.Fatalf("provider creates = %d", *creates)
+	}
+}
+
+func TestResumeRechecksReleaseBeforeProviderMutation(t *testing.T) {
+	hs, creates := newReleaseHarness(t)
+	hs.providerFail = errors.New("synthetic provider outage")
+	p, d, err := hs.engine.Plan(context.Background(), testInputs())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hs.engine.Apply(context.Background(), seed.ApplyRequest{RunID: p.RunID, Digest: string(d)}); err == nil {
+		t.Fatal("apply succeeded despite the provider failure")
+	}
+	hs.release.remove("_linux_amd64.tar.gz")
+	_, err = hs.engine.Resume(context.Background(), seed.ApplyRequest{RunID: p.RunID, Digest: string(d)})
+	var blocked *seed.BlockedError
+	if !errors.As(err, &blocked) || !strings.Contains(blocked.Blockers[0].Detail, "HTTP 404") {
+		t.Fatalf("resume err = %v, want the release blocker", err)
+	}
+	if *creates != 0 {
+		t.Fatalf("provider creates = %d", *creates)
+	}
+}
+
+func TestReleaseWithoutServerArchiveBlocks(t *testing.T) {
+	hs, creates := newReleaseHarness(t)
+	hs.release.remove("_linux_amd64.tar.gz")
+	in := testInputs()
+	var kept []string
+	for line := range strings.Lines(checksumsBody) {
+		if !strings.Contains(line, "amd64") {
+			kept = append(kept, line)
+		}
+	}
+	armOnly := strings.Join(kept, "")
+	hs.release.assets[fmt.Sprintf(releaseDownloadURL, "v1.2.3")+"/checksums.txt"] = armOnly
+	in.Settings[SettingChecksumsSHA256] = sha256Hex([]byte(armOnly))
+	p, d, err := hs.engine.Plan(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := releaseCheck(p); c.Status != seed.CheckFailed || !strings.Contains(c.Detail, "linux/amd64") {
+		t.Fatalf("release check = %+v", c)
+	}
+	if _, err := hs.engine.Apply(context.Background(), seed.ApplyRequest{RunID: p.RunID, Digest: string(d)}); err == nil || *creates != 0 {
+		t.Fatalf("apply err = %v, creates = %d", err, *creates)
+	}
+}
+
+// redirectingTransport redirects every request to a signed CDN URL and then
+// fails, as a CDN outage after GitHub's redirect would.
+type redirectingTransport struct{}
+
+func (redirectingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Host == "cdn.example.test" {
+		return nil, errors.New("connection reset by " + r.URL.String())
+	}
+	h := http.Header{"Location": {"https://cdn.example.test/asset?X-Amz-Signature=secret-signature"}}
+	return &http.Response{StatusCode: http.StatusFound, Header: h, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+}
+
+func TestReleaseRequestFailureHidesRedirectURL(t *testing.T) {
+	s, errs := parseSettings(testInputs())
+	if len(errs) > 0 {
+		t.Fatal(errs)
+	}
+	_, err := verifyPublished(context.Background(), &http.Client{Transport: redirectingTransport{}}, s)
+	if err == nil {
+		t.Fatal("verify succeeded")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "secret-signature") || strings.Contains(msg, "cdn.example.test") {
+		t.Fatalf("error leaks the redirect target: %q", msg)
+	}
+	if !strings.Contains(msg, fmt.Sprintf(installScriptURL, "v1.2.3")) || !strings.Contains(msg, "request failed") {
+		t.Fatalf("error = %q, want the artifact URL and a sanitized reason", msg)
 	}
 }
 
@@ -203,6 +293,9 @@ func TestVerifiedReleaseProceeds(t *testing.T) {
 	}
 	if !strings.Contains(cmd, `MUNIBOT_RELEASE_DIR="$dir" sh "$dir/install.sh"`) || strings.Contains(cmd, "SHIM") {
 		t.Error("published install does not run the installer offline from the verified files")
+	}
+	if !strings.Contains(cmd, `dir=$(mktemp -d /run/munibot-seed/release.XXXXXX)`) || !strings.Contains(cmd, "flock -w 600 9") {
+		t.Error("install does not use a private directory under the host seed lock")
 	}
 }
 

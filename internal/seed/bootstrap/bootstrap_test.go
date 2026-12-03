@@ -282,6 +282,7 @@ func testInputs() seed.Inputs {
 			SettingReleaseVersion:  "v1.2.3",
 			SettingInstallerSHA256: installerSHA,
 			SettingChecksumsSHA256: checksumsSHA,
+			SettingServerArch:      "amd64",
 		},
 		Access: seed.Access{Mode: seed.AccessTailscale, NodeName: "munibot", Hostname: daemonDNS},
 		Owner:  seed.Owner{Method: OwnerMethodEnrollmentCode, Identity: ownerLogin},
@@ -304,6 +305,8 @@ type harness struct {
 	runID     string
 	digest    string
 	release   *fakeRelease
+	// providerFail fails the next create of the release harness provider.
+	providerFail error
 }
 
 func newHarness(t *testing.T, h *fakeHost, provider ...providerStage) *harness {

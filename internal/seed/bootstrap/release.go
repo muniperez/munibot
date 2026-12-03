@@ -4,22 +4,24 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/muniperez/munibot/internal/seed"
 )
 
 // releaseArches are the linux architectures the release packaging builds
-// (.goreleaser.yaml). The host's architecture is known only after it is
-// provisioned, so a published release is checked for each one it lists.
+// (.goreleaser.yaml).
 var releaseArches = []string{"amd64", "arm64"}
 
 // localArchivePattern matches the GoReleaser linux archive name.
@@ -33,6 +35,13 @@ const stagingRoot = "/var/lib/munibot-seed/artifacts"
 // to install from a directory of verified files instead of downloading. The
 // munibot stage installs that way in both release modes.
 const offlineInstallMarker = "MUNIBOT_RELEASE_DIR"
+
+// seedLockShell creates the root-only /run/munibot-seed and takes the host
+// lock that serializes artifact uploads and installs across seed runs. The
+// lock is held until the script exits.
+const seedLockShell = `install -d -o root -g root -m 0700 /run/munibot-seed
+exec 9>/run/munibot-seed/lock
+flock -w 600 9 || { echo "another munibot seed run holds /run/munibot-seed/lock on this host; resume after it finishes" >&2; exit 1; }`
 
 const (
 	maxSmallAsset = 1 << 20
@@ -107,11 +116,14 @@ func LocalReleaseSettings(archivePath, installerPath string) (map[string]string,
 
 // parseReleaseSource validates the release source settings into s.
 func parseReleaseSource(in seed.Inputs, s *settings) []error {
+	var errs []error
+	if !slices.Contains(releaseArches, s.serverArch) {
+		errs = append(errs, fmt.Errorf("settings.%s must be the selected server type's architecture, %s; got %q", SettingServerArch, strings.Join(releaseArches, " or "), s.serverArch))
+	}
 	local := []string{SettingLocalArchive, SettingLocalInstaller, SettingArchiveSHA256}
 	switch s.source {
 	case "", ReleaseSourcePublished:
 		s.source = ReleaseSourcePublished
-		var errs []error
 		for _, k := range local {
 			if in.Settings[k] != "" {
 				errs = append(errs, fmt.Errorf("settings.%s applies only when settings.%s is %q", k, SettingReleaseSource, ReleaseSourceLocal))
@@ -120,9 +132,8 @@ func parseReleaseSource(in seed.Inputs, s *settings) []error {
 		return errs
 	case ReleaseSourceLocal:
 	default:
-		return []error{fmt.Errorf("settings.%s must be %q or %q, got %q", SettingReleaseSource, ReleaseSourcePublished, ReleaseSourceLocal, s.source)}
+		return append(errs, fmt.Errorf("settings.%s must be %q or %q, got %q", SettingReleaseSource, ReleaseSourcePublished, ReleaseSourceLocal, s.source))
 	}
-	var errs []error
 	s.localArchive = in.Settings[SettingLocalArchive]
 	s.localInstaller = in.Settings[SettingLocalInstaller]
 	s.archiveSHA = in.Settings[SettingArchiveSHA256]
@@ -136,6 +147,8 @@ func parseReleaseSource(in seed.Inputs, s *settings) []error {
 		errs = append(errs, fmt.Errorf("settings.%s must be the absolute path of a linux archive named munibot_<version>_linux_<amd64|arm64>.tar.gz", SettingLocalArchive))
 	case "v"+m[1] != s.release:
 		errs = append(errs, fmt.Errorf("settings.%s %s does not match the release tag %s", SettingLocalArchive, s.archiveName, s.release))
+	case s.serverArch != "" && m[2] != s.serverArch:
+		errs = append(errs, fmt.Errorf("settings.%s %s is for linux/%s, but the selected server type is %s; build the linux/%s archive or pick a matching server type", SettingLocalArchive, s.archiveName, m[2], s.serverArch, s.serverArch))
 	default:
 		s.localArch = m[2]
 	}
@@ -200,8 +213,8 @@ func (st *releaseStageT) Describe(ctx context.Context, pc seed.PlanContext) (see
 		sp.Compensation = "None needed; uploads are verified by digest and resume re-uploads anything missing."
 		return sp, nil
 	}
-	sp.Summary = fmt.Sprintf("Before any provider mutation, verify that MuniBot %s is published: deploy/install.sh at %s and checksums.txt at %s must be reachable and match the approved digests, and every linux archive checksums.txt lists must be reachable. Re-checked when apply starts.",
-		s.release, fmt.Sprintf(installScriptURL, s.release), fmt.Sprintf(releaseDownloadURL, s.release)+"/checksums.txt")
+	sp.Summary = fmt.Sprintf("Before any provider mutation, verify that MuniBot %s is published: deploy/install.sh at %s and checksums.txt at %s must be reachable and match the approved digests, and %s for the linux/%s server type must be listed and reachable. Re-checked when apply starts and before a resumed provider mutation.",
+		s.release, fmt.Sprintf(installScriptURL, s.release), fmt.Sprintf(releaseDownloadURL, s.release)+"/checksums.txt", archiveName(s.release, s.serverArch), s.serverArch)
 	detail, err := verifyPublished(ctx, st.cfg.ReleaseHTTPClient, s)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -239,7 +252,10 @@ func fetchAsset(ctx context.Context, c *http.Client, s settings, what, url strin
 	}
 	resp, err := c.Do(req)
 	if err != nil {
-		return nil, unavailableError(s, what, url, "is unreachable ("+err.Error()+")")
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, unavailableError(s, what, url, "is unreachable ("+requestFailure(err)+")")
 	}
 	defer resp.Body.Close()
 	okStatus := resp.StatusCode == http.StatusOK || ranged && resp.StatusCode == http.StatusPartialContent
@@ -252,12 +268,37 @@ func fetchAsset(ctx context.Context, c *http.Client, s settings, what, url strin
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, maxSmallAsset+1))
 	if err != nil {
-		return nil, unavailableError(s, what, url, "could not be read ("+err.Error()+")")
+		return nil, unavailableError(s, what, url, "could not be read ("+requestFailure(err)+")")
 	}
 	if len(b) > maxSmallAsset {
 		return nil, fmt.Errorf("MuniBot release %s: %s at %s is larger than %d bytes", s.release, what, url, maxSmallAsset)
 	}
 	return b, nil
+}
+
+// requestFailure classifies a failed request without its message, which can
+// name a redirect target such as a signed CDN URL that must not reach the
+// plan or journal.
+func requestFailure(err error) string {
+	var (
+		dnsErr  *net.DNSError
+		opErr   *net.OpError
+		certErr *tls.CertificateVerificationError
+		netErr  net.Error
+	)
+	switch {
+	case errors.As(err, &netErr) && netErr.Timeout():
+		return "timed out"
+	case errors.As(err, &dnsErr):
+		return "DNS lookup failed"
+	case errors.As(err, &certErr):
+		return "TLS certificate verification failed"
+	case errors.As(err, &opErr):
+		return "connection failed"
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return "connection closed early"
+	}
+	return "request failed"
 }
 
 // verifyPublished checks a published release over HTTPS. It sends no
@@ -282,31 +323,24 @@ func verifyPublished(ctx context.Context, c *http.Client, s settings) (string, e
 	if got := sha256Hex(sums); got != s.checksumsSHA {
 		return "", fmt.Errorf("MuniBot release %s: checksums.txt at %s has SHA-256 %s, but the plan pins %s; check settings.%s", s.release, base+"/checksums.txt", got, s.checksumsSHA, SettingChecksumsSHA256)
 	}
-	var arches []string
-	for _, arch := range releaseArches {
-		name := archiveName(s.release, arch)
-		n := 0
-		for line := range strings.Lines(string(sums)) {
-			if f := strings.Fields(line); len(f) == 2 && strings.TrimPrefix(f[1], "*") == name {
-				n++
-			}
+	name := archiveName(s.release, s.serverArch)
+	n := 0
+	for line := range strings.Lines(string(sums)) {
+		if f := strings.Fields(line); len(f) == 2 && strings.TrimPrefix(f[1], "*") == name {
+			n++
 		}
-		switch n {
-		case 0:
-			continue
-		case 1:
-		default:
-			return "", fmt.Errorf("MuniBot release %s: checksums.txt lists %s more than once", s.release, name)
-		}
-		if _, err := fetchAsset(ctx, c, s, "asset "+name, base+"/"+name, true); err != nil {
-			return "", err
-		}
-		arches = append(arches, arch)
 	}
-	if len(arches) == 0 {
-		return "", fmt.Errorf("MuniBot release %s: checksums.txt lists no linux archive named %s", s.release, archiveName(s.release, "<"+strings.Join(releaseArches, "|")+">"))
+	switch n {
+	case 0:
+		return "", fmt.Errorf("MuniBot release %s: checksums.txt lists no %s, the archive for the selected linux/%s server type; pick a server type for an architecture the release includes, or pin a release that includes linux/%s", s.release, name, s.serverArch, s.serverArch)
+	case 1:
+	default:
+		return "", fmt.Errorf("MuniBot release %s: checksums.txt lists %s more than once", s.release, name)
 	}
-	return fmt.Sprintf("verified: MuniBot %s is published; install.sh and checksums.txt match the approved digests and the linux archives are reachable for %s. The server must use one of these architectures.", s.release, strings.Join(arches, ", ")), nil
+	if _, err := fetchAsset(ctx, c, s, "asset "+name, base+"/"+name, true); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("verified: MuniBot %s is published; install.sh and checksums.txt match the approved digests and %s for the linux/%s server is reachable.", s.release, name, s.serverArch), nil
 }
 
 // verifyLocal checks the local artifacts against the plan digests.
@@ -402,6 +436,8 @@ func (st *releaseStageT) upload(ctx context.Context, h *host) error {
 			Name: "release.upload",
 			Script: script(
 				archShell(h.s),
+				`umask 077`,
+				seedLockShell,
 				`staged=`+shellQuote(stagingDir(h.s)),
 				`install -d -m 0700 `+shellQuote(stagingRoot)+` "$staged"`,
 				`part="$staged/.`+a.name+`.part"`,
