@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -130,6 +131,7 @@ type harness struct {
 	stages  []*resourceStage
 	engine  *Engine
 	sleeps  int
+	secrets SecretSource
 }
 
 func newHarness(t *testing.T, journal Journal) *harness {
@@ -154,10 +156,14 @@ func (h *harness) rebuild() {
 		stages[i] = s
 	}
 	n := 0
+	secrets := h.secrets
+	if secrets == nil {
+		secrets = SecretSourceFunc(func(context.Context, SecretRef) (Secret, error) { return NewSecret(fakeToken), nil })
+	}
 	e, err := New(Config{
 		Journal: h.journal,
 		Stages:  stages,
-		Secrets: SecretSourceFunc(func(context.Context, SecretRef) (Secret, error) { return NewSecret(fakeToken), nil }),
+		Secrets: secrets,
 		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Retry:   RetryPolicy{MaxAttempts: 3, InitialBackoff: time.Millisecond, MaxBackoff: time.Millisecond},
 		Sleep:   func(context.Context, time.Duration) error { h.sleeps++; return nil },
@@ -645,5 +651,44 @@ func TestProviderDeadlineIsAFailureNotAnInterruption(t *testing.T) {
 	}
 	if r := h.status(p.RunID); r.State != StateFailedRecoverable || strings.Contains(r.LastError, fakeToken) {
 		t.Fatalf("run = %s %q", r.State, r.LastError)
+	}
+}
+
+func TestUnresolvableSecretNeedsOperator(t *testing.T) {
+	cases := []struct {
+		name  string
+		err   error
+		state State
+		class error
+	}{
+		{"missing file", fs.ErrNotExist, StateBlocked, ErrNeedsOperator},
+		{"transient", Transient(errors.New("keychain busy")), StateFailedRecoverable, ErrRecoverable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, nil)
+			calls := 0
+			h.secrets = SecretSourceFunc(func(context.Context, SecretRef) (Secret, error) {
+				calls++
+				return Secret{}, fmt.Errorf("read /nonexistent/key: %w", tc.err)
+			})
+			h.rebuild()
+			h.stages[1].applyHook = func(ctx context.Context, sc *StageContext) error {
+				_, err := sc.Secret(ctx, "api_token")
+				return err
+			}
+			p, d := h.plan()
+			_, err := h.engine.Apply(context.Background(), ApplyRequest{RunID: p.RunID, Digest: string(d)})
+			var report *FailureReport
+			if !errors.As(err, &report) || !errors.Is(err, tc.class) {
+				t.Fatalf("err = %v", err)
+			}
+			if report.State != tc.state || report.Stage != "daemon" || len(report.Completed) != 1 {
+				t.Fatalf("report = %+v", report)
+			}
+			if tc.state == StateBlocked && calls != 1 {
+				t.Fatalf("operator-action failure retried: %d resolves", calls)
+			}
+		})
 	}
 }
