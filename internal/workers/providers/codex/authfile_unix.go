@@ -6,53 +6,29 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
-	"errors"
 	"fmt"
-	"io"
 	"os"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/muniperez/munibot/internal/workers/loginfile"
 )
 
 // readAccountAuth reads dir/auth.json without following symlinks. A missing
 // file reports false and no error.
 func readAccountAuth(dir string) ([]byte, bool, error) {
-	dirfd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	dirfd, err := loginfile.OpenDir(dir)
 	if err != nil {
-		return nil, false, fmt.Errorf("open the account directory: %w", err)
+		return nil, false, err
 	}
-	defer unix.Close(dirfd)
+	defer loginfile.Close(dirfd)
 	return readAuthAt(dirfd)
 }
 
-// readAuthAt opens auth.json relative to the pinned directory with
-// O_NOFOLLOW, requires the opened file to be regular and reads at most
-// maxAuthBytes from it.
+// readAuthAt reads auth.json relative to the pinned directory (see
+// loginfile.ReadAt).
 func readAuthAt(dirfd int) ([]byte, bool, error) {
-	fd, err := unix.Openat(dirfd, authFile, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	if errors.Is(err, unix.ENOENT) {
-		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, fmt.Errorf("open auth.json without following symlinks: %w", err)
-	}
-	f := os.NewFile(uintptr(fd), authFile)
-	defer f.Close()
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		return nil, false, err
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return nil, false, errors.New("auth.json is not a regular file")
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxAuthBytes+1))
-	if err != nil {
-		return nil, false, err
-	}
-	if len(data) > maxAuthBytes {
-		return nil, false, fmt.Errorf("auth.json is over %d bytes", maxAuthBytes)
-	}
-	return data, true, nil
+	return loginfile.ReadAt(dirfd, authFile, maxAuthBytes)
 }
 
 // replaceAccountAuth atomically replaces dir/auth.json with data (a 0600

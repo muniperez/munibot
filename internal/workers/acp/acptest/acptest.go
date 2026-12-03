@@ -98,6 +98,13 @@ func New(opts Options) *Peer {
 	return &Peer{opts: opts, sessions: make(map[acpsdk.SessionId]bool), release: make(chan struct{})}
 }
 
+// Sessions reports how many sessions session/new has created.
+func (p *Peer) Sessions() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.next
+}
+
 // Release unblocks Wait on processes held by NeverExits.
 func (p *Peer) Release() {
 	p.releaseOnce.Do(func() { close(p.release) })

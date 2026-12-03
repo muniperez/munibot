@@ -46,6 +46,8 @@ type handshake struct {
 	// account is the probe's authentication verdict for the configured
 	// account: Supported only on positive confirmation.
 	account workers.Support
+	// session is the session the probe created with ProbeInput.NewSession.
+	session acpsdk.SessionId
 }
 
 // Capabilities launches the CLI, runs ACP initialize and the provider probe,
@@ -88,12 +90,27 @@ func (w *Worker) handshake(parent, startup, procCtx context.Context, cancel cont
 		info.AgentName = identifier(resp.AgentInfo.Name)
 		info.AgentVersion = identifier(resp.AgentInfo.Version)
 	}
-	probe, err := w.cfg.Probe(startup, ProbeInput{Initialize: info, CredentialRef: w.cfg.CredentialRef, WorkingDir: dir})
+	var opened acpsdk.SessionId
+	newSession := func(ctx context.Context) error {
+		if opened != "" {
+			return nil
+		}
+		resp, err := c.sdk.NewSession(ctx, acpsdk.NewSessionRequest{Cwd: dir, McpServers: []acpsdk.McpServer{}})
+		if err != nil {
+			return err
+		}
+		if identifier(string(resp.SessionId)) != string(resp.SessionId) || resp.SessionId == "" {
+			return w.failure(workers.ErrOutputProtocolInvalid, "agent returned an invalid session ID", nil)
+		}
+		opened = resp.SessionId
+		return nil
+	}
+	probe, err := w.cfg.Probe(startup, ProbeInput{Initialize: info, CredentialRef: w.cfg.CredentialRef, WorkingDir: dir, NewSession: newSession, Process: c.proc})
 	if err != nil {
 		return fail(w.classifyStartup(err, parent, startup, nil, "provider readiness probe failed"))
 	}
 	session := resp.AgentCapabilities.SessionCapabilities
-	h := &handshake{conn: c, resume: session.Resume != nil, load: resp.AgentCapabilities.LoadSession}
+	h := &handshake{conn: c, resume: session.Resume != nil, load: resp.AgentCapabilities.LoadSession, session: opened}
 	h.account = w.account(probe)
 	h.caps, h.verified = w.capabilities(info, probe, h.account, w.ids.resumable() && (h.resume || h.load))
 	return h, nil
@@ -286,7 +303,11 @@ func (w *Worker) open(ctx context.Context, req workers.StartRequest, ref *worker
 	}
 
 	s := newSession(w, c, req, ctx)
-	if ref == nil {
+	if ref == nil && h.session != "" {
+		// The probe already created this launch's session.
+		native = h.session
+		c.client.bind(s, native, false)
+	} else if ref == nil {
 		resp, err := c.sdk.NewSession(startup, acpsdk.NewSessionRequest{Cwd: req.WorkingDir, McpServers: []acpsdk.McpServer{}})
 		if err != nil {
 			return fail(w.classifyStartup(err, ctx, startup, c, "ACP session/new failed"))

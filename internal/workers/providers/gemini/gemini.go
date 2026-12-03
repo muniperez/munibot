@@ -11,11 +11,14 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	acpsdk "github.com/coder/acp-go-sdk"
@@ -63,12 +66,40 @@ type Config struct {
 	// return Supported only after a positive check, and must not return or log
 	// credential material. Nil reports Unknown, which fails closed.
 	AuthCheck func(ctx context.Context, ref workers.CredentialRef) (workers.Support, error)
-	// VerifyWithPrompt checks this isolated account with a live model request
-	// when no explicit verifier is supplied.
-	VerifyWithPrompt bool
-	// EnvAllowlist names host variables the CLI needs (never values). Add API
-	// key variables only for an intentionally metered route. The default is
-	// PATH; HOME is always set from ProviderHome.
+	// VerifySignIn checks this account, when no AuthCheck is supplied, on
+	// each probed launch: the stored login (LoginHome) first, then an API key
+	// with Google, then ACP session/new on the launch's own connection,
+	// which is where Gemini loads the selected credentials. Start reuses that
+	// session. No prompt is sent and no extra process is started.
+	VerifySignIn bool
+	// LoginHome is the daemon-side account directory whose .gemini holds
+	// the stored login. When set, every launch reads its settings.json,
+	// oauth_creds.json and google_accounts.json once, through descriptors
+	// that never follow symlinks, and that snapshot decides whether the
+	// launch may start (a Google login without a refresh token would make
+	// Gemini run its interactive sign-in on the ACP stream), whether it
+	// receives GEMINI_API_KEY, and what SeedLogin copies.
+	LoginHome string
+	// SeedLogin copies the snapshot into ProviderHome/.gemini through the
+	// process's stdin before the CLI starts, for a writable home in another
+	// filesystem (a sandbox's tmpfs). Gemini writes refreshed tokens and
+	// session state under HOME. Nothing is written back: Google does not
+	// rotate the refresh token. Requires LoginHome.
+	SeedLogin bool
+	// DisposableHome runs each launch in a new private directory on the
+	// daemon (os.MkdirTemp) seeded like SeedLogin and removed once the
+	// process is reaped, so probes leave no session records in an account
+	// home. ProviderHome is then unused. Requires LoginHome and a launcher
+	// that shares the daemon's filesystem.
+	DisposableHome bool
+	// HTTPClient validates an API key with Google during VerifySignIn. It
+	// defaults to http.DefaultClient; the check is bounded by ProbeTimeout.
+	HTTPClient *http.Client
+	// EnvAllowlist names host variables the CLI needs (never values). The
+	// default is PATH; HOME is always set by the adapter. GEMINI_API_KEY,
+	// GOOGLE_API_KEY and GOOGLE_GENAI_API_KEY are always removed, and
+	// GEMINI_API_KEY (metered) is added to a launch only when that launch's
+	// LoginHome settings select gemini-api-key.
 	EnvAllowlist []string
 	// ProbeDir is the absolute working directory for capability probes.
 	ProbeDir string
@@ -85,7 +116,7 @@ type Config struct {
 	CancelGrace       time.Duration
 	PermissionTimeout time.Duration
 	Logger            *slog.Logger
-	// ProbeTimeout bounds the live sign-in prompt used by VerifyWithPrompt.
+	// ProbeTimeout bounds the sign-in check used by VerifySignIn.
 	// It defaults to DefaultProbeTimeout and is capped at the ACP startup
 	// timeout, which also bounds the whole probe.
 	ProbeTimeout time.Duration
@@ -119,14 +150,20 @@ func New(cfg Config) (*acp.Worker, error) {
 		cfg.ProviderHome == string(filepath.Separator) || strings.ContainsRune(cfg.ProviderHome, 0) {
 		return nil, fail("provider home must be an absolute path dedicated to the configured account")
 	}
-	if cfg.Launcher == nil {
+	if cfg.LoginHome != "" && (!filepath.IsAbs(cfg.LoginHome) || strings.ContainsRune(cfg.LoginHome, 0)) {
+		return nil, fail("login home must be an absolute path")
+	}
+	if (cfg.SeedLogin || cfg.DisposableHome) && cfg.LoginHome == "" {
+		return nil, fail("seeding a Gemini home requires the account's login home")
+	}
+	if cfg.Launcher == nil && !cfg.DisposableHome {
 		if info, err := os.Stat(cfg.ProviderHome); err != nil || !info.IsDir() {
 			return nil, fail("provider home must be an existing directory dedicated to the configured account")
 		}
 	}
 	env := []string{"PATH"}
 	if len(cfg.EnvAllowlist) > 0 {
-		env = append([]string(nil), cfg.EnvAllowlist...)
+		env = withoutKeys(cfg.EnvAllowlist)
 	}
 	for _, m := range cfg.Models {
 		if !modelPattern.MatchString(m.ID) {
@@ -149,11 +186,24 @@ func New(cfg Config) (*acp.Worker, error) {
 		cache = acp.NewAuthCache(cfg.AuthCacheTTL, cfg.Now)
 	}
 	account := acp.AuthAccount(cfg.AuthScope, cfg.CredentialRef)
-	isolated := homeLauncher{next: launcher, executable: cfg.Executable, home: cfg.ProviderHome}
-	if cfg.AuthCheck == nil && cfg.VerifyWithPrompt {
-		cfg.AuthCheck = func(ctx context.Context, _ workers.CredentialRef) (workers.Support, error) {
-			return verifyPrompt(ctx, isolated, probeTimeout)
+	isolated := homeLauncher{
+		next: launcher, executable: cfg.Executable, home: cfg.ProviderHome, loginHome: cfg.LoginHome,
+		seed: cfg.SeedLogin || cfg.DisposableHome, disposable: cfg.DisposableHome,
+	}
+	check := func(ctx context.Context, in acp.ProbeInput, snap *login) (workers.Support, error) {
+		if cfg.AuthCheck != nil {
+			return cfg.AuthCheck(ctx, in.CredentialRef)
 		}
+		if !cfg.VerifySignIn {
+			return workers.Unknown, nil
+		}
+		client := cfg.HTTPClient
+		if client == nil {
+			client = http.DefaultClient
+		}
+		ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+		defer cancel()
+		return signIn(ctx, in, snap, client)
 	}
 	return acp.New(acp.Config{
 		Provider:      workers.ProviderGemini,
@@ -165,7 +215,7 @@ func New(cfg Config) (*acp.Worker, error) {
 		ProbeDir:      cfg.ProbeDir,
 		Launcher:      isolated,
 		Verification:  cfg.Verification,
-		Probe:         probe(cfg, cache, account),
+		Probe:         probe(check, cache, account),
 		AuthCache:     cache,
 		AuthAccount:   account,
 		SessionIDKey:  cfg.SessionIDKey,
@@ -202,25 +252,131 @@ func requestArgs(req workers.StartRequest) ([]string, error) {
 	return []string{"--model", req.Model}, nil
 }
 
-// homeLauncher starts the pinned CLI with HOME set to the account's provider
-// home. It runs `/usr/bin/env HOME=<home> <cli> <args>`, which sets the child
-// environment without a shell. Any other executable is refused.
+// homeLauncher starts the pinned CLI with HOME set to the account's home.
+// It runs `/usr/bin/env HOME=<home> NO_BROWSER=true <cli> <args>`, which
+// sets the child environment without a shell; when seeding it runs seedLogin
+// first. NO_BROWSER keeps a signed-out CLI from opening a browser on the
+// daemon host. Any other executable is refused.
 type homeLauncher struct {
 	next       workers.Launcher
 	executable string
 	home       string
+	// loginHome is the daemon-side stored login; see Config.LoginHome.
+	loginHome  string
+	seed       bool
+	disposable bool
 }
+
+const shellCommand = "/bin/sh"
+
+// seedLogin reads each login file as "<length>\n<bytes>" from stdin (dd
+// reads one byte at a time, so the CLI keeps the rest of stdin) into a fresh
+// owner-only $HOME/.gemini/<file>, skipping empty ones, then runs the CLI. A
+// symlinked $HOME/.gemini is refused. The daemon read the files without
+// following symlinks; nothing here opens the account's directory.
+var seedLogin = `umask 077; d="$HOME/.gemini"; [ ! -L "$d" ] || exit 97; mkdir -p "$d" || exit 97; ` +
+	`for f in ` + strings.Join(loginFiles[:], " ") + `; do IFS= read -r n || exit 97; ` +
+	`case $n in ''|*[!0-9]*) exit 97;; esac; [ "$n" -le ` + strconv.Itoa(maxSeedBytes) + ` ] || exit 97; ` +
+	`rm -f "$d/$f" || exit 97; ` +
+	`if [ "$n" -gt 0 ]; then dd bs=1 count="$n" of="$d/$f" 2>/dev/null || exit 97; fi; done; exec "$@"`
 
 func (l homeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (workers.Process, error) {
 	if req.Executable != l.executable {
-		return nil, &workers.Error{
-			Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderGemini, Transport: Transport,
-			Diagnostic: "launch executable is not the pinned Gemini CLI",
+		return nil, l.failure(workers.ErrConfigurationInvalid, "launch executable is not the pinned Gemini CLI", nil)
+	}
+	// The ACP adapter merges request allowlists; keys are decided here,
+	// per launch, from the settings this launch uses.
+	req.EnvAllowlist = withoutKeys(req.EnvAllowlist)
+	var snap login
+	if l.loginHome != "" {
+		var err error
+		if snap, err = readLogin(l.loginHome); err != nil {
+			return nil, l.failure(workers.ErrConfigurationInvalid, "read the account's stored Gemini login", err)
+		}
+		if snap.blocked() {
+			return nil, l.failure(workers.ErrAuthenticationRequired, "Gemini account is not signed in", nil)
+		}
+		if snap.usesAPIKey() {
+			if snap.key == "" {
+				return nil, l.failure(workers.ErrAuthenticationRequired, "Gemini API key is not set", nil)
+			}
+			req.EnvAllowlist = append(req.EnvAllowlist, apiKeyEnv)
 		}
 	}
+	home := l.home
+	if l.disposable {
+		dir, err := os.MkdirTemp("", "munibot-gemini-home-")
+		if err != nil {
+			return nil, l.failure(workers.ErrProviderUnavailable, "create a disposable Gemini home", err)
+		}
+		home = dir
+	}
+	prefix := []string{"HOME=" + home, "NO_BROWSER=true"}
+	for _, name := range pinnedEnv {
+		if !slices.Contains(req.EnvAllowlist, name) {
+			prefix = append(prefix, name+"=")
+		}
+	}
+	if l.seed {
+		prefix = append(prefix, shellCommand, "-c", seedLogin, "gemini-seed")
+	}
 	req.Executable = envCommand
-	req.Args = append([]string{"HOME=" + l.home, l.executable}, req.Args...)
-	return l.next.Start(ctx, req)
+	req.Args = append(append(prefix, l.executable), req.Args...)
+	proc, err := l.next.Start(ctx, req)
+	if err != nil {
+		if l.disposable {
+			_ = os.RemoveAll(home)
+		}
+		return nil, err
+	}
+	if l.seed {
+		// A failed write makes the script exit before the CLI runs.
+		_, _ = proc.Stdin().Write(snap.seed())
+	}
+	p := &launched{Process: proc}
+	if l.loginHome != "" {
+		p.login = &snap
+	}
+	if l.disposable {
+		p.home = home
+	}
+	return p, nil
+}
+
+func (l homeLauncher) failure(kind workers.ErrorKind, diagnostic string, cause error) error {
+	return &workers.Error{Kind: kind, Provider: workers.ProviderGemini, Transport: Transport, Diagnostic: diagnostic, Cause: cause}
+}
+
+// withoutKeys returns names without the API key variables.
+func withoutKeys(names []string) []string {
+	return slices.DeleteFunc(slices.Clone(names), func(n string) bool { return slices.Contains(keyEnv, n) })
+}
+
+// launched is a started CLI with the login snapshot it was given, so its
+// sign-in check validates exactly those credentials. A disposable home is
+// removed once the CLI is reaped.
+type launched struct {
+	workers.Process
+	login *login
+	home  string
+	once  sync.Once
+}
+
+func (p *launched) Wait() error {
+	err := p.Process.Wait()
+	if p.home != "" {
+		p.once.Do(func() { _ = os.RemoveAll(p.home) })
+	}
+	return err
+}
+
+// launchLogin returns the login snapshot the probed launch was given, or nil
+// when it had none (no LoginHome).
+func launchLogin(in acp.ProbeInput) *login {
+	if p, ok := in.Process.(*launched); ok {
+		return p.login
+	}
+	return nil
 }
 
 // classifyError maps ACP throttling to contract kinds. A 429 whose data names
@@ -241,16 +397,22 @@ func classifyError(e *acpsdk.RequestError) (workers.ErrorKind, bool) {
 
 // probe reports the CLI version from the ACP initialize response and the
 // account state from AuthCheck. It never reports the version as verified; the
-// ACP adapter compares it with Verification.
-func probe(cfg Config, cache *acp.AuthCache, account workers.CredentialRef) acp.Probe {
+// ACP adapter compares it with Verification. A cached result is keyed by the
+// CLI version and the fingerprint of the credentials this launch was given,
+// so it never covers a changed auth type, API key or login.
+func probe(check func(context.Context, acp.ProbeInput, *login) (workers.Support, error), cache *acp.AuthCache, account workers.CredentialRef) acp.Probe {
 	return func(ctx context.Context, in acp.ProbeInput) (acp.ProbeResult, error) {
 		auth := workers.Unknown
+		snap := launchLogin(in)
 		version := in.Initialize.AgentVersion
+		if snap != nil {
+			version += "\x00" + snap.fingerprint()
+		}
 		if cache.Fresh(account, version) {
 			auth = workers.Supported
-		} else if cfg.AuthCheck != nil {
+		} else {
 			gen := cache.Begin(account)
-			s, err := cfg.AuthCheck(ctx, in.CredentialRef)
+			s, err := check(ctx, in, snap)
 			if err != nil {
 				return acp.ProbeResult{}, &workers.Error{
 					Kind: workers.ErrProviderUnavailable, Provider: workers.ProviderGemini,

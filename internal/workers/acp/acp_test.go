@@ -574,6 +574,26 @@ func TestFinalUsageCountsTowardOutputLimit(t *testing.T) {
 	}
 }
 
+func TestStartReusesProbeSession(t *testing.T) {
+	peer := acptest.New(acptest.Options{})
+	events := run(t, peer, func(c *acp.Config) {
+		c.Probe = func(ctx context.Context, in acp.ProbeInput) (acp.ProbeResult, error) {
+			for range 2 {
+				if err := in.NewSession(ctx); err != nil {
+					return acp.ProbeResult{}, err
+				}
+			}
+			return acp.ProbeResult{CLIVersion: in.Initialize.AgentVersion, Authentication: workers.Supported, CredentialRef: in.CredentialRef}, nil
+		}
+	}, nil)
+	if n := peer.Sessions(); n != 1 {
+		t.Fatalf("%d sessions created, want the probe's session reused", n)
+	}
+	if len(peer.Launches()) != 1 || len(events) == 0 || events[len(events)-1].Kind != workers.EventSessionFinished {
+		t.Fatalf("launches = %d, events = %+v", len(peer.Launches()), events)
+	}
+}
+
 func TestStartRequiresConfirmedAccount(t *testing.T) {
 	for name, tc := range map[string]struct {
 		result acp.ProbeResult
