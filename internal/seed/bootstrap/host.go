@@ -298,6 +298,8 @@ func postgresStage(cfg *Config) *stage {
 				`apt-get install -y -q postgresql`,
 				`systemctl enable --now postgresql`,
 				`test -z "$(`+psql+` 'SHOW listen_addresses')" || { `+psql+` "ALTER SYSTEM SET listen_addresses = ''" && systemctl restart postgresql; }`,
+				`ready=0; for i in $(seq 1 30); do runuser -u postgres -- pg_isready -q -h /var/run/postgresql && { ready=1; break; }; sleep 1; done`,
+				`test "$ready" = 1 || { echo "postgres not ready on unix socket" >&2; exit 1; }`,
 				hasRole+` || runuser -u postgres -- createuser --no-superuser --no-createdb --no-createrole munibot`,
 				hasDB+` || runuser -u postgres -- createdb --owner=munibot munibot`,
 				`install -d -o munibot -g munibot -m 0700 `+secretsDir,

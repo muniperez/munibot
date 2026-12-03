@@ -865,7 +865,7 @@ func TestPostgresSocketOnlyScripts(t *testing.T) {
 		scripts[c.cmd.Name] = c.cmd.Script
 	}
 	for name, wants := range map[string][]string{
-		"postgres.apply": {"ALTER SYSTEM SET listen_addresses = ''", "systemctl restart postgresql", "host=/var/run/postgresql"},
+		"postgres.apply": {"ALTER SYSTEM SET listen_addresses = ''", "systemctl restart postgresql", "pg_isready -q -h /var/run/postgresql", `test "$ready" = 1`, "host=/var/run/postgresql"},
 		"postgres.check": {"SHOW listen_addresses", `ss -Hltn "sport = :$port"`},
 	} {
 		for _, want := range wants {
