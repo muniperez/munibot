@@ -47,6 +47,9 @@ type Sandboxes interface {
 	StopSandbox(context.Context, string, time.Duration) error
 	RemoveSandbox(context.Context, string) error
 	ListSandboxes(context.Context) ([]ports.Sandbox, error)
+	// Exec runs trusted commands such as the post-session commit; see
+	// commitLeftovers.
+	Exec(context.Context, string, ports.ExecSpec) (ports.ExecResult, error)
 }
 
 type Selector interface {

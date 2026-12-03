@@ -102,6 +102,11 @@ type StartRequest struct {
 	Limits             ResourceLimits
 	CredentialRef      CredentialRef
 	Policy             PolicyContext
+	// Finalize, if set, is called after a successful turn while the agent's
+	// sandbox is still alive, by adapters whose teardown may stop that
+	// sandbox (ACP terminates its long-lived process). An error fails the
+	// session. Callers must still finalize themselves if it was not called.
+	Finalize func(context.Context) error `json:"-"`
 }
 
 // Validate checks request shape, not authorization. Adapters still verify that

@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -224,8 +225,28 @@ func (s *fakeSandboxes) ListSandboxes(context.Context) ([]ports.Sandbox, error) 
 	return out, nil
 }
 
-func (s *fakeSandboxes) Exec(context.Context, string, ports.ExecSpec) (ports.ExecResult, error) {
-	return ports.ExecResult{}, nil
+// Exec runs the command in the sandbox's host worktree with the container's
+// Git identity, as the sandbox would.
+func (s *fakeSandboxes) Exec(ctx context.Context, id string, spec ports.ExecSpec) (ports.ExecResult, error) {
+	s.mu.Lock()
+	box, ok := s.boxes[id]
+	s.mu.Unlock()
+	if !ok {
+		return ports.ExecResult{}, fmt.Errorf("sandbox %s is not running", id)
+	}
+	cmd := exec.CommandContext(ctx, spec.Argv[0], spec.Argv[1:]...)
+	cmd.Dir = box.WorktreePath
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_COUNT=2", "GIT_CONFIG_KEY_0=user.name", "GIT_CONFIG_VALUE_0=MuniBot",
+		"GIT_CONFIG_KEY_1=user.email", "GIT_CONFIG_VALUE_1=munibot@munibot.invalid")
+	for k, v := range spec.Env {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		return ports.ExecResult{ExitCode: exit.ExitCode(), Output: string(out)}, nil
+	}
+	return ports.ExecResult{Output: string(out)}, err
 }
 
 func (s *fakeSandboxes) Launcher(b ports.Sandbox) workers.Launcher {
@@ -271,13 +292,8 @@ func (w *scriptedWorker) Start(ctx context.Context, req workers.StartRequest) (w
 		if err := os.WriteFile(filepath.Join(w.dir, "hello.txt"), []byte("hello"), 0o644); err != nil {
 			return nil, err
 		}
-		cmd := exec.CommandContext(ctx, "sh", "-c", "git add -A && git commit -q -m 'Add hello.txt'")
-		cmd.Dir = w.dir
-		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=e2e", "GIT_AUTHOR_EMAIL=e2e@example.invalid",
-			"GIT_COMMITTER_NAME=e2e", "GIT_COMMITTER_EMAIL=e2e@example.invalid")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return nil, fmt.Errorf("commit: %v: %s", err, out)
-		}
+		// Like many real CLIs, the implementer leaves its edit uncommitted;
+		// dispatch commits it after the session.
 		answer = "done"
 	}
 	caps := w.caps

@@ -285,6 +285,8 @@ func TestNewManagerRejectsUnsafeOptions(t *testing.T) {
 		"cred overlaps root":    {Credentials: map[string]CredentialHome{"x": {Root: filepath.Join(root, "c"), Target: "/home/worker/.x"}}},
 		"negative default":      {DefaultLimits: ports.SandboxLimits{PIDs: -1}},
 		"huge default":          {DefaultLimits: ports.SandboxLimits{MemoryMiB: 1 << 40}},
+		"multiline git name":    {GitUserName: "a\nb"},
+		"bracketed git email":   {GitUserEmail: "<a@b>"},
 	} {
 		if name != "missing worktree root" && name != "relative root" {
 			opts.WorktreeRoot = root
@@ -346,6 +348,12 @@ func TestBuildCreateMountsLinkedWorktreeGitMetadata(t *testing.T) {
 	}
 	if !slices.Contains(got.Config.Env, "GIT_DIR="+shadowTarget) || !slices.Contains(got.Config.Env, "GIT_WORK_TREE=/workspace") {
 		t.Fatalf("env = %v", got.Config.Env)
+	}
+	for _, kv := range []string{"GIT_CONFIG_COUNT=3", "GIT_CONFIG_KEY_1=user.name", "GIT_CONFIG_VALUE_1=MuniBot",
+		"GIT_CONFIG_KEY_2=user.email", "GIT_CONFIG_VALUE_2=munibot@munibot.invalid"} {
+		if !slices.Contains(got.Config.Env, kv) {
+			t.Fatalf("env %v lacks bot git identity %q", got.Config.Env, kv)
+		}
 	}
 	if err := m.removeShadow(name); err != nil {
 		t.Fatal(err)

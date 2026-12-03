@@ -139,8 +139,7 @@ func runLive(t *testing.T, root, artifacts, image string, p liveProvider) {
 	gh := newFakeGitHub(t, remote)
 	gh.title = "Add hello.txt"
 	gh.body = "Create a file named hello.txt at the repository root whose entire content is the single word hello " +
-		"(no trailing newline needed). Commit the change on the current branch with git; if git has no identity, " +
-		"pass -c user.name=munibot -c user.email=munibot@example.invalid to git commit."
+		"(no trailing newline needed)."
 
 	model := liveGetenv("MUNIBOT_LIVE_"+strings.ToUpper(p.name)+"_MODEL", p.model)
 	version := livePinnedVersion(t, root, p.pkg)

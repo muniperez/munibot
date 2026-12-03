@@ -576,6 +576,7 @@ type adapters struct {
 	sandboxes       map[string]ports.Sandbox
 	start           func(context.Context, workers.Worker, workers.StartRequest) (workers.Session, error)
 	stop            func(context.Context) error
+	exec            func(string, ports.ExecSpec) (ports.ExecResult, error)
 	routeError      func(domain.Subtask) error
 	provider        workers.ProviderID
 	headless        workers.Transport
@@ -644,6 +645,26 @@ func (a *adapters) StopSandbox(ctx context.Context, _ string, _ time.Duration) e
 		return a.stop(ctx)
 	}
 	return nil
+}
+
+func (a *adapters) Exec(_ context.Context, id string, spec ports.ExecSpec) (ports.ExecResult, error) {
+	a.mu.Lock()
+	_, ok := a.sandboxes[id]
+	run := a.exec
+	a.mu.Unlock()
+	if !ok {
+		return ports.ExecResult{}, domain.ErrNotFound
+	}
+	if run != nil {
+		return run(id, spec)
+	}
+	// By default the worker left a clean tree on its task branch.
+	if slices.Contains(spec.Argv, "symbolic-ref") {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return ports.ExecResult{Output: "refs/heads/" + a.trees[a.dir+"/"+id].Branch + "\n"}, nil
+	}
+	return ports.ExecResult{}, nil
 }
 
 func (a *adapters) RemoveSandbox(_ context.Context, id string) error {

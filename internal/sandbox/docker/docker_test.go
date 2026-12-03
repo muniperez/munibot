@@ -322,8 +322,12 @@ func TestDockerLinkedWorktreeGit(t *testing.T) {
 
 	// Implementers commit inside the sandbox; only the task branch is
 	// imported into the mirror, and only once the sandbox stops.
-	if res := run(t, m, sb.ID, "sh", "-c", "echo hi > f.txt && git add f.txt && git -c user.name=t -c user.email=t@example.com commit -q -m work && git update-ref refs/heads/main HEAD"); res.ExitCode != 0 {
+	if res := run(t, m, sb.ID, "sh", "-c", "echo hi > f.txt && git add f.txt && git commit -q -m work && git update-ref refs/heads/main HEAD"); res.ExitCode != 0 {
 		t.Fatalf("commit in sandbox: %+v", res)
+	}
+	// A plain commit uses the sandbox's bot identity.
+	if out := run(t, m, sb.ID, "git", "log", "-1", "--format=%an <%ae> %cn <%ce>").Output; strings.TrimSpace(out) != "MuniBot <munibot@munibot.invalid> MuniBot <munibot@munibot.invalid>" {
+		t.Fatalf("identity = %q", out)
 	}
 	head := strings.TrimSpace(run(t, m, sb.ID, "git", "rev-parse", "HEAD").Output)
 	if head == base || mirrorRef("refs/heads/munibot/task/x") != base {
