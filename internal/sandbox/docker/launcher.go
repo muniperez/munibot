@@ -34,6 +34,14 @@ type Launcher struct {
 
 var _ workers.Launcher = (*Launcher)(nil)
 
+// hostOnlyEnv names variables describing the daemon's host. They are never
+// forwarded, so sandbox processes keep the image's own values (notably PATH,
+// which locates the image's pinned CLIs and toolchains).
+var hostOnlyEnv = map[string]bool{
+	"PATH": true, "HOME": true, "USER": true, "LOGNAME": true,
+	"SHELL": true, "PWD": true, "OLDPWD": true, "TMPDIR": true,
+}
+
 // Launcher returns a workers.Launcher bound to sandbox id.
 func (m *Manager) Launcher(id string) *Launcher { return &Launcher{m: m, id: id} }
 
@@ -60,7 +68,7 @@ func (l *Launcher) Start(ctx context.Context, req workers.LaunchRequest) (worker
 		if !envName.MatchString(name) {
 			return nil, &workers.Error{Kind: workers.ErrConfigurationInvalid, Diagnostic: "environment allowlist must contain variable names"}
 		}
-		if !seen[name] {
+		if !seen[name] && !hostOnlyEnv[name] {
 			if value, ok := os.LookupEnv(name); ok {
 				env = append(env, name+"="+value)
 			}
