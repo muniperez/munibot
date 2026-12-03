@@ -33,18 +33,32 @@ that account entitlements remain valid for a future run. `CODEX_API_KEY` and
 `OPENAI_API_KEY` are rejected from the environment allowlist, so a key in the
 daemon's environment is never passed into a sandbox.
 
-Codex writes state, and a ChatGPT login refreshes and rotates its tokens, under
-`CODEX_HOME`, so the home must be writable (`munibot serve` mounts the account's
-`credential_mount` read-write for Codex only). A rotated refresh token
-invalidates the old one, so concurrent sessions on one home could log the
-account out. Set `Config.SessionLock` to one `codex.NewAccountLock()` shared by
-every adapter on the same home: it holds the lock from a session's launch until
-its process is reaped. Probes (`--version`, `login status`) are not serialized.
+Codex writes state under `CODEX_HOME`, so the home must be writable. A ChatGPT
+login also refreshes and rotates its tokens there. For a read-only credential
+mount, set `Config.CredentialDir` to the mount and `Home` to a separate writable
+directory. Each launch then copies `auth.json`, only when it is a regular file,
+into `Home`. With `Config.WriteBackDir` (the daemon-side account directory),
+each session's `auth.json` is read back through the launcher after the CLI
+exits. It replaces `WriteBackDir/auth.json` only when it is a regular file, at
+most 32 KiB, a JSON object, and changed. The replacement is atomic (temporary
+file and rename, `0600`) and never writes through a symlink. `munibot serve`
+uses this for sandboxes.
+
+A rotated refresh token invalidates the old one, so concurrent sessions on one
+login could log the account out. Set `Config.SessionLock` to one
+`codex.NewAccountLock()` shared by every adapter for the account. The lock is
+held from a session's launch until its process is confirmed stopped, and the
+write-back happens before release. When `Config.CleanupUncertain` classifies
+the `Wait` error as uncertain, or `Wait` fails after a failed `Kill`, the lock
+stays held until a later `Kill` succeeds. Probes (`--version`, `login status`)
+are not serialized. The lock is in-process only. See
+[operations](../operations.md) for the residual risk after a restart.
 
 The adapter passes prompts through stdin and uses `--sandbox workspace-write`
-with `-c 'approval_policy="never"'`. With `Config.ContainerSandbox` (set by
-`munibot serve` for Docker sandbox sessions) it uses `--sandbox
-danger-full-access` instead: Codex's bubblewrap sandbox cannot create
+with `-c 'approval_policy="never"'`. With `Config.ContainerSandbox` it uses
+`--sandbox danger-full-access` instead. `New` rejects this setting with a nil
+or local launcher, and `munibot serve` sets it only for the Docker sandbox
+launcher. The reasons: Codex's bubblewrap sandbox cannot create
 namespaces in an unprivileged container, and the MuniBot container (read-only
 root filesystem, dropped capabilities, egress proxy) is the isolation boundary. Codex CLI 0.172.0 does not accept
 `--ask-for-approval` in `codex exec`. This setting controls Codex's own command

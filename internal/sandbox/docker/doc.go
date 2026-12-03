@@ -12,8 +12,7 @@
 // Only the task worktree is bind-mounted read-write. The Docker socket is
 // never mounted, nor is any host directory containing it.
 //
-// The selected provider's isolated credential home is mounted read-only
-// (an AccountCredential may opt into a writable mount for token refresh).
+// The selected provider's isolated credential home is mounted read-only.
 // Read-only prevents modification, not reading or exfiltration: code running
 // in the sandbox, including untrusted repository code, can read and transmit
 // any credential it can access. The credential mount is not a security

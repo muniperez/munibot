@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -101,8 +102,8 @@ func buildRegistrations(cfg config.Workers, log *slog.Logger) ([]routing.Registr
 			continue
 		}
 		scope := a.Provider + "|" + a.HomeDir
-		// Codex host probes and sandbox sessions share the account's
-		// writable CODEX_HOME; one lock serializes its sessions.
+		// One lock serializes the account's Codex sessions, so concurrent
+		// sessions cannot race to rotate its login's refresh token.
 		var codexLock *codex.AccountLock
 		if a.Provider == "codex" {
 			codexLock = codex.NewAccountLock()
@@ -113,7 +114,7 @@ func buildRegistrations(cfg config.Workers, log *slog.Logger) ([]routing.Registr
 			l.Warn("worker account not available", slog.Any("error", err))
 			continue
 		}
-		box := accountWorker{Account: a, auth: auth, authScope: scope, executable: filepath.Join(sandboxCLIDir, providerSpecs[a.Provider].bin), home: a.CredentialMount, probeDir: sandboxWorkDir, verifiedAt: verifiedAt, models: models, codexLock: codexLock, sandboxed: true}
+		box := accountWorker{Account: a, auth: auth, authScope: scope, executable: filepath.Join(sandboxCLIDir, providerSpecs[a.Provider].bin), home: a.CredentialMount, probeDir: sandboxWorkDir, verifiedAt: verifiedAt, models: models, codexLock: codexLock}
 		switch {
 		case box.home == "":
 			// The sandbox runs with an empty tmpfs home, not the probed one,
@@ -123,6 +124,10 @@ func buildRegistrations(cfg config.Workers, log *slog.Logger) ([]routing.Registr
 			// Copilot cannot run from the read-only credential mount; it
 			// runs in the writable tmpfs home seeded from the mount.
 			box.credDir, box.home = box.home, sandboxHome
+		case a.Provider == "codex":
+			// Codex runs in a writable tmpfs CODEX_HOME seeded from the
+			// read-only mount; a refreshed login is written back to home_dir.
+			box.credDir, box.home, box.writeBack = box.home, sandboxHome+"/.codex", a.HomeDir
 		}
 		regs = append(regs, routing.Registration{
 			Account: a.ID, Transport: providerSpecs[a.Provider].transport, Probe: probe,
@@ -141,7 +146,7 @@ func buildRegistrations(cfg config.Workers, log *slog.Logger) ([]routing.Registr
 type accountWorker struct {
 	config.Account
 	executable, home, probeDir string
-	// credDir is a read-only stored login that seeds home (Copilot only).
+	// credDir is a read-only stored login that seeds home (Copilot, Codex).
 	credDir string
 	// verifiedAt is the attestation time for the account's version and
 	// adapter transport; adapters that carry verification metadata get it.
@@ -154,8 +159,9 @@ type accountWorker struct {
 	// account's configured home) keys it identically for host and sandbox.
 	auth      *acp.AuthCache
 	authScope string
-	// sandboxed reports that the adapter runs in a MuniBot Docker sandbox.
-	sandboxed bool
+	// writeBack is the daemon-side account home that receives a sandbox
+	// session's refreshed login (Codex only).
+	writeBack string
 	// codexLock serializes the account's Codex sessions (Codex only).
 	codexLock *codex.AccountLock
 }
@@ -172,13 +178,14 @@ func (a accountWorker) build(launch workers.Launcher, log *slog.Logger) (workers
 		// Host probes may run an npm shim (`#!/usr/bin/env node`), which
 		// needs the daemon's PATH to find node. Sandboxes never inherit it.
 		var env []string
-		if !a.sandboxed {
+		if launch == nil {
 			env = []string{"PATH"}
 		}
 		return asWorker(codex.New(codex.Config{
 			Executable: a.executable, CLIVersion: a.Version, CredentialRef: ref, Home: a.home, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log,
-			EnvAllowlist: env, ContainerSandbox: a.sandboxed, SessionLock: a.codexLock,
-			Verification: codex.Verification{At: a.verifiedAt, TestedRange: a.Version},
+			EnvAllowlist: env, CredentialDir: a.credDir, WriteBackDir: a.writeBack, ContainerSandbox: dockerLauncher(launch), SessionLock: a.codexLock,
+			CleanupUncertain: func(err error) bool { return errors.Is(err, docker.ErrCleanupUncertain) },
+			Verification:     codex.Verification{At: a.verifiedAt, TestedRange: a.Version},
 		}))
 	case "copilot":
 		return asWorker(copilot.New(copilot.Config{Executable: a.executable, CredentialRef: ref, Home: a.home, CredentialDir: a.credDir, VerifyWithPrompt: true, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log, AuthCache: a.auth, AuthScope: a.authScope}))
@@ -251,14 +258,20 @@ func checkServeAccounts(cfg config.Workers) error {
 }
 
 // accountCredentials maps every enabled account to its sandbox credential
-// mount (docs/operations.md: credential_mount, empty for none). Only Codex
-// mounts it writable, so ChatGPT token refreshes persist in the account home.
+// mount (docs/operations.md: credential_mount, empty for none).
 func accountCredentials(cfg config.Workers) map[string]docker.AccountCredential {
 	out := map[string]docker.AccountCredential{}
 	for _, a := range enabledAccounts(cfg) {
-		out[a.ID] = docker.AccountCredential{Provider: string(runtimeProvider(a.Provider)), Home: a.HomeDir, Target: a.CredentialMount, Writable: a.Provider == "codex"}
+		out[a.ID] = docker.AccountCredential{Provider: string(runtimeProvider(a.Provider)), Home: a.HomeDir, Target: a.CredentialMount}
 	}
 	return out
+}
+
+// dockerLauncher reports whether launch runs processes in a MuniBot Docker
+// sandbox, the only launcher under which Codex may disable its own sandbox.
+func dockerLauncher(launch workers.Launcher) bool {
+	l, ok := launch.(*docker.Launcher)
+	return ok && l != nil
 }
 
 func asWorker[W workers.Worker](w W, err error) (workers.Worker, error) {

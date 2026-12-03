@@ -54,7 +54,7 @@ Each run builds `munibot-egress-proxy:local` and the worker image (`deploy/worke
 | --- | --- | --- |
 | `MUNIBOT_LIVE_PROVIDERS` | `copilot` | Comma-separated providers to run: `copilot`, `codex`. |
 | `MUNIBOT_LIVE_COPILOT_TOKEN` | none (Copilot skips) | Dedicated GitHub token for an account with a Copilot entitlement. It is stored only in the run's isolated home. |
-| `MUNIBOT_LIVE_CODEX_AUTH` | `~/.codex/auth.json` | Codex ChatGPT or API-key login copied into the run's isolated `CODEX_HOME`. Sandboxes mount that copy writable, so a token refresh never changes the source login. |
+| `MUNIBOT_LIVE_CODEX_AUTH` | `~/.codex/auth.json` | Codex ChatGPT or API-key login copied into the run's isolated `CODEX_HOME`. Sessions write a refreshed login back to that copy, never to the source login. |
 | `MUNIBOT_LIVE_<PROVIDER>_MODEL` | `auto` (Copilot), `gpt-5.5` (Codex) | Route model. ChatGPT accounts reject `gpt-5.5`; use a model the account offers (for example its Codex default). |
 | `MUNIBOT_LIVE_<PROVIDER>_PATH` | pinned CLI in `.local/live-smoke/cli` | Host CLI for routing probes; it must report the image's pinned version. |
 | `MUNIBOT_LIVE_WORKER_IMAGE` | built locally | Digest-pinned worker image to use instead of building. |

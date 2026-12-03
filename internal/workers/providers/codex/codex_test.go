@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -737,4 +738,213 @@ type gatedReader struct {
 func (g gatedReader) Read(p []byte) (int, error) {
 	<-g.gate
 	return g.r.Read(p)
+}
+
+func TestContainerSandboxRequiresASandboxLauncher(t *testing.T) {
+	for name, l := range map[string]workers.Launcher{"nil": nil, "local": workers.LocalLauncher{}, "local pointer": &workers.LocalLauncher{}} {
+		_, err := New(Config{
+			Executable: "/synthetic/codex", CLIVersion: VerifiedCLIVersion, CredentialRef: testCredential,
+			Launcher: l, Home: "/synthetic/home", ContainerSandbox: true,
+		})
+		var got *workers.Error
+		if !errors.As(err, &got) || got.Kind != workers.ErrConfigurationInvalid {
+			t.Errorf("%s launcher: New() error = %v, want full access rejected", name, err)
+		}
+	}
+}
+
+// uncertainProcess is a session process whose exit is not confirmed until
+// a Kill succeeds.
+type uncertainProcess struct {
+	fakeProcess
+	killErr error
+}
+
+var errUncertain = errors.New("synthetic cleanup uncertain")
+
+func (p *uncertainProcess) Kill() error { return p.killErr }
+func (p *uncertainProcess) Wait() error { return errUncertain }
+
+type staticLauncher struct{ proc workers.Process }
+
+func (l staticLauncher) Start(context.Context, workers.LaunchRequest) (workers.Process, error) {
+	return l.proc, nil
+}
+
+func TestSessionLockHeldWhileCleanupIsUncertain(t *testing.T) {
+	isUncertain := func(err error) bool { return errors.Is(err, errUncertain) }
+	tryLock := func(lock *AccountLock) bool {
+		select {
+		case lock.ch <- struct{}{}:
+			<-lock.ch
+			return true
+		default:
+			return false
+		}
+	}
+	empty := func() *uncertainProcess {
+		return &uncertainProcess{fakeProcess: fakeProcess{
+			stdin: &captureStdin{}, stdout: io.NopCloser(strings.NewReader("")), stderr: io.NopCloser(strings.NewReader("")),
+		}}
+	}
+
+	// Classified uncertain: held until a later Kill succeeds.
+	lock := NewAccountLock()
+	proc := empty()
+	p, err := lock.start(context.Background(), staticLauncher{proc}, workers.LaunchRequest{}, isUncertain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = p.Wait()
+	if tryLock(lock) {
+		t.Fatal("lock released while cleanup is uncertain")
+	}
+	proc.killErr = errors.New("kill failed")
+	_ = p.Kill()
+	if tryLock(lock) {
+		t.Fatal("lock released after a failed kill")
+	}
+	proc.killErr = nil
+	_ = p.Kill()
+	if !tryLock(lock) {
+		t.Fatal("lock not released once the process was confirmed stopped")
+	}
+
+	// Unclassified Wait error after a failed Kill is uncertain too.
+	proc = empty()
+	proc.killErr = errors.New("kill failed")
+	p, _ = lock.start(context.Background(), staticLauncher{proc}, workers.LaunchRequest{}, nil)
+	_ = p.Kill()
+	_ = p.Wait()
+	if tryLock(lock) {
+		t.Fatal("lock released after Kill failed and Wait errored")
+	}
+	proc.killErr = nil
+	_ = p.Kill()
+
+	// A confirmed exit (even unsuccessful) releases the lock.
+	p, _ = lock.start(context.Background(), staticLauncher{&fakeProcess{waitErr: errors.New("exit status 1")}}, workers.LaunchRequest{}, isUncertain)
+	_ = p.Wait()
+	if !tryLock(lock) {
+		t.Fatal("lock held after a confirmed exit")
+	}
+}
+
+// seedLauncher plays the sandbox: it checks the seeded launch shape, answers
+// the auth.json read-back with readBack, and runs sessions.
+type seedLauncher struct {
+	t        *testing.T
+	home     string
+	credDir  string
+	readBack string
+	readErr  error
+	next     *fakeLauncher
+	mu       sync.Mutex
+	reads    int
+}
+
+func (l *seedLauncher) Start(ctx context.Context, req workers.LaunchRequest) (workers.Process, error) {
+	if req.Executable != "/usr/bin/env" || len(req.Args) < 4 || req.Args[0] != "CODEX_HOME="+l.home || req.Args[1] != "/bin/sh" || req.Args[2] != "-c" {
+		l.t.Fatalf("launch = %+v", req)
+	}
+	if req.Args[3] == readAuth {
+		l.mu.Lock()
+		l.reads++
+		l.mu.Unlock()
+		return &fakeProcess{
+			stdin: &captureStdin{}, stdout: io.NopCloser(strings.NewReader(l.readBack)),
+			stderr: io.NopCloser(strings.NewReader("")), waitErr: l.readErr,
+		}, nil
+	}
+	if req.Args[3] != seedAuth || len(req.Args) < 7 || req.Args[5] != l.credDir || req.Args[6] != "/synthetic/codex" {
+		l.t.Fatalf("seeded launch = %q", req.Args)
+	}
+	req.Executable, req.Args = req.Args[6], req.Args[7:]
+	return l.next.Start(ctx, req)
+}
+
+func TestSeededHomeWritesBackRefreshedLogin(t *testing.T) {
+	account := t.TempDir()
+	if err := os.WriteFile(filepath.Join(account, "auth.json"), []byte(`{"tokens":"old"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inner := &fakeLauncher{
+		version: "codex-cli " + VerifiedCLIVersion, loginOutput: "Logged in using ChatGPT",
+		sessionOutput: `{"type":"turn.completed"}` + "\n",
+	}
+	l := &seedLauncher{t: t, home: "/home/worker/.codex", credDir: "/run/creds/codex", readBack: `{"tokens":"new"}`, next: inner}
+	worker, err := New(Config{
+		Executable: "/synthetic/codex", CLIVersion: VerifiedCLIVersion, CredentialRef: testCredential, Launcher: l,
+		Home: "/home/worker/.codex", CredentialDir: "/run/creds/codex", WriteBackDir: account,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runSession(t, worker)
+	if l.reads != 1 {
+		t.Fatalf("auth read-backs = %d, want 1 (sessions only, not probes)", l.reads)
+	}
+	b, err := os.ReadFile(filepath.Join(account, "auth.json"))
+	if err != nil || string(b) != `{"tokens":"new"}` {
+		t.Fatalf("account auth.json = %q, %v", b, err)
+	}
+	if fi, _ := os.Stat(filepath.Join(account, "auth.json")); fi.Mode().Perm() != 0o600 {
+		t.Fatalf("auth.json mode = %v", fi.Mode())
+	}
+
+	// A failed read-back (missing, symlinked or non-regular in the
+	// sandbox) leaves the account login untouched.
+	l.readBack, l.readErr = "", errors.New("exit status 3")
+	runSession(t, worker)
+	if b, _ := os.ReadFile(filepath.Join(account, "auth.json")); string(b) != `{"tokens":"new"}` {
+		t.Fatalf("account auth.json changed after a failed read-back: %q", b)
+	}
+}
+
+func TestWriteAuthValidatesAndNeverFollowsSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "auth.json")
+	for name, data := range map[string]string{
+		"empty":      "",
+		"not json":   "tokens",
+		"not object": `["x"]`,
+		"too large":  `{"x":"` + strings.Repeat("a", maxAuthBytes) + `"}`,
+	} {
+		if err := writeAuth(dir, []byte(data)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected data was written: %v", err)
+	}
+	if err := writeAuth(dir, []byte(`{"a":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.Stat(target)
+	if err := writeAuth(dir, []byte(`{"a":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := os.Stat(target); !os.SameFile(before, after) {
+		t.Fatal("unchanged login was rewritten")
+	}
+
+	elsewhere := filepath.Join(t.TempDir(), "victim")
+	if err := os.WriteFile(elsewhere, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAuth(dir, []byte(`{"a":2}`)); err == nil {
+		t.Fatal("wrote over a symlinked auth.json")
+	}
+	if b, _ := os.ReadFile(elsewhere); string(b) != "keep" {
+		t.Fatalf("symlink target modified: %q", b)
+	}
+	if m, _ := filepath.Glob(filepath.Join(dir, ".auth.json-*")); len(m) != 0 {
+		t.Fatalf("temp files left: %v", m)
+	}
 }

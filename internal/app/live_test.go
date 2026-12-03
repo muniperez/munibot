@@ -414,8 +414,8 @@ func liveCopilotLogin(t *testing.T, _, exe, home string) {
 }
 
 // liveCodexLogin copies a ChatGPT or API key login (MUNIBOT_LIVE_CODEX_AUTH,
-// default ~/.codex/auth.json) into the isolated CODEX_HOME. Sandboxes mount
-// that copy writable, so a token refresh never touches the source login.
+// default ~/.codex/auth.json) into the isolated CODEX_HOME. Sessions write a
+// refreshed login back to that copy, never to the source login.
 func liveCodexLogin(t *testing.T, _, _, home string) {
 	t.Helper()
 	src := os.Getenv("MUNIBOT_LIVE_CODEX_AUTH")

@@ -15,6 +15,7 @@ import (
 	"github.com/muniperez/munibot/internal/config"
 	"github.com/muniperez/munibot/internal/domain"
 	"github.com/muniperez/munibot/internal/ports"
+	"github.com/muniperez/munibot/internal/sandbox/docker"
 	"github.com/muniperez/munibot/internal/workers"
 	"github.com/muniperez/munibot/internal/workers/providers/claude"
 )
@@ -177,6 +178,8 @@ func (l *scriptedLauncher) Start(_ context.Context, r workers.LaunchRequest) (wo
 	l.mu.Unlock()
 	out := `{"type":"turn.completed"}` + "\n"
 	switch {
+	case slices.Contains(r.Args, "codex-auth"):
+		out = `{"tokens":"refreshed"}`
 	case slices.Contains(r.Args, "--version"):
 		out = "codex-cli 0.172.0\n"
 	case slices.Contains(r.Args, "login"):
@@ -198,8 +201,10 @@ func (p *scriptedProcess) Kill() error           { return nil }
 func (p *scriptedProcess) Wait() error           { return nil }
 
 // Codex probes on the host with the daemon's PATH (so an npm shim finds
-// node), and runs sandbox sessions with full access inside the container,
-// from the writable credential mount, without the daemon's PATH.
+// node). Sandbox sessions run without that PATH, in a tmpfs CODEX_HOME
+// seeded from the read-only credential mount, and write a refreshed login
+// back to home_dir. A launcher that is not the Docker sandbox launcher
+// never gets full access.
 func TestCodexHostProbeAndSandboxSession(t *testing.T) {
 	// The host CLI is an npm-style shim whose interpreter is found on PATH.
 	bin := t.TempDir()
@@ -214,11 +219,12 @@ func TestCodexHostProbeAndSandboxSession(t *testing.T) {
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	const mount = "/run/munibot/credentials/codex"
+	accountHome := t.TempDir()
 	c := config.Candidate{Provider: "codex", Transport: "codex-exec", Model: "gpt-5.5-codex", Account: "cx"}
 	cfg := config.Workers{
 		Enabled: []string{"codex", "claude"},
 		Accounts: []config.Account{
-			{ID: "cx", Provider: "codex", Version: "0.172.0", Executable: exe, HomeDir: t.TempDir(), CredentialMount: mount},
+			{ID: "cx", Provider: "codex", Version: "0.172.0", Executable: exe, HomeDir: accountHome, CredentialMount: mount},
 			{ID: "cl", Provider: "claude", Version: "2.1.0", HomeDir: t.TempDir(), CredentialMount: "/run/munibot/credentials/claude"},
 		},
 		Attestations: []config.Attestation{{Provider: "codex", Version: "0.172.0", Account: "cx", Transport: "codex-exec", VerifiedAt: "2026-02-03", Claims: []string{"auth"}}},
@@ -258,13 +264,24 @@ func TestCodexHostProbeAndSandboxSession(t *testing.T) {
 			session = r
 		}
 	}
-	want := []string{"CODEX_HOME=" + mount, filepath.Join(sandboxCLIDir, "codex"), "exec", "--json", "--sandbox", "danger-full-access"}
-	if session.Executable != "/usr/bin/env" || len(session.Args) < len(want) || !slices.Equal(session.Args[:len(want)], want) {
+	i := slices.Index(session.Args, filepath.Join(sandboxCLIDir, "codex"))
+	want := []string{"exec", "--json", "--sandbox", "workspace-write"}
+	if session.Executable != "/usr/bin/env" || session.Args[0] != "CODEX_HOME="+sandboxHome+"/.codex" || i < 0 ||
+		session.Args[i-1] != mount || !slices.Equal(session.Args[i+1:i+1+len(want)], want) {
 		t.Fatalf("sandbox session = %q %q", session.Executable, session.Args)
 	}
+	if b, err := os.ReadFile(filepath.Join(accountHome, "auth.json")); err != nil || string(b) != `{"tokens":"refreshed"}` {
+		t.Fatalf("written-back login = %q, %v", b, err)
+	}
+}
 
-	creds := accountCredentials(cfg)
-	if !creds["cx"].Writable || creds["cl"].Writable {
-		t.Fatalf("credential mounts = %+v, want only codex writable", creds)
+func TestOnlyTheDockerLauncherIsASandbox(t *testing.T) {
+	for _, l := range []workers.Launcher{nil, workers.LocalLauncher{}, &recordingLauncher{}, (*docker.Launcher)(nil)} {
+		if dockerLauncher(l) {
+			t.Errorf("%T treated as the Docker sandbox launcher", l)
+		}
+	}
+	if !dockerLauncher((&docker.Manager{}).Launcher("box")) {
+		t.Error("Docker sandbox launcher not recognized")
 	}
 }
