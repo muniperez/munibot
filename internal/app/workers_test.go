@@ -169,6 +169,7 @@ func TestCopilotSandboxSeedsWritableHomeFromCredentialMount(t *testing.T) {
 // mount, and GEMINI_API_KEY is forwarded only when the account's own settings
 // select the metered API key route.
 func TestGeminiSandboxSeedsWritableHomeAndForwardsKeyPerLaunch(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "synthetic-key")
 	home := t.TempDir()
 	settings := filepath.Join(home, ".gemini", "settings.json")
 	if err := os.MkdirAll(filepath.Dir(settings), 0o700); err != nil {
@@ -208,8 +209,10 @@ func TestGeminiSandboxSeedsWritableHomeAndForwardsKeyPerLaunch(t *testing.T) {
 			t.Fatal("no sandbox launch")
 		}
 		r := l.reqs[0]
-		if len(r.Args) < 7 || !slices.Equal(r.Args[:4], []string{"HOME=" + sandboxHome, "NO_BROWSER=true", "/bin/sh", "-c"}) ||
-			r.Args[5] != "gemini-seed" || r.Args[6] != filepath.Join(sandboxCLIDir, "gemini") {
+		sh := slices.Index(r.Args, "/bin/sh")
+		if sh < 2 || len(r.Args) < sh+5 || !slices.Equal(r.Args[:2], []string{"HOME=" + sandboxHome, "NO_BROWSER=true"}) ||
+			r.Args[sh+3] != "gemini-seed" || r.Args[sh+4] != filepath.Join(sandboxCLIDir, "gemini") ||
+			slices.Contains(r.Args, "GEMINI_API_KEY=") == apiKey || !slices.Contains(r.Args, "GOOGLE_API_KEY=") {
 			t.Fatalf("sandbox launch = %q", r.Args)
 		}
 		if slices.Contains(r.EnvAllowlist, "GOOGLE_API_KEY") || slices.Contains(r.EnvAllowlist, "GEMINI_API_KEY") != apiKey {

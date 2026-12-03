@@ -26,6 +26,12 @@ const (
 	signedInCreds  = `{"refresh_token":"synthetic-refresh"}`
 )
 
+func oauthLogin() *login {
+	l := login{authType: OAuthAuthType}
+	l.files[0] = []byte(signedInCreds)
+	return &l
+}
+
 // writeLogin creates home/.gemini with the given files.
 func writeLogin(t *testing.T, home string, files map[string]string) {
 	t.Helper()
@@ -72,7 +78,7 @@ func TestSignInUsesTheProbedConnection(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			calls := 0
 			in := acp.ProbeInput{NewSession: func(context.Context) error { calls++; return tt.err }}
-			got, err := signIn(t.Context(), in, "", http.DefaultClient)
+			got, err := signIn(t.Context(), in, oauthLogin(), http.DefaultClient)
 			if got != tt.want || (err != nil) != tt.wantErr || calls != 1 {
 				t.Fatalf("signIn = %q, %v after %d sessions", got, err, calls)
 			}
@@ -81,8 +87,14 @@ func TestSignInUsesTheProbedConnection(t *testing.T) {
 			}
 		})
 	}
-	if got, err := signIn(t.Context(), acp.ProbeInput{}, "", http.DefaultClient); got != workers.Unknown || err == nil {
+	if got, err := signIn(t.Context(), acp.ProbeInput{}, oauthLogin(), http.DefaultClient); got != workers.Unknown || err == nil {
 		t.Fatalf("without a connection: %q, %v", got, err)
+	}
+	// No login source: never ask the CLI, which could find its own key.
+	calls := 0
+	in := acp.ProbeInput{NewSession: func(context.Context) error { calls++; return nil }}
+	if got, err := signIn(t.Context(), in, nil, http.DefaultClient); got != workers.Unsupported || err != nil || calls != 0 {
+		t.Fatalf("without a login: %q, %v after %d sessions", got, err, calls)
 	}
 }
 
@@ -104,7 +116,11 @@ func TestSignInValidatesAPIKeyBeforeTheSession(t *testing.T) {
 		var seen []string
 		sessions := 0
 		in := acp.ProbeInput{NewSession: func(context.Context) error { sessions++; return nil }}
-		got, _ := signIn(t.Context(), in, home, statusClient(t, tt.status, &seen))
+		l, err := readLogin(home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := signIn(t.Context(), in, &l, statusClient(t, tt.status, &seen))
 		if got != tt.want || sessions != tt.sessions {
 			t.Errorf("status %d: signIn = %q after %d sessions", tt.status, got, sessions)
 		}
@@ -151,38 +167,40 @@ func TestStoredLogin(t *testing.T) {
 	}
 }
 
-// launchEnv returns the allowlist one launch receives for settings.
-func launchEnv(t *testing.T, home, settings string, requested []string) []string {
+// launch starts one launch for settings and returns what the CLI was given.
+func launch(t *testing.T, home, settings string, requested []string) (workers.LaunchRequest, error) {
 	t.Helper()
 	writeLogin(t, home, map[string]string{"settings.json": settings, "oauth_creds.json": signedInCreds})
 	peer := acptest.New(acptest.Options{})
 	l := homeLauncher{next: peer, executable: "/opt/gemini", home: "/h", loginHome: home}
 	p, err := l.Start(t.Context(), workers.LaunchRequest{Executable: "/opt/gemini", WorkingDir: "/w", EnvAllowlist: requested})
 	if err != nil {
-		t.Fatal(err)
+		return workers.LaunchRequest{}, err
 	}
 	_ = p.Stdin().Close()
 	_ = p.Kill()
 	_ = p.Wait()
-	return peer.Launches()[0].EnvAllowlist
+	return peer.Launches()[0], nil
 }
 
 func TestAPIKeyIsForwardedPerLaunchFromItsSettings(t *testing.T) {
+	t.Setenv(apiKeyEnv, "synthetic-key")
 	home := t.TempDir()
 	requested := []string{"PATH", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_API_KEY"}
-	if got := launchEnv(t, home, apiKeySettings, requested); !slices.Equal(got, []string{"PATH", "GEMINI_API_KEY"}) {
-		t.Fatalf("api key settings: env = %v", got)
+	r, err := launch(t, home, apiKeySettings, requested)
+	if err != nil || !slices.Equal(r.EnvAllowlist, []string{"PATH", "GEMINI_API_KEY"}) ||
+		slices.Contains(r.Args, "GEMINI_API_KEY=") || !slices.Contains(r.Args, "GOOGLE_API_KEY=") {
+		t.Fatalf("api key settings: %v, %+v", err, r)
 	}
-	// The same launcher stops forwarding the key once settings change back.
-	if got := launchEnv(t, home, oauthSettings, requested); !slices.Equal(got, []string{"PATH"}) {
-		t.Fatalf("oauth settings: env = %v", got)
+	// The same home stops forwarding the key once settings change back, and
+	// pins it empty so a checkout's .env cannot supply one.
+	r, err = launch(t, home, oauthSettings, requested)
+	if err != nil || !slices.Equal(r.EnvAllowlist, []string{"PATH"}) || !slices.Contains(r.Args, "GEMINI_API_KEY=") {
+		t.Fatalf("oauth settings: %v, %+v", err, r)
 	}
-	l := homeLauncher{next: acptest.New(acptest.Options{}), executable: "/opt/gemini", home: "/h"}
-	if p, err := l.Start(t.Context(), workers.LaunchRequest{Executable: "/opt/gemini", EnvAllowlist: requested}); err != nil {
-		t.Fatal(err)
-	} else {
-		_ = p.Kill()
-		_ = p.Wait()
+	t.Setenv(apiKeyEnv, "")
+	if _, err := launch(t, home, apiKeySettings, requested); !errors.Is(err, workers.ErrAuthenticationRequired) {
+		t.Fatalf("api key unset: %v", err)
 	}
 	if got := withoutKeys(requested); !slices.Equal(got, []string{"PATH"}) {
 		t.Fatalf("without a login home: env = %v", got)
@@ -277,7 +295,7 @@ func TestAuthProbeCachesPositiveResultOnly(t *testing.T) {
 	cache := acp.NewAuthCache(0, func() time.Time { return now })
 	calls := 0
 	result := workers.Supported
-	p := probe(func(context.Context, acp.ProbeInput) (workers.Support, error) {
+	p := probe(func(context.Context, acp.ProbeInput, *login) (workers.Support, error) {
 		calls++
 		return result, nil
 	}, cache, "acct")
@@ -299,5 +317,35 @@ func TestAuthProbeCachesPositiveResultOnly(t *testing.T) {
 	}
 	if calls != 3 {
 		t.Fatalf("auth checks = %d, want 3 (unknown is not cached)", calls)
+	}
+}
+
+// TestAuthProbeCacheIsBoundToLaunchCredentials: a cached result covers only
+// the auth type, API key and login files of the launch that was checked.
+func TestAuthProbeCacheIsBoundToLaunchCredentials(t *testing.T) {
+	cache := acp.NewAuthCache(0, nil)
+	var seen []*login
+	p := probe(func(_ context.Context, _ acp.ProbeInput, l *login) (workers.Support, error) {
+		seen = append(seen, l)
+		return workers.Supported, nil
+	}, cache, "acct")
+	keyLogin := func(key string) *login {
+		l := login{authType: APIKeyAuthType, key: key}
+		l.files[2] = []byte(apiKeySettings)
+		return &l
+	}
+	launches := []*login{oauthLogin(), oauthLogin(), keyLogin("synthetic-a"), keyLogin("synthetic-a"), keyLogin("synthetic-b"), oauthLogin()}
+	for _, l := range launches {
+		in := acp.ProbeInput{CredentialRef: "acct", Initialize: acp.InitializeInfo{AgentVersion: "1.0.0"}, Process: &launched{login: l}}
+		if r, err := p(t.Context(), in); err != nil || r.Authentication != workers.Supported {
+			t.Fatalf("probe = %+v, %v", r, err)
+		}
+	}
+	// Each new credential set is checked once, against its own snapshot.
+	if len(seen) != 3 || seen[0] != launches[0] || seen[1] != launches[2] || seen[2] != launches[4] {
+		t.Fatalf("checked %d launches: %v", len(seen), seen)
+	}
+	if fp := launches[2].fingerprint(); strings.Contains(fp, "synthetic") || fp == launches[4].fingerprint() {
+		t.Fatal("fingerprint leaks or ignores the key")
 	}
 }

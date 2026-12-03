@@ -105,7 +105,7 @@ func (w *Worker) handshake(parent, startup, procCtx context.Context, cancel cont
 		opened = resp.SessionId
 		return nil
 	}
-	probe, err := w.cfg.Probe(startup, ProbeInput{Initialize: info, CredentialRef: w.cfg.CredentialRef, WorkingDir: dir, NewSession: newSession})
+	probe, err := w.cfg.Probe(startup, ProbeInput{Initialize: info, CredentialRef: w.cfg.CredentialRef, WorkingDir: dir, NewSession: newSession, Process: c.proc})
 	if err != nil {
 		return fail(w.classifyStartup(err, parent, startup, nil, "provider readiness probe failed"))
 	}

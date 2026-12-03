@@ -1,6 +1,11 @@
 package gemini
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -29,6 +34,26 @@ const apiKeyEnv = "GEMINI_API_KEY"
 // and then only apiKeyEnv.
 var keyEnv = []string{apiKeyEnv, "GOOGLE_API_KEY", "GOOGLE_GENAI_API_KEY"}
 
+// pinnedEnv are variables Gemini 0.71.1 or its Google libraries read for
+// credentials or API endpoints. Gemini loads a .env file from the working
+// directory (the untrusted checkout) or its parents, but never overrides a
+// variable that is already set, so every launch sets each one that it does
+// not forward to empty.
+var pinnedEnv = []string{
+	apiKeyEnv, "GOOGLE_API_KEY", "GOOGLE_GENAI_API_KEY",
+	"GOOGLE_APPLICATION_CREDENTIALS", "google_application_credentials", "GOOGLE_CLOUD_ACCESS_TOKEN",
+	"GOOGLE_GENAI_USE_GCA", "GOOGLE_GENAI_USE_VERTEXAI", "GEMINI_CLI_USE_COMPUTE_ADC",
+	"GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL",
+}
+
+// fingerprintKey keys login fingerprints. It is random per process and held
+// only in memory, so a fingerprint reveals nothing about the credentials.
+var fingerprintKey = func() []byte {
+	b := make([]byte, 32)
+	_, _ = rand.Read(b)
+	return b
+}()
+
 // maxSeedBytes caps each login file read from the account.
 const maxSeedBytes = 64 << 10
 
@@ -41,6 +66,8 @@ var loginFiles = [...]string{"oauth_creds.json", "google_accounts.json", "settin
 type login struct {
 	files    [len(loginFiles)][]byte
 	authType string
+	// key is GEMINI_API_KEY as read for this launch, only for APIKeyAuthType.
+	key string
 }
 
 // readLogin reads home/.gemini's login files through descriptors, never
@@ -63,8 +90,13 @@ func readLogin(home string) (login, error) {
 			return login{}, err
 		}
 	}
-	l.authType, err = selectedAuthType(l.files[2])
-	return l, err
+	if l.authType, err = selectedAuthType(l.files[2]); err != nil {
+		return login{}, err
+	}
+	if l.usesAPIKey() {
+		l.key = os.Getenv(apiKeyEnv)
+	}
+	return l, nil
 }
 
 // selectedAuthType returns security.auth.selectedType from settings.json.
@@ -116,7 +148,7 @@ func (l login) stored() workers.Support {
 	switch {
 	case l.authType == "", l.blocked():
 		return workers.Unsupported
-	case l.usesAPIKey() && os.Getenv(apiKeyEnv) == "":
+	case l.usesAPIKey() && l.key == "":
 		return workers.Unsupported
 	}
 	return workers.Supported
@@ -129,4 +161,16 @@ func (l login) seed() []byte {
 		b = append(append(strconv.AppendInt(b, int64(len(f)), 10), '\n'), f...)
 	}
 	return b
+}
+
+// fingerprint identifies the credentials a launch was given (auth type, API
+// key and login files) with an in-memory HMAC, so a cached sign-in result
+// never covers different credentials.
+func (l login) fingerprint() string {
+	m := hmac.New(sha256.New, fingerprintKey)
+	for _, part := range append([][]byte{[]byte(l.authType), []byte(l.key)}, l.files[:]...) {
+		_ = binary.Write(m, binary.BigEndian, uint64(len(part)))
+		m.Write(part)
+	}
+	return hex.EncodeToString(m.Sum(nil))
 }

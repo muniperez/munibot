@@ -130,7 +130,12 @@ recheck them when the pinned version changes.
 ## Sign-in check
 
 With `VerifySignIn`, the account check has up to three steps. None sends a
-prompt, so none has a model cost.
+prompt, so none has a model cost. Every step checks the login snapshot that
+the probed launch itself was given (its settings, login files and API key),
+not a second read. A launch with no configured login source (no
+`LoginHome`, for example a sandbox without a credential mount) is signed
+out without asking the CLI, which could otherwise sign in with credentials
+it found on its own.
 
 1. **Stored login (no launch).** MuniBot reads `Config.LoginHome` as
    described in [Seeded home](#isolation-approvals-and-throttling). No
@@ -157,8 +162,26 @@ prompt, so none has a model cost.
    timeout or a token Google rejects, is `Unknown`, which fails closed.
    Agent output is never included in errors.
 
-A positive result is cached per account and CLI version for
-`Config.AuthCacheTTL` (default 10m) and dropped on an authentication error.
+A positive result is cached per account, CLI version and credential
+fingerprint for `Config.AuthCacheTTL` (default 10m) and dropped on an
+authentication error. The fingerprint is an HMAC-SHA256 of the auth type,
+API key and login files under a random key held only in memory, so changing
+any of them (for example switching from Google to an API key) is checked
+again.
+
+**Workspace `.env` files.** Gemini 0.71.1 loads one `.env` file, searching
+from the working directory (the untrusted checkout) upward, and in a trusted
+folder also `.gemini/.env`. It never overrides a variable that is already
+set. So every launch sets the credential and endpoint variables it does not
+forward to empty: `GEMINI_API_KEY` (unless this launch uses the API key
+route), `GOOGLE_API_KEY`, `GOOGLE_GENAI_API_KEY`,
+`GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_CLOUD_ACCESS_TOKEN`,
+`GOOGLE_GENAI_USE_GCA`, `GOOGLE_GENAI_USE_VERTEXAI`,
+`GEMINI_CLI_USE_COMPUTE_ADC`, `GOOGLE_GEMINI_BASE_URL` and
+`GOOGLE_VERTEX_BASE_URL`. An API key launch with no key set is refused. Other
+variables from a checkout's `.env` (for example `GOOGLE_CLOUD_PROJECT`) can
+still reach the CLI. A workspace `.gemini/settings.json` can also change
+settings in a trusted folder; review repositories accordingly.
 
 **Sign in an account.** Run `gemini` once with `HOME=<home_dir>` and choose
 Login with Google, or put

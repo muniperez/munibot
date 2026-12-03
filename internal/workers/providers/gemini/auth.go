@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"os"
 	"strconv"
 	"time"
 
@@ -27,25 +26,25 @@ const authRequiredCode = -32000
 // apiKeyCheckURL lists models, which needs a valid key but generates nothing.
 const apiKeyCheckURL = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1"
 
-// signIn positively checks the account on the probed launch. It inspects the
-// stored login first (a signed-out login never reaches the CLI), validates
-// an API key with Google (Gemini 0.71.1 only checks that it is non-empty),
-// then runs session/new on the launch's own ACP connection, where Gemini
-// loads the selected credentials. Start reuses that session, so no second
-// process is started and nothing is torn down. No prompt is sent.
-func signIn(ctx context.Context, in acp.ProbeInput, loginHome string, client *http.Client) (workers.Support, error) {
-	if loginHome != "" {
-		l, err := readLogin(loginHome)
-		if err != nil {
-			return workers.Unknown, errors.New("Gemini sign-in check: the stored login could not be read")
-		}
-		if s := l.stored(); s != workers.Supported {
-			return s, nil
-		}
-		if l.usesAPIKey() {
-			if s, err := validateAPIKey(ctx, client, os.Getenv(apiKeyEnv)); s != workers.Supported {
-				return s, err
-			}
+// signIn positively checks the account on the probed launch, against the
+// login snapshot that launch was given. A launch without one has no
+// operator-configured login and fails closed: Gemini could otherwise sign
+// in with credentials it found itself. A signed-out login never reaches
+// session/new; an API key is validated with Google (Gemini 0.71.1 only
+// checks that it is non-empty). Then session/new runs on the launch's own
+// ACP connection, where Gemini loads the selected credentials. Start reuses
+// that session, so no second process is started and nothing is torn down.
+// No prompt is sent.
+func signIn(ctx context.Context, in acp.ProbeInput, l *login, client *http.Client) (workers.Support, error) {
+	if l == nil {
+		return workers.Unsupported, nil
+	}
+	if s := l.stored(); s != workers.Supported {
+		return s, nil
+	}
+	if l.usesAPIKey() {
+		if s, err := validateAPIKey(ctx, client, l.key); s != workers.Supported {
+			return s, err
 		}
 	}
 	if in.NewSession == nil {

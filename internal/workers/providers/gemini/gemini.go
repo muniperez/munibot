@@ -190,7 +190,7 @@ func New(cfg Config) (*acp.Worker, error) {
 		next: launcher, executable: cfg.Executable, home: cfg.ProviderHome, loginHome: cfg.LoginHome,
 		seed: cfg.SeedLogin || cfg.DisposableHome, disposable: cfg.DisposableHome,
 	}
-	check := func(ctx context.Context, in acp.ProbeInput) (workers.Support, error) {
+	check := func(ctx context.Context, in acp.ProbeInput, snap *login) (workers.Support, error) {
 		if cfg.AuthCheck != nil {
 			return cfg.AuthCheck(ctx, in.CredentialRef)
 		}
@@ -203,7 +203,7 @@ func New(cfg Config) (*acp.Worker, error) {
 		}
 		ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 		defer cancel()
-		return signIn(ctx, in, cfg.LoginHome, client)
+		return signIn(ctx, in, snap, client)
 	}
 	return acp.New(acp.Config{
 		Provider:      workers.ProviderGemini,
@@ -297,6 +297,9 @@ func (l homeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (wor
 			return nil, l.failure(workers.ErrAuthenticationRequired, "Gemini account is not signed in", nil)
 		}
 		if snap.usesAPIKey() {
+			if snap.key == "" {
+				return nil, l.failure(workers.ErrAuthenticationRequired, "Gemini API key is not set", nil)
+			}
 			req.EnvAllowlist = append(req.EnvAllowlist, apiKeyEnv)
 		}
 	}
@@ -309,6 +312,11 @@ func (l homeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (wor
 		home = dir
 	}
 	prefix := []string{"HOME=" + home, "NO_BROWSER=true"}
+	for _, name := range pinnedEnv {
+		if !slices.Contains(req.EnvAllowlist, name) {
+			prefix = append(prefix, name+"=")
+		}
+	}
 	if l.seed {
 		prefix = append(prefix, shellCommand, "-c", seedLogin, "gemini-seed")
 	}
@@ -325,10 +333,14 @@ func (l homeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (wor
 		// A failed write makes the script exit before the CLI runs.
 		_, _ = proc.Stdin().Write(snap.seed())
 	}
-	if l.disposable {
-		return &disposableProcess{Process: proc, home: home}, nil
+	p := &launched{Process: proc}
+	if l.loginHome != "" {
+		p.login = &snap
 	}
-	return proc, nil
+	if l.disposable {
+		p.home = home
+	}
+	return p, nil
 }
 
 func (l homeLauncher) failure(kind workers.ErrorKind, diagnostic string, cause error) error {
@@ -340,17 +352,31 @@ func withoutKeys(names []string) []string {
 	return slices.DeleteFunc(slices.Clone(names), func(n string) bool { return slices.Contains(keyEnv, n) })
 }
 
-// disposableProcess removes its private home once the CLI is reaped.
-type disposableProcess struct {
+// launched is a started CLI with the login snapshot it was given, so its
+// sign-in check validates exactly those credentials. A disposable home is
+// removed once the CLI is reaped.
+type launched struct {
 	workers.Process
-	home string
-	once sync.Once
+	login *login
+	home  string
+	once  sync.Once
 }
 
-func (p *disposableProcess) Wait() error {
+func (p *launched) Wait() error {
 	err := p.Process.Wait()
-	p.once.Do(func() { _ = os.RemoveAll(p.home) })
+	if p.home != "" {
+		p.once.Do(func() { _ = os.RemoveAll(p.home) })
+	}
 	return err
+}
+
+// launchLogin returns the login snapshot the probed launch was given, or nil
+// when it had none (no LoginHome).
+func launchLogin(in acp.ProbeInput) *login {
+	if p, ok := in.Process.(*launched); ok {
+		return p.login
+	}
+	return nil
 }
 
 // classifyError maps ACP throttling to contract kinds. A 429 whose data names
@@ -371,16 +397,22 @@ func classifyError(e *acpsdk.RequestError) (workers.ErrorKind, bool) {
 
 // probe reports the CLI version from the ACP initialize response and the
 // account state from AuthCheck. It never reports the version as verified; the
-// ACP adapter compares it with Verification.
-func probe(check func(context.Context, acp.ProbeInput) (workers.Support, error), cache *acp.AuthCache, account workers.CredentialRef) acp.Probe {
+// ACP adapter compares it with Verification. A cached result is keyed by the
+// CLI version and the fingerprint of the credentials this launch was given,
+// so it never covers a changed auth type, API key or login.
+func probe(check func(context.Context, acp.ProbeInput, *login) (workers.Support, error), cache *acp.AuthCache, account workers.CredentialRef) acp.Probe {
 	return func(ctx context.Context, in acp.ProbeInput) (acp.ProbeResult, error) {
 		auth := workers.Unknown
+		snap := launchLogin(in)
 		version := in.Initialize.AgentVersion
+		if snap != nil {
+			version += "\x00" + snap.fingerprint()
+		}
 		if cache.Fresh(account, version) {
 			auth = workers.Supported
 		} else {
 			gen := cache.Begin(account)
-			s, err := check(ctx, in)
+			s, err := check(ctx, in, snap)
 			if err != nil {
 				return acp.ProbeResult{}, &workers.Error{
 					Kind: workers.ErrProviderUnavailable, Provider: workers.ProviderGemini,

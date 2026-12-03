@@ -68,6 +68,9 @@ type ProbeInput struct {
 	// resume uses this session instead of creating another, so the check
 	// needs no second process. Repeated calls reuse the first session.
 	NewSession func(context.Context) error
+	// Process is the probed launch, as returned by Config.Launcher, so a
+	// provider launcher can hand the probe what that launch was given.
+	Process workers.Process
 }
 
 // ProbeResult is returned by a provider readiness probe for one launch.

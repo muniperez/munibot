@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -86,6 +87,25 @@ func request(t *testing.T) workers.StartRequest {
 	}
 }
 
+// withoutPins drops the empty NAME= assignments that keep Gemini from
+// loading credentials from a checkout's .env, after checking they are there.
+func withoutPins(t *testing.T, args []string) []string {
+	t.Helper()
+	var out []string
+	pins := 0
+	for _, a := range args {
+		if name, value, ok := strings.Cut(a, "="); ok && value == "" && name != "" && !strings.ContainsAny(name, " ;") {
+			pins++
+			continue
+		}
+		out = append(out, a)
+	}
+	if pins == 0 {
+		t.Errorf("launch pins no credential variables: %q", args)
+	}
+	return out
+}
+
 // verifyLaunches checks the fake peer saw only the ACP launch shape and that
 // no process survived the scenario.
 func verifyLaunches(peer *acptest.Peer) func(*testing.T) {
@@ -102,7 +122,7 @@ func verifyLaunches(peer *acptest.Peer) func(*testing.T) {
 			if strings.Contains(string(wire), contracttest.SecretMarker) {
 				t.Error("launch request contains the synthetic secret")
 			}
-			if l.Executable != "/usr/bin/env" || !slices.Equal(l.Args, []string{"HOME=" + providerHome(t), "NO_BROWSER=true", executable, "--approval-mode", "default", "--acp"}) {
+			if l.Executable != "/usr/bin/env" || !slices.Equal(withoutPins(t, l.Args), []string{"HOME=" + providerHome(t), "NO_BROWSER=true", executable, "--approval-mode", "default", "--acp"}) {
 				t.Errorf("unexpected launch: %+v", l)
 			}
 		}
@@ -462,7 +482,7 @@ func TestSessionModelIsPassedToCLI(t *testing.T) {
 	_ = s.Close()
 	var started bool
 	for _, l := range peer.Launches() {
-		if slices.Equal(l.Args, []string{"HOME=" + providerHome(t), "NO_BROWSER=true", executable, "--approval-mode", "default", "--acp", "--model", "gemini-2.5-pro"}) {
+		if slices.Equal(withoutPins(t, l.Args), []string{"HOME=" + providerHome(t), "NO_BROWSER=true", executable, "--approval-mode", "default", "--acp", "--model", "gemini-2.5-pro"}) {
 			started = true
 		}
 	}
@@ -544,9 +564,10 @@ func TestSandboxHomeIsSeededFromStoredLogin(t *testing.T) {
 		t.Fatal("no launch")
 	}
 	for _, l := range launches {
-		if len(l.Args) != 10 || l.Executable != "/usr/bin/env" ||
-			!slices.Equal(l.Args[:4], []string{"HOME=" + home, "NO_BROWSER=true", "/bin/sh", "-c"}) ||
-			!slices.Equal(l.Args[5:], []string{"gemini-seed", executable, "--approval-mode", "default", "--acp"}) {
+		args := withoutPins(t, l.Args)
+		if len(args) != 10 || l.Executable != "/usr/bin/env" ||
+			!slices.Equal(args[:4], []string{"HOME=" + home, "NO_BROWSER=true", "/bin/sh", "-c"}) ||
+			!slices.Equal(args[5:], []string{"gemini-seed", executable, "--approval-mode", "default", "--acp"}) {
 			t.Errorf("unexpected launch: %+v", l)
 		}
 		if strings.Contains(strings.Join(l.Args, " "), "synthetic-refresh") {
@@ -564,3 +585,76 @@ func TestSandboxHomeIsSeededFromStoredLogin(t *testing.T) {
 		t.Fatal("seeding without a login home was accepted")
 	}
 }
+
+// TestCachedSignInDoesNotCoverNewCredentials: a positive result is cached
+// for the credentials one launch was given. Switching the account from
+// Google to an API key must validate the key, not reuse the cached result.
+func TestCachedSignInDoesNotCoverNewCredentials(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "synthetic-revoked-key")
+	peer := acptest.New(acptest.Options{AgentVersion: version})
+	c := config(t, peer)
+	c.AuthCheck = nil
+	c.VerifySignIn = true
+	c.LoginHome = t.TempDir()
+	checks := 0
+	c.HTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		checks++
+		return &http.Response{StatusCode: http.StatusUnauthorized, Body: io.NopCloser(strings.NewReader("{}")), Request: r}, nil
+	})}
+	writeLogin(t, c.LoginHome, map[string]string{"settings.json": oauthSettings, "oauth_creds.json": signedInCreds})
+	w, err := gemini.New(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if caps, err := w.Capabilities(t.Context()); err != nil || caps.Authentication != workers.Supported {
+			t.Fatalf("oauth: %v, %v", caps.Authentication, err)
+		}
+	}
+	if n := peer.Sessions(); n != 1 {
+		t.Fatalf("%d sign-in sessions, want 1 (second result cached)", n)
+	}
+	writeLogin(t, c.LoginHome, map[string]string{"settings.json": `{"security":{"auth":{"selectedType":"gemini-api-key"}}}`})
+	if caps, err := w.Capabilities(t.Context()); err != nil || caps.Authentication != workers.Unsupported {
+		t.Fatalf("revoked key: %v, %v", caps.Authentication, err)
+	}
+	if checks != 1 {
+		t.Fatalf("%d key checks, want 1", checks)
+	}
+}
+
+// TestSignInWithoutLoginSourceFailsClosed: with no configured login (a
+// sandbox without a credential mount), Gemini could sign in with whatever
+// it finds, such as a key in the checkout's .env, so the account is
+// reported signed out without asking the CLI.
+func TestSignInWithoutLoginSourceFailsClosed(t *testing.T) {
+	peer := acptest.New(acptest.Options{AgentVersion: version})
+	c := config(t, peer)
+	c.AuthCheck = nil
+	c.VerifySignIn = true
+	w, err := gemini.New(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caps, err := w.Capabilities(t.Context())
+	if err != nil || caps.Authentication != workers.Unsupported {
+		t.Fatalf("authentication = %v, %v; want unsupported", caps.Authentication, err)
+	}
+	if n := peer.Sessions(); n != 0 {
+		t.Fatalf("%d sessions, want 0", n)
+	}
+	if _, err := w.Start(t.Context(), request(t)); err == nil {
+		t.Fatal("session started without a login source")
+	}
+	for _, l := range peer.Launches() {
+		for _, name := range []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GEMINI_BASE_URL"} {
+			if !slices.Contains(l.Args, name+"=") {
+				t.Errorf("launch does not pin %s: %q", name, l.Args)
+			}
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
