@@ -271,13 +271,16 @@ func postgresStage(cfg *Config) *stage {
 		hasRole+` || exit 3`,
 		hasDB+` || exit 3`,
 		`test -s `+databaseURLPath+` || exit 3`,
+		`test -z "$(`+psql+` 'SHOW listen_addresses')" || exit 3`,
+		`port=$(`+psql+` 'SHOW port')`,
+		`test -z "$(ss -Hltn "sport = :$port")" || exit 3`,
 		psql+` 'SHOW server_version'`,
 	)}
 	return &stage{
 		cfg: cfg, name: StagePostgres, phase: seed.StateConfiguring,
 		plan: func(seed.Inputs, settings, []error) seed.StagePlan {
 			return seed.StagePlan{
-				Summary: "Install PostgreSQL from the distribution and create the munibot role and database with local peer authentication (no password, no network listener)",
+				Summary: "Install PostgreSQL from the distribution and create the munibot role and database with local peer authentication (no password); listen_addresses is set empty so it is Unix-socket only, with no TCP listener, and the check enforces this on resume",
 				Outputs: []string{OutputPostgresVersion},
 			}
 		},
@@ -294,6 +297,7 @@ func postgresStage(cfg *Config) *stage {
 				`export DEBIAN_FRONTEND=noninteractive`,
 				`apt-get install -y -q postgresql`,
 				`systemctl enable --now postgresql`,
+				`test -z "$(`+psql+` 'SHOW listen_addresses')" || { `+psql+` "ALTER SYSTEM SET listen_addresses = ''" && systemctl restart postgresql; }`,
 				hasRole+` || runuser -u postgres -- createuser --no-superuser --no-createdb --no-createrole munibot`,
 				hasDB+` || runuser -u postgres -- createdb --owner=munibot munibot`,
 				`install -d -o munibot -g munibot -m 0700 `+secretsDir,
