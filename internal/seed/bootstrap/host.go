@@ -144,7 +144,7 @@ func releaseShell(s settings) string {
 		`}`,
 		`verify_release() {`,
 		`  echo ` + shellQuote(s.checksumsSHA+"  checksums.txt") + ` | (cd "$1" && sha256sum --check --status -) || { echo "checksums.txt in $1 does not match the approved digest" >&2; return 1; }`,
-		`  line=$(awk -v name="$archive" '$2 == name { line = $0; n++ } END { if (n != 1) exit 1; print line }' "$1/checksums.txt") || { echo "checksums.txt has no single entry for $archive" >&2; return 1; }`,
+		`  line=$(awk -v name="$archive" ` + shellQuote(checksumEntryAWK) + ` "$1/checksums.txt") || { echo "checksums.txt has no single entry for $archive" >&2; return 1; }`,
 		`  printf '%s\n' "$line" | (cd "$1" && sha256sum --check --status -) || { echo "$archive in $1 does not match checksums.txt" >&2; return 1; }`,
 		`}`,
 	}, "\n")
@@ -214,6 +214,9 @@ func munibotStage(cfg *Config) *stage {
 					`fetch "$release_url/$archive" "$dir/$archive"`,
 					`verify_release "$dir" || exit 4`,
 					`tar -xzf "$dir/$archive" -C "$dir" munibot`,
+					// Re-check under the lock: another run may have installed
+					// since this stage's check.
+					`if [ -e /usr/local/bin/munibot ] && ! cmp -s "$dir/munibot" /usr/local/bin/munibot; then echo "/usr/local/bin/munibot is not the verified MuniBot $tag binary (another run may have installed a different version); remove it or upgrade separately" >&2; exit 4; fi`,
 					// install.sh restarts the service when a config exists; hold
 					// it aside so nothing from the release runs before the
 					// post-install check.

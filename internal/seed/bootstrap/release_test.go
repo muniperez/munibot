@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -297,6 +298,12 @@ func TestVerifiedReleaseProceeds(t *testing.T) {
 	if !strings.Contains(cmd, `dir=$(mktemp -d /run/munibot-seed/release.XXXXXX)`) || !strings.Contains(cmd, "flock -w 600 9") {
 		t.Error("install does not use a private directory under the host seed lock")
 	}
+	lock := strings.Index(cmd, "flock -w 600 9")
+	pin := strings.Index(cmd, `if [ -e /usr/local/bin/munibot ] && ! cmp -s "$dir/munibot" /usr/local/bin/munibot`)
+	install := strings.Index(cmd, `sh "$dir/install.sh"`)
+	if lock < 0 || pin < lock || install < pin {
+		t.Error("the installed binary is not re-checked under the lock before installing")
+	}
 }
 
 func TestInstallerWithoutOfflineModeBlocks(t *testing.T) {
@@ -437,5 +444,59 @@ func TestLocalReleaseSettingsValidation(t *testing.T) {
 	pub.Settings[SettingLocalArchive] = archive
 	if _, errs := parseSettings(pub); len(errs) == 0 {
 		t.Error("local archive accepted for a published release")
+	}
+}
+
+func TestResumeDriftRepairRechecksRelease(t *testing.T) {
+	hs, creates := newReleaseHarness(t)
+	hs.host.munibotApplyExit = 4
+	p, d, err := hs.engine.Plan(context.Background(), testInputs())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hs.engine.Apply(context.Background(), seed.ApplyRequest{RunID: p.RunID, Digest: string(d)}); err == nil || *creates != 1 {
+		t.Fatalf("apply err = %v, creates = %d; want a stop after the server exists", err, *creates)
+	}
+	// The server was deleted and the release withdrawn before resume.
+	*creates = 0
+	hs.host.munibotApplyExit = 0
+	hs.release.remove("_linux_amd64.tar.gz")
+	_, err = hs.engine.Resume(context.Background(), seed.ApplyRequest{RunID: p.RunID, Digest: string(d)})
+	var blocked *seed.BlockedError
+	if !errors.As(err, &blocked) {
+		t.Fatalf("resume err = %v, want the release blocker", err)
+	}
+	if *creates != 0 {
+		t.Fatalf("drift repair recreated the server: creates = %d", *creates)
+	}
+}
+
+// TestChecksumEntryRuleMatchesHost runs the host verifier's awk rule and the
+// preflight's Go rule on the same inputs.
+func TestChecksumEntryRuleMatchesHost(t *testing.T) {
+	awk, err := exec.LookPath("awk")
+	if err != nil {
+		t.Skip("awk not available")
+	}
+	const name = "munibot_1.2.3_linux_amd64.tar.gz"
+	sum := strings.Repeat("a", 64)
+	for _, c := range []struct {
+		sums string
+		ok   bool
+	}{
+		{sum + "  " + name + "\n", true},
+		{sum + "\t" + name + "\n", true},
+		{sum + " *" + name + "\n", false},
+		{sum + "  " + name + " extra\n", false},
+		{sum + "  " + name + "\n" + sum + "  " + name + "\n", false},
+		{sum + "  other.tar.gz\n", false},
+	} {
+		goOK := checksumEntries([]byte(c.sums), name) == 1
+		cmd := exec.Command(awk, "-v", "name="+name, checksumEntryAWK)
+		cmd.Stdin = strings.NewReader(c.sums)
+		hostOK := cmd.Run() == nil
+		if goOK != c.ok || hostOK != c.ok {
+			t.Errorf("%q: preflight %v, host %v, want %v", c.sums, goOK, hostOK, c.ok)
+		}
 	}
 }

@@ -301,6 +301,24 @@ func requestFailure(err error) string {
 	return "request failed"
 }
 
+// checksumEntryAWK selects the checksums.txt entry for the archive named by
+// the awk variable name, and fails unless there is exactly one. An entry is
+// exactly two fields, the digest and the bare name; binary-mode "*name"
+// entries are not accepted. checksumEntries applies the same rule in Go.
+const checksumEntryAWK = `NF == 2 && $2 == name { line = $0; n++ } END { if (n != 1) exit 1; print line }`
+
+// checksumEntries counts the checksums.txt entries for name under the rule
+// of checksumEntryAWK, which the host verifier uses.
+func checksumEntries(sums []byte, name string) int {
+	n := 0
+	for line := range strings.Lines(string(sums)) {
+		if f := strings.Fields(line); len(f) == 2 && f[1] == name {
+			n++
+		}
+	}
+	return n
+}
+
 // verifyPublished checks a published release over HTTPS. It sends no
 // credentials.
 func verifyPublished(ctx context.Context, c *http.Client, s settings) (string, error) {
@@ -324,13 +342,7 @@ func verifyPublished(ctx context.Context, c *http.Client, s settings) (string, e
 		return "", fmt.Errorf("MuniBot release %s: checksums.txt at %s has SHA-256 %s, but the plan pins %s; check settings.%s", s.release, base+"/checksums.txt", got, s.checksumsSHA, SettingChecksumsSHA256)
 	}
 	name := archiveName(s.release, s.serverArch)
-	n := 0
-	for line := range strings.Lines(string(sums)) {
-		if f := strings.Fields(line); len(f) == 2 && strings.TrimPrefix(f[1], "*") == name {
-			n++
-		}
-	}
-	switch n {
+	switch checksumEntries(sums, name) {
 	case 0:
 		return "", fmt.Errorf("MuniBot release %s: checksums.txt lists no %s, the archive for the selected linux/%s server type; pick a server type for an architecture the release includes, or pin a release that includes linux/%s", s.release, name, s.serverArch, s.serverArch)
 	case 1:

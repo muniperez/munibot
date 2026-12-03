@@ -581,14 +581,14 @@ func TestSeedConfigLocalReleaseArtifacts(t *testing.T) {
 }
 
 func TestSeedHetznerServerArch(t *testing.T) {
-	for _, c := range []struct{ typ, arch, want string }{
-		{"cx22", "", "amd64"},
-		{"CAX11", "", "arm64"},
-		{"cpx31", "arm64", "arm64"},
-		{"", "", ""},
+	for _, c := range []struct{ typ, want string }{
+		{"cx22", "amd64"},
+		{"CAX11", "arm64"},
+		{"cpx31", "amd64"},
+		{"", ""},
 	} {
-		if got := (seedHetznerConfig{ServerType: c.typ, Architecture: c.arch}).serverArch(); got != c.want {
-			t.Errorf("serverArch(%q, %q) = %q, want %q", c.typ, c.arch, got, c.want)
+		if got := (seedHetznerConfig{ServerType: c.typ}).serverArch(); got != c.want {
+			t.Errorf("serverArch(%q) = %q, want %q", c.typ, got, c.want)
 		}
 	}
 }

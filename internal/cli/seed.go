@@ -667,10 +667,7 @@ func terminalPassword(prompt string) (string, error) {
 
 // seedHetznerConfig is the hetzner block of the seed config.
 type seedHetznerConfig struct {
-	ServerType string `yaml:"server_type"`
-	// Architecture is the server type's linux architecture, amd64 or
-	// arm64. Optional; derived from ServerType when empty.
-	Architecture        string `yaml:"architecture"`
+	ServerType          string `yaml:"server_type"`
 	Image               string `yaml:"image"`
 	ServerName          string `yaml:"server_name"`
 	SSHPublicKeyFile    string `yaml:"ssh_public_key_file"`
@@ -713,13 +710,10 @@ type seedConfig struct {
 	} `yaml:"secrets"`
 }
 
-// serverArch is the configured architecture or, when unset, the one
-// Hetzner uses for the server type: the CAX family is arm64 (Ampere), every
-// other family is amd64.
+// serverArch is the architecture Hetzner uses for the server type: the CAX
+// family is arm64 (Ampere), every other family is amd64.
 func (h seedHetznerConfig) serverArch() string {
 	switch {
-	case h.Architecture != "":
-		return h.Architecture
 	case h.ServerType == "":
 		return ""
 	case strings.HasPrefix(strings.ToLower(h.ServerType), "cax"):
