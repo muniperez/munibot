@@ -957,20 +957,24 @@ func TestInstallerCurlShimRecordsNotFound(t *testing.T) {
 		rc       int
 		recorded bool
 	}{{"404", 22, true}, {"410", 22, true}, {"503", 22, false}} {
-		dir := fakeCurl(t, c.code+" https://example.test/x", c.rc)
+		dir := fakeCurl(t, c.code, c.rc)
 		shimPath := filepath.Join(dir, "shim")
 		if err := os.WriteFile(shimPath, []byte(shim+"\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		notfound := filepath.Join(dir, "notfound")
-		cmd := exec.Command("sh", shimPath, "--fail", "https://example.test/x")
+		cmd := exec.Command("sh", shimPath, "--fail", "https://example.test/x?sig=secret")
 		cmd.Env = []string{"REAL_CURL=" + filepath.Join(dir, "curl"), "SEED_NOTFOUND=" + notfound}
 		err := cmd.Run()
 		if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != c.rc {
 			t.Fatalf("%s: err = %v, want exit %d", c.code, err, c.rc)
 		}
-		if _, statErr := os.Stat(notfound); (statErr == nil) != c.recorded {
+		got, statErr := os.ReadFile(notfound)
+		if (statErr == nil) != c.recorded {
 			t.Errorf("%s: recorded = %v, want %v", c.code, statErr == nil, c.recorded)
+		}
+		if c.recorded && string(got) != c.code+" https://example.test/x\n" {
+			t.Errorf("%s: recorded %q, want status and requested URL only", c.code, got)
 		}
 	}
 }

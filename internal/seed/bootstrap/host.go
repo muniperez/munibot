@@ -222,9 +222,13 @@ func munibotStage(cfg *Config) *stage {
 					`install -d -m 0700 "$dir/bin"`,
 					`cat > "$dir/bin/curl" <<'SHIM'`,
 					`#!/bin/sh`,
-					`out=$("$REAL_CURL" -q "$@" -w '%{http_code} %{url_effective}') && exit 0`,
+					// Record only the status and the requested URL; the effective
+					// URL after a redirect may carry a signed query string.
+					`out=$("$REAL_CURL" -q "$@" -w '%{http_code}') && exit 0`,
 					`rc=$?`,
-					`case "$out" in 404\ *|410\ *) printf '%s\n' "$out" > "$SEED_NOTFOUND" ;; esac`,
+					`case "$out" in 404|410)`,
+					`  for a in "$@"; do case "$a" in https://*) printf '%s %s\n' "$out" "${a%%\?*}" > "$SEED_NOTFOUND"; break ;; esac; done ;;`,
+					`esac`,
 					`exit $rc`,
 					`SHIM`,
 					`chmod 0700 "$dir/bin/curl"`,
