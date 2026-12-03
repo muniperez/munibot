@@ -339,11 +339,10 @@ func liveProxy(t *testing.T, root, artifacts string) {
 // that proxy, which the manager keeps running between sandboxes.
 func liveRemoveProxy(root, instance string) {
 	name := "munibot-" + instance + "-egress-proxy"
-	out, err := exec.Command("docker", "logs", name).CombinedOutput()
-	if err != nil {
-		return
+	if out, err := exec.Command("docker", "logs", name).CombinedOutput(); err == nil {
+		_ = os.WriteFile(filepath.Join(root, ".local", "artifacts", "live-smoke", "egress-proxy.log"), out, 0o640)
 	}
-	_ = os.WriteFile(filepath.Join(root, ".local", "artifacts", "live-smoke", "egress-proxy.log"), out, 0o640)
+	// The name is unique to this run, so removing a missing proxy is harmless.
 	_ = exec.Command("docker", "rm", "-f", name).Run()
 }
 
