@@ -132,7 +132,8 @@ func (sc *StageContext) Secret(ctx context.Context, purpose string) (Secret, err
 		err = fmt.Errorf("resolve secret %q from %s: %w", purpose, ref.Source, err)
 		// A missing or unresolvable reference needs the operator; sources
 		// signal retryable failures by returning an already classified error.
-		if errors.Is(err, ErrTransient) || errors.Is(err, ErrUncertain) || errors.Is(err, ErrTerminal) || errors.Is(err, ErrNeedsOperator) {
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+			errors.Is(err, ErrTransient) || errors.Is(err, ErrUncertain) || errors.Is(err, ErrTerminal) || errors.Is(err, ErrNeedsOperator) {
 			return Secret{}, err
 		}
 		return Secret{}, NeedsOperator(err)

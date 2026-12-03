@@ -662,6 +662,7 @@ func TestUnresolvableSecretNeedsOperator(t *testing.T) {
 		class error
 	}{
 		{"missing file", fs.ErrNotExist, StateBlocked, ErrNeedsOperator},
+		{"deadline", context.DeadlineExceeded, StateFailedRecoverable, ErrRecoverable},
 		{"transient", Transient(errors.New("keychain busy")), StateFailedRecoverable, ErrRecoverable},
 	}
 	for _, tc := range cases {
