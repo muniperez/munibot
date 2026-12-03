@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -50,9 +51,19 @@ func TestCapabilitiesRequireAuthAndExactVersionAndRemainUnverified(t *testing.T)
 			wantErr:  workers.ErrAuthenticationRequired,
 		},
 		{
-			name:        "API key login is not subscription auth",
+			name:        "stored API key login",
 			version:     "codex-cli " + VerifiedCLIVersion,
-			loginOutput: "Logged in using API key",
+			loginOutput: "Logged in using an API key - sk-***",
+		},
+		{
+			name:        "stored API key login, newer wording",
+			version:     "codex-cli " + VerifiedCLIVersion,
+			loginOutput: "API key configured - ***",
+		},
+		{
+			name:        "unrecognized login mode",
+			version:     "codex-cli " + VerifiedCLIVersion,
+			loginOutput: "Not logged in",
 			wantErr:     workers.ErrAuthenticationRequired,
 		},
 		{
@@ -228,7 +239,7 @@ func TestResumeNeedsSessionKeyAndUsesNativeResume(t *testing.T) {
 	}
 	req := headlessRequest()
 	req.Resume = &workers.SessionReference{ID: "native-thread"}
-	cmd, err := buildCommand(req)
+	cmd, err := buildCommand(req, "workspace-write")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +274,7 @@ func TestNewRequiresIsolatedCodexHome(t *testing.T) {
 func TestBuildCommandValidatesModelArgument(t *testing.T) {
 	req := headlessRequest()
 	req.Model = "gpt-6.1-codex"
-	cmd, err := buildCommand(req)
+	cmd, err := buildCommand(req, "workspace-write")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +282,7 @@ func TestBuildCommandValidatesModelArgument(t *testing.T) {
 		t.Fatalf("model argument missing: %q", cmd.Args)
 	}
 	req.Model = "--dangerously-bypass-approvals-and-sandbox"
-	if _, err := buildCommand(req); err == nil {
+	if _, err := buildCommand(req, "workspace-write"); err == nil {
 		t.Fatal("invalid model name was accepted")
 	}
 }
@@ -464,8 +475,10 @@ type fakeLauncher struct {
 	loginStderr   string
 	loginErr      error
 	sessionOutput string
-	requests      []workers.LaunchRequest
-	sessionInput  *captureStdin
+	// sessionGate, when set, holds session output until it is closed.
+	sessionGate  chan struct{}
+	requests     []workers.LaunchRequest
+	sessionInput *captureStdin
 }
 
 func (l *fakeLauncher) Start(_ context.Context, req workers.LaunchRequest) (workers.Process, error) {
@@ -486,9 +499,13 @@ func (l *fakeLauncher) Start(_ context.Context, req workers.LaunchRequest) (work
 	default:
 		stdout = l.sessionOutput
 		l.sessionInput = &captureStdin{}
+		var out io.Reader = strings.NewReader(stdout)
+		if l.sessionGate != nil {
+			out = gatedReader{gate: l.sessionGate, r: out}
+		}
 		return &fakeProcess{
 			stdin:  l.sessionInput,
-			stdout: io.NopCloser(strings.NewReader(stdout)),
+			stdout: io.NopCloser(out),
 			stderr: io.NopCloser(strings.NewReader(stderr)),
 		}, nil
 	}
@@ -582,5 +599,437 @@ func TestHomeSetsCodexHomeForProbesAndSessions(t *testing.T) {
 	}
 	if _, err := New(Config{Executable: "/synthetic/codex", CLIVersion: VerifiedCLIVersion, CredentialRef: testCredential, Home: "rel"}); err == nil {
 		t.Fatal("relative home accepted")
+	}
+}
+
+func TestContainerSandboxRunsWithFullAccessInsideTheContainer(t *testing.T) {
+	for _, tt := range []struct {
+		container bool
+		want      string
+	}{{false, "workspace-write"}, {true, "danger-full-access"}} {
+		launcher := &fakeLauncher{
+			version: "codex-cli " + VerifiedCLIVersion, loginOutput: "Logged in using ChatGPT",
+			sessionOutput: `{"type":"turn.completed"}` + "\n",
+		}
+		worker, err := New(Config{
+			Executable: "/synthetic/codex", CLIVersion: VerifiedCLIVersion, CredentialRef: testCredential,
+			Launcher: envUnwrap{t: t, home: "/run/munibot/credentials/codex", next: launcher}, Home: "/run/munibot/credentials/codex", ContainerSandbox: tt.container,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runSession(t, worker)
+		run := launcher.lastExec(t)
+		want := []string{"exec", "--json", "--sandbox", tt.want, "-c", `approval_policy="never"`, "-"}
+		if !slices.Equal(run.Args, want) {
+			t.Errorf("container=%v: args = %q, want %q", tt.container, run.Args, want)
+		}
+	}
+}
+
+func TestSessionLockSerializesSessionsButNotProbes(t *testing.T) {
+	lock := NewAccountLock()
+	gate := make(chan struct{})
+	launcher := &fakeLauncher{
+		version: "codex-cli " + VerifiedCLIVersion, loginOutput: "Logged in using ChatGPT",
+		sessionOutput: `{"type":"turn.completed"}` + "\n", sessionGate: gate,
+	}
+	cfg := Config{
+		Executable: "/synthetic/codex", CLIVersion: VerifiedCLIVersion, CredentialRef: testCredential,
+		Launcher: envUnwrap{t: t, home: "/run/munibot/credentials/codex", next: launcher}, Home: "/run/munibot/credentials/codex", SessionLock: lock,
+	}
+	first, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstDone := make(chan struct{})
+	go func() { defer close(firstDone); runSession(t, first) }()
+	waitFor(t, func() bool { return launcher.execCount() == 1 })
+
+	// The second adapter can still probe, but its session waits.
+	if _, err := second.Capabilities(context.Background()); err != nil {
+		t.Fatalf("probe blocked by the session lock: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	_, err = second.Start(ctx, sessionRequest(t))
+	cancel()
+	if err == nil || launcher.execCount() != 1 {
+		t.Fatalf("second session started while the first held the lock: err=%v execs=%d", err, launcher.execCount())
+	}
+
+	close(gate)
+	<-firstDone
+	runSession(t, second)
+	if launcher.execCount() != 2 {
+		t.Fatalf("execs = %d, want 2", launcher.execCount())
+	}
+}
+
+func sessionRequest(t *testing.T) workers.StartRequest {
+	t.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return workers.StartRequest{
+		Provider: workers.ProviderCodex, Transport: Transport, WorkspaceID: "workspace",
+		TaskID: "task", AttemptID: "attempt", WorkingDir: dir, Prompt: "synthetic prompt",
+		CredentialRef: testCredential,
+		Policy:        workers.PolicyContext{Role: workers.RoleDelegated, ApprovalMode: workers.ApprovalNone},
+	}
+}
+
+func runSession(t *testing.T, worker workers.Worker) {
+	t.Helper()
+	session, err := worker.Start(context.Background(), sessionRequest(t))
+	if err != nil {
+		t.Errorf("Start() error = %v", err)
+		return
+	}
+	for range session.Events() {
+	}
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not reached")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func (l *fakeLauncher) execCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, r := range l.requests {
+		if len(r.Args) > 0 && r.Args[0] == "exec" {
+			n++
+		}
+	}
+	return n
+}
+
+func (l *fakeLauncher) lastExec(t *testing.T) workers.LaunchRequest {
+	t.Helper()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := len(l.requests) - 1; i >= 0; i-- {
+		if len(l.requests[i].Args) > 0 && l.requests[i].Args[0] == "exec" {
+			return l.requests[i]
+		}
+	}
+	t.Fatal("no Codex session launched")
+	return workers.LaunchRequest{}
+}
+
+type gatedReader struct {
+	gate <-chan struct{}
+	r    io.Reader
+}
+
+func (g gatedReader) Read(p []byte) (int, error) {
+	<-g.gate
+	return g.r.Read(p)
+}
+
+func TestContainerSandboxRequiresASandboxLauncher(t *testing.T) {
+	for name, l := range map[string]workers.Launcher{"nil": nil, "local": workers.LocalLauncher{}, "local pointer": &workers.LocalLauncher{}} {
+		_, err := New(Config{
+			Executable: "/synthetic/codex", CLIVersion: VerifiedCLIVersion, CredentialRef: testCredential,
+			Launcher: l, Home: "/synthetic/home", ContainerSandbox: true,
+		})
+		var got *workers.Error
+		if !errors.As(err, &got) || got.Kind != workers.ErrConfigurationInvalid {
+			t.Errorf("%s launcher: New() error = %v, want full access rejected", name, err)
+		}
+	}
+}
+
+// uncertainProcess is a session process whose exit is not confirmed until
+// a Kill succeeds.
+type uncertainProcess struct {
+	fakeProcess
+	mu      sync.Mutex
+	killErr error
+	kills   int
+}
+
+var errUncertain = errors.New("synthetic cleanup uncertain")
+
+func (p *uncertainProcess) Kill() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.kills++
+	return p.killErr
+}
+func (p *uncertainProcess) Wait() error { return errUncertain }
+func (p *uncertainProcess) setKillErr(err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.killErr = err
+}
+
+type staticLauncher struct{ proc workers.Process }
+
+func (l staticLauncher) Start(context.Context, workers.LaunchRequest) (workers.Process, error) {
+	return l.proc, nil
+}
+
+func tryLock(lock *AccountLock) bool {
+	select {
+	case lock.ch <- struct{}{}:
+		<-lock.ch
+		return true
+	default:
+		return false
+	}
+}
+
+func emptyUncertain(killErr error) *uncertainProcess {
+	return &uncertainProcess{killErr: killErr, fakeProcess: fakeProcess{
+		stdin: &captureStdin{}, stdout: io.NopCloser(strings.NewReader("")), stderr: io.NopCloser(strings.NewReader("")),
+	}}
+}
+
+func TestSessionLockHeldWhileCleanupIsUncertain(t *testing.T) {
+	isUncertain := func(err error) bool { return errors.Is(err, errUncertain) }
+	lock := NewAccountLock()
+	lock.retry = time.Hour
+
+	// Classified uncertain: held until a later Kill succeeds.
+	proc := emptyUncertain(nil)
+	p, err := lock.start(context.Background(), staticLauncher{proc}, workers.LaunchRequest{}, isUncertain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = p.Wait()
+	if tryLock(lock) {
+		t.Fatal("lock released while cleanup is uncertain")
+	}
+	proc.setKillErr(errors.New("kill failed"))
+	_ = p.Kill()
+	if tryLock(lock) {
+		t.Fatal("lock released after a failed kill")
+	}
+	proc.setKillErr(nil)
+	_ = p.Kill()
+	if !tryLock(lock) {
+		t.Fatal("lock not released once the process was confirmed stopped")
+	}
+
+	// Unclassified Wait error after a failed Kill is uncertain too.
+	proc = emptyUncertain(errors.New("kill failed"))
+	p, _ = lock.start(context.Background(), staticLauncher{proc}, workers.LaunchRequest{}, nil)
+	_ = p.Kill()
+	_ = p.Wait()
+	if tryLock(lock) {
+		t.Fatal("lock released after Kill failed and Wait errored")
+	}
+	proc.setKillErr(nil)
+	_ = p.Kill()
+
+	// A confirmed exit (even unsuccessful) releases the lock.
+	p, _ = lock.start(context.Background(), staticLauncher{&fakeProcess{waitErr: errors.New("exit status 1")}}, workers.LaunchRequest{}, isUncertain)
+	_ = p.Wait()
+	if !tryLock(lock) {
+		t.Fatal("lock held after a confirmed exit")
+	}
+}
+
+// Recovery stops a sandbox without calling the session's Kill; the lock's
+// own retries see the stop (a Docker kill of a gone container succeeds).
+func TestSessionLockReleasedWhenTheSandboxIsStoppedElsewhere(t *testing.T) {
+	lock := NewAccountLock()
+	lock.retry = time.Millisecond
+	proc := emptyUncertain(errors.New("docker unavailable"))
+	p, err := lock.start(context.Background(), staticLauncher{proc}, workers.LaunchRequest{}, func(err error) bool { return errors.Is(err, errUncertain) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = p.Wait()
+	waitFor(t, func() bool {
+		proc.mu.Lock()
+		defer proc.mu.Unlock()
+		return proc.kills >= 2
+	})
+	if tryLock(lock) {
+		t.Fatal("lock released while the sandbox may still run")
+	}
+	proc.setKillErr(nil) // recovery removed the sandbox
+	waitFor(t, func() bool { return tryLock(lock) })
+}
+
+const (
+	oldLogin = `{"OPENAI_API_KEY":null,"tokens":{"id_token":"synthetic-id","access_token":"synthetic-old","refresh_token":"synthetic-r1"}}`
+	newLogin = `{"OPENAI_API_KEY":null,"tokens":{"id_token":"synthetic-id","access_token":"synthetic-new","refresh_token":"synthetic-r2"}}`
+)
+
+// seededWorker runs the real seed script with /bin/sh on the host, with a
+// fake Codex CLI that records the seeded login and prompt, then replaces
+// CODEX_HOME/auth.json with the contents of <state>/next (when present) and
+// runs <state>/during (when present) to play a concurrent operator.
+func seededWorker(t *testing.T) (worker workers.Worker, account, state string) {
+	t.Helper()
+	account, state = t.TempDir(), t.TempDir()
+	cli := filepath.Join(state, "codex")
+	script := `#!/bin/sh
+case "$1" in
+--version) echo "codex-cli ` + VerifiedCLIVersion + `" ;;
+login) if [ -f "$CODEX_HOME/auth.json" ]; then echo "Logged in using ChatGPT"; else echo "Not logged in"; exit 1; fi ;;
+exec)
+  cat > "` + state + `/prompt"
+  cat "$CODEX_HOME/auth.json" > "` + state + `/seen" 2>/dev/null
+  if [ -f "` + state + `/next" ]; then cat "` + state + `/next" > "$CODEX_HOME/auth.json"; fi
+  if [ -f "` + state + `/during" ]; then sh "` + state + `/during"; fi
+  echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}' ;;
+esac
+`
+	if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	worker, err := New(Config{
+		Executable: cli, CLIVersion: VerifiedCLIVersion, CredentialRef: testCredential,
+		Launcher: workers.LocalLauncher{}, EnvAllowlist: []string{"PATH"}, ProbeDir: state,
+		Home: filepath.Join(t.TempDir(), "codex-home"), CredentialDir: account,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return worker, account, state
+}
+
+func finishSession(t *testing.T, worker workers.Worker) *workers.SessionResult {
+	t.Helper()
+	session, err := worker.Start(context.Background(), sessionRequest(t))
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	var result *workers.SessionResult
+	for ev := range session.Events() {
+		if ev.Kind == workers.EventSessionFinished {
+			result = ev.Result
+		}
+	}
+	return result
+}
+
+func writeFile(t *testing.T, path, data string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readFile(t *testing.T, path string) string {
+	t.Helper()
+	b, _ := os.ReadFile(path)
+	return string(b)
+}
+
+func TestSandboxHomeIsSeededAndARefreshedLoginWrittenBack(t *testing.T) {
+	worker, account, state := seededWorker(t)
+	auth := filepath.Join(account, "auth.json")
+	writeFile(t, auth, oldLogin)
+	if _, err := worker.Capabilities(context.Background()); err != nil {
+		t.Fatalf("probe with the seeded login: %v", err)
+	}
+	writeFile(t, filepath.Join(state, "next"), newLogin)
+	if r := finishSession(t, worker); r == nil || r.Outcome != workers.OutcomeSuccess {
+		t.Fatalf("result = %+v (the auth trailer must not reach the parser)", r)
+	}
+	if got := readFile(t, filepath.Join(state, "seen")); got != oldLogin {
+		t.Fatalf("seeded login = %q", got)
+	}
+	if got := readFile(t, filepath.Join(state, "prompt")); !strings.Contains(got, "synthetic prompt") || strings.Contains(got, "synthetic-old") {
+		t.Fatalf("CLI stdin = %q", got)
+	}
+	if got := readFile(t, auth); got != newLogin {
+		t.Fatalf("account auth.json = %q", got)
+	}
+	if fi, _ := os.Lstat(auth); fi.Mode().Perm() != 0o600 {
+		t.Fatalf("auth.json mode = %v", fi.Mode())
+	}
+
+	// An unchanged login is not rewritten.
+	before, _ := os.Stat(auth)
+	if err := os.Remove(filepath.Join(state, "next")); err != nil {
+		t.Fatal(err)
+	}
+	finishSession(t, worker)
+	if after, _ := os.Stat(auth); !os.SameFile(before, after) {
+		t.Fatal("unchanged login was rewritten")
+	}
+	if m, _ := filepath.Glob(filepath.Join(account, ".auth.json-*")); len(m) != 0 {
+		t.Fatalf("temp files left: %v", m)
+	}
+}
+
+func TestWriteBackNeverOverwritesANewerStoredLogin(t *testing.T) {
+	worker, account, state := seededWorker(t)
+	auth := filepath.Join(account, "auth.json")
+	writeFile(t, auth, oldLogin)
+	writeFile(t, filepath.Join(state, "next"), newLogin)
+	operator := strings.Replace(oldLogin, "synthetic-r1", "synthetic-operator", 1)
+	writeFile(t, filepath.Join(state, "during"), "printf '%s' '"+operator+"' > '"+auth+"'\n")
+	finishSession(t, worker)
+	if got := readFile(t, auth); got != operator {
+		t.Fatalf("stale session login overwrote the operator's: %q", got)
+	}
+
+	// Without a seed, a login that appeared meanwhile is kept too.
+	if err := replaceAccountAuth(account, nil, false, []byte(newLogin)); !errors.Is(err, errLoginChanged) {
+		t.Fatalf("replace without a seed = %v", err)
+	}
+	if got := readFile(t, auth); got != operator {
+		t.Fatalf("auth.json = %q", got)
+	}
+}
+
+func TestWriteBackRejectsInvalidLogins(t *testing.T) {
+	worker, account, state := seededWorker(t)
+	auth := filepath.Join(account, "auth.json")
+	writeFile(t, auth, oldLogin)
+	for _, bad := range []string{"null", "[]", "{}", `{"tokens":null}`, `{"tokens":{"access_token":"a"}}`, `{"OPENAI_API_KEY":""}`, "not json",
+		`{"OPENAI_API_KEY":"` + strings.Repeat("k", maxAuthBytes) + `"}`} {
+		writeFile(t, filepath.Join(state, "next"), bad)
+		finishSession(t, worker)
+		if got := readFile(t, auth); got != oldLogin {
+			t.Fatalf("%.20q was written back: %.40q", bad, got)
+		}
+	}
+	for _, good := range []string{oldLogin, `{"OPENAI_API_KEY":"synthetic-key"}`} {
+		if err := validateAuth([]byte(good)); err != nil {
+			t.Errorf("validateAuth(%.30q) = %v", good, err)
+		}
+	}
+}
+
+func TestStoredLoginIsNeverReadOrWrittenThroughASymlink(t *testing.T) {
+	worker, account, state := seededWorker(t)
+	victim := filepath.Join(t.TempDir(), "victim")
+	writeFile(t, victim, oldLogin)
+	if err := os.Symlink(victim, filepath.Join(account, "auth.json")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(state, "next"), newLogin)
+	if _, err := worker.Start(context.Background(), sessionRequest(t)); err == nil {
+		t.Fatal("session seeded through a symlinked auth.json")
+	}
+	if _, _, err := readAccountAuth(account); err == nil {
+		t.Fatal("read a symlinked auth.json")
+	}
+	if err := replaceAccountAuth(account, []byte(oldLogin), true, []byte(newLogin)); err == nil {
+		t.Fatal("replaced a symlinked auth.json")
+	}
+	if got := readFile(t, victim); got != oldLogin {
+		t.Fatalf("symlink target modified: %q", got)
 	}
 }

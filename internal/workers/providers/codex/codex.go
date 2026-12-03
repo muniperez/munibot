@@ -2,8 +2,11 @@
 package codex
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -47,6 +51,31 @@ type Config struct {
 	// session runs with CODEX_HOME=Home (through env(1)) and the variable is
 	// never taken from the launcher's environment.
 	Home string
+	// CredentialDir, when set, is the daemon-side account directory holding
+	// the stored login, for a launcher (a sandbox) whose Home is a separate
+	// writable directory. Each launch reads CredentialDir/auth.json without
+	// following symlinks and seeds Home with it through stdin. After each
+	// session, the session's auth.json, collected from the same process,
+	// atomically replaces CredentialDir/auth.json when it is a valid login,
+	// changed, and the stored login still equals the session's seed.
+	CredentialDir string
+	// ContainerSandbox reports that Launcher runs Codex inside an external
+	// sandbox (a MuniBot Docker container) that is the isolation boundary.
+	// Codex's own bubblewrap sandbox cannot create namespaces in an
+	// unprivileged container, so sessions then run with
+	// --sandbox danger-full-access; otherwise they use workspace-write. It
+	// is rejected with a nil or local launcher.
+	ContainerSandbox bool
+	// SessionLock, when set, serializes this account's sessions (probes are
+	// not serialized). Share one lock among every adapter for the same
+	// account, so concurrent sessions cannot race to refresh and rotate a
+	// ChatGPT login's tokens.
+	SessionLock *AccountLock
+	// CleanupUncertain reports whether a session process's Wait error means
+	// the process may still be running (for example
+	// docker.ErrCleanupUncertain). The session lock stays held until such a
+	// process is confirmed stopped by a later successful Kill.
+	CleanupUncertain func(error) bool
 	// Verification records the operator's attestation of a live smoke run of
 	// CLIVersion with this adapter. While zero, the registry will not select
 	// this worker.
@@ -97,7 +126,26 @@ func New(cfg Config) (*headless.Worker, error) {
 		if name == "CODEX_API_KEY" || name == "OPENAI_API_KEY" {
 			return nil, &workers.Error{
 				Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderCodex,
-				Transport: Transport, Diagnostic: "API-key environment credentials are not supported; use an isolated Codex login home",
+				Transport: Transport, Diagnostic: "API-key environment credentials are not supported; store the key in the isolated Codex home with `codex login --with-api-key`",
+			}
+		}
+	}
+	sandboxMode := "workspace-write"
+	if cfg.ContainerSandbox {
+		switch cfg.Launcher.(type) {
+		case nil, workers.LocalLauncher, *workers.LocalLauncher:
+			return nil, &workers.Error{
+				Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderCodex,
+				Transport: Transport, Diagnostic: "Codex full access requires a sandbox launcher",
+			}
+		}
+		sandboxMode = "danger-full-access"
+	}
+	if cfg.CredentialDir != "" {
+		if cfg.Home == "" || !filepath.IsAbs(cfg.CredentialDir) || filepath.Clean(cfg.CredentialDir) != cfg.CredentialDir || cfg.CredentialDir == cfg.Home {
+			return nil, &workers.Error{
+				Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderCodex,
+				Transport: Transport, Diagnostic: "the Codex credential directory must be a clean absolute path, used with a separate home",
 			}
 		}
 	}
@@ -110,14 +158,18 @@ func New(cfg Config) (*headless.Worker, error) {
 		launcher = workers.LocalLauncher{}
 	}
 	if cfg.Home != "" {
-		launcher = homeLauncher{next: launcher, executable: cfg.Executable, home: cfg.Home}
+		log := cfg.Logger
+		if log == nil {
+			log = slog.New(slog.DiscardHandler)
+		}
+		launcher = homeLauncher{next: launcher, executable: cfg.Executable, home: cfg.Home, authDir: cfg.CredentialDir, log: log}
 	}
 	return headless.New(headless.Spec{
 		Provider:      workers.ProviderCodex,
 		Transport:     Transport,
 		CredentialRef: cfg.CredentialRef,
 		Executable:    cfg.Executable,
-		Launcher:      probeLauncher{next: launcher, allowedEnv: env, home: cfg.Home != ""},
+		Launcher:      probeLauncher{next: launcher, allowedEnv: env, home: cfg.Home != "", lock: cfg.SessionLock, uncertain: cfg.CleanupUncertain},
 		ProbeDir:      cfg.ProbeDir,
 		EnvAllowlist:  env,
 		ProbeArgs:     []string{probeArgs},
@@ -128,8 +180,10 @@ func New(cfg Config) (*headless.Worker, error) {
 			}
 			return result, err
 		},
-		AcceptVersion:  func(version string) bool { return version == cfg.CLIVersion },
-		BuildCommand:   buildCommand,
+		AcceptVersion: func(version string) bool { return version == cfg.CLIVersion },
+		BuildCommand: func(req headless.CommandRequest) (headless.Command, error) {
+			return buildCommand(req, sandboxMode)
+		},
 		NewParser:      func() headless.Parser { return headless.NewJSONLParser(codexMapper) },
 		SupportsResume: len(cfg.SessionIDKey) >= 32,
 		SessionIDKey:   append([]byte(nil), cfg.SessionIDKey...),
@@ -152,7 +206,7 @@ func New(cfg Config) (*headless.Worker, error) {
 			workers.EventRateLimited:      workers.Unknown,
 		},
 		UsageSignals:      []workers.SignalCapability{{Unit: "tokens", Source: "Codex CLI JSONL turn.completed event"}},
-		ControlLimits:     "Non-interactive mode does not mediate permission requests; execution uses the workspace-write sandbox and never approval.",
+		ControlLimits:     controlLimits(cfg.ContainerSandbox),
 		ResumeNote:        resumeNote(cfg.SessionIDKey),
 		AdapterVersion:    adapterVersion,
 		TestedRange:       cfg.Verification.TestedRange,
@@ -184,6 +238,13 @@ func cloneModels(models []workers.ModelCapability) ([]workers.ModelCapability, e
 		}
 	}
 	return out, nil
+}
+
+func controlLimits(container bool) string {
+	if container {
+		return "Non-interactive mode does not mediate permission requests; execution uses never approval and danger-full-access inside the MuniBot sandbox container, which is the isolation boundary."
+	}
+	return "Non-interactive mode does not mediate permission requests; execution uses the workspace-write sandbox and never approval."
 }
 
 func resumeSupport(key []byte) workers.Support {
@@ -240,6 +301,9 @@ type probeLauncher struct {
 	allowedEnv []string
 	// home reports that the next launcher sets CODEX_HOME itself.
 	home bool
+	// lock serializes session (non-probe) launches; nil does not.
+	lock      *AccountLock
+	uncertain func(error) bool
 }
 
 func (l probeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (workers.Process, error) {
@@ -260,7 +324,7 @@ func (l probeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (wo
 		}
 	}
 	if len(req.Args) != 1 || req.Args[0] != probeArgs {
-		return l.next.Start(ctx, req)
+		return l.lock.start(ctx, l.next, req, l.uncertain)
 	}
 	versionReq := req
 	versionReq.Args = []string{"--version"}
@@ -282,7 +346,7 @@ func (l probeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (wo
 	if err != nil {
 		return nil, err
 	}
-	authenticated := authOut.waitErr == nil && isChatGPTLogin(authOut.text())
+	authenticated := authOut.waitErr == nil && isStoredLogin(authOut.text())
 	data, err := json.Marshal(probeStatus{Version: version, Authenticated: &authenticated})
 	if err != nil {
 		return nil, fmt.Errorf("encode Codex probe result: %w", err)
@@ -294,11 +358,17 @@ func (l probeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (wo
 	}, nil
 }
 
-func isChatGPTLogin(output string) bool {
+// isStoredLogin accepts the login modes `codex login status` reports for a
+// login stored in CODEX_HOME: a ChatGPT login, or an API key saved with
+// `codex login --with-api-key` ("Logged in using an API key" or, in newer
+// releases, "API key configured").
+func isStoredLogin(output string) bool {
 	mode := strings.ToLower(strings.TrimSpace(output))
-	return strings.Contains(mode, "chatgpt") &&
-		!strings.Contains(mode, "api key") &&
-		!strings.Contains(mode, "api-key")
+	if strings.Contains(mode, "not logged in") {
+		return false
+	}
+	return strings.Contains(mode, "logged in using chatgpt") ||
+		strings.Contains(mode, "api key") && (strings.Contains(mode, "logged in") || strings.Contains(mode, "configured"))
 }
 
 type probeCapture struct {
@@ -375,7 +445,7 @@ func (p *probeProcess) Stderr() io.ReadCloser { return p.stderr }
 func (p *probeProcess) Kill() error           { return nil }
 func (p *probeProcess) Wait() error           { return nil }
 
-func buildCommand(req headless.CommandRequest) (headless.Command, error) {
+func buildCommand(req headless.CommandRequest, sandboxMode string) (headless.Command, error) {
 	prompt := strings.TrimSpace(req.Prompt)
 	if len(req.AcceptanceCriteria) > 0 {
 		prompt += "\n\nAcceptance criteria:\n"
@@ -389,7 +459,7 @@ func buildCommand(req headless.CommandRequest) (headless.Command, error) {
 			Transport: Transport, Diagnostic: "Codex task prompt is empty",
 		}
 	}
-	args := []string{"exec", "--json", "--sandbox", "workspace-write", "-c", `approval_policy="never"`}
+	args := []string{"exec", "--json", "--sandbox", sandboxMode, "-c", `approval_policy="never"`}
 	if req.Model != "" {
 		if !modelPattern.MatchString(req.Model) {
 			return headless.Command{}, &workers.Error{
@@ -487,11 +557,37 @@ func usageItems(usage *struct {
 }
 
 // homeLauncher runs the pinned CLI as `env CODEX_HOME=<home> <cli> ...`.
+// With authDir it also seeds home with the account's login through stdin and,
+// for sessions, collects the session's login for write-back.
 type homeLauncher struct {
 	next       workers.Launcher
 	executable string
 	home       string
+	authDir    string
+	log        *slog.Logger
 }
+
+const (
+	envBinary   = "/usr/bin/env"
+	shellBinary = "/bin/sh"
+	// maxAuthBytes bounds every auth.json MuniBot reads or writes.
+	maxAuthBytes = 32 << 10
+	authFile     = "auth.json"
+)
+
+// seedAuth reads "<length>\n<auth.json bytes>" from stdin (dd reads one byte
+// at a time, so the CLI keeps the rest of stdin) into a fresh
+// CODEX_HOME/auth.json, then runs the CLI. With a marker ($1), it runs the
+// CLI as a child and, once it exits, prints the marker line and the session's
+// auth.json (only a regular file, never through a symlink) on stdout, so the
+// login is collected in the same process, before teardown. Paths and the
+// marker are arguments, never interpolated into the script.
+var seedAuth = `umask 077; mkdir -p "$CODEX_HOME" || exit 97; IFS= read -r n || exit 97; ` +
+	`case $n in ''|*[!0-9]*) exit 97;; esac; [ "$n" -le ` + strconv.Itoa(maxAuthBytes) + ` ] || exit 97; ` +
+	`rm -f "$CODEX_HOME/auth.json" || exit 97; ` +
+	`if [ "$n" -gt 0 ]; then dd bs=1 count="$n" of="$CODEX_HOME/auth.json" 2>/dev/null || exit 97; fi; ` +
+	`m=$1; shift; [ -n "$m" ] || exec "$@"; "$@"; rc=$?; printf '%s\n' "$m"; f="$CODEX_HOME/auth.json"; ` +
+	`if [ -f "$f" ] && [ ! -L "$f" ]; then head -c ` + strconv.Itoa(maxAuthBytes+1) + ` -- "$f"; fi; exit $rc`
 
 func (l homeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (workers.Process, error) {
 	if req.Executable != l.executable {
@@ -501,7 +597,293 @@ func (l homeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (wor
 		}
 	}
 	req.EnvAllowlist = slices.DeleteFunc(slices.Clone(req.EnvAllowlist), func(n string) bool { return n == "CODEX_HOME" })
-	req.Args = append([]string{"CODEX_HOME=" + l.home, l.executable}, req.Args...)
-	req.Executable = "/usr/bin/env"
-	return l.next.Start(ctx, req)
+	cli := append([]string{l.executable}, req.Args...)
+	prefix := []string{"CODEX_HOME=" + l.home}
+	var seed []byte
+	var seeded bool
+	var marker string
+	if l.authDir != "" {
+		var err error
+		if seed, seeded, err = readAccountAuth(l.authDir); err != nil {
+			return nil, &workers.Error{
+				Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderCodex,
+				Transport: Transport, Diagnostic: "read the account's stored Codex login", Cause: err,
+			}
+		}
+		if len(req.Args) > 0 && req.Args[0] == "exec" {
+			marker = newMarker()
+		}
+		prefix = append(prefix, shellBinary, "-c", seedAuth, "codex-seed", marker)
+	}
+	req.Args = append(prefix, cli...)
+	req.Executable = envBinary
+	proc, err := l.next.Start(ctx, req)
+	if err != nil || l.authDir == "" {
+		return proc, err
+	}
+	// A failed write makes the script exit before the CLI runs.
+	if _, err := proc.Stdin().Write(append([]byte(strconv.Itoa(len(seed))+"\n"), seed...)); err != nil {
+		l.log.Debug("Codex login was not seeded", slog.Any("error", err))
+	}
+	if marker == "" {
+		return proc, nil
+	}
+	return &writeBackProcess{
+		Process: proc, l: l, seed: seed, seeded: seeded,
+		out: &authSplitter{src: proc.Stdout(), r: bufio.NewReader(proc.Stdout()), marker: []byte(marker + "\n"), lineStart: true},
+	}, nil
+}
+
+func newMarker() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return "MUNIBOT-CODEX-AUTH-" + hex.EncodeToString(b[:])
+}
+
+// authSplitter passes the CLI's stdout through until a line equal to the
+// marker, then captures the rest (the session's auth.json) and reports EOF,
+// so the login never reaches the output parser or logs.
+type authSplitter struct {
+	src       io.ReadCloser
+	r         *bufio.Reader
+	marker    []byte
+	lineStart bool
+
+	mu    sync.Mutex
+	done  bool
+	found bool
+	auth  []byte
+	err   error
+}
+
+func (s *authSplitter) Read(p []byte) (int, error) {
+	s.mu.Lock()
+	done := s.done
+	s.mu.Unlock()
+	if done {
+		return 0, io.EOF
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if s.lineStart {
+		// Only bytes matching the marker so far are held back.
+		for i := 1; i <= len(s.marker); i++ {
+			b, _ := s.r.Peek(i)
+			if len(b) < i || b[i-1] != s.marker[i-1] {
+				break
+			}
+			if i == len(s.marker) {
+				_, _ = s.r.Discard(i)
+				auth, err := io.ReadAll(io.LimitReader(s.r, maxAuthBytes+1))
+				if err == nil {
+					_, err = io.Copy(io.Discard, s.r)
+				}
+				s.mu.Lock()
+				s.done, s.found, s.auth, s.err = true, true, auth, err
+				s.mu.Unlock()
+				return 0, io.EOF
+			}
+		}
+	}
+	if s.r.Buffered() == 0 {
+		if _, err := s.r.Peek(1); err != nil {
+			return 0, err
+		}
+	}
+	buf, _ := s.r.Peek(min(s.r.Buffered(), len(p)))
+	n := len(buf)
+	if i := bytes.IndexByte(buf, '\n'); i >= 0 {
+		n = i + 1
+	}
+	copy(p, buf[:n])
+	_, _ = s.r.Discard(n)
+	s.lineStart = buf[n-1] == '\n'
+	return n, nil
+}
+
+func (s *authSplitter) Close() error { return s.src.Close() }
+
+func (s *authSplitter) result() ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case !s.found:
+		return nil, errors.New("session ended without returning its login")
+	case s.err != nil:
+		return nil, fmt.Errorf("read the session's login: %w", s.err)
+	}
+	return s.auth, nil
+}
+
+// writeBackProcess persists the session's login once the CLI has exited,
+// before the caller (and the session lock) sees the exit.
+type writeBackProcess struct {
+	workers.Process
+	l      homeLauncher
+	out    *authSplitter
+	seed   []byte
+	seeded bool
+	once   sync.Once
+}
+
+func (p *writeBackProcess) Stdout() io.ReadCloser { return p.out }
+
+func (p *writeBackProcess) Wait() error {
+	err := p.Process.Wait()
+	p.once.Do(func() {
+		data, rerr := p.out.result()
+		if rerr == nil {
+			rerr = writeBackAuth(p.l.authDir, p.seed, p.seeded, data)
+		}
+		if rerr != nil {
+			p.l.log.Warn("Codex login was not written back", slog.Any("error", rerr))
+		}
+	})
+	return err
+}
+
+var errLoginChanged = errors.New("the account's stored login changed during the session; keeping it")
+
+// writeBackAuth replaces dir/auth.json with data when data is a valid login
+// that the session changed, and the stored login still equals the session's
+// seed (compare-and-swap), so a stale copy never overwrites a newer login.
+func writeBackAuth(dir string, seed []byte, seeded bool, data []byte) error {
+	if err := validateAuth(data); err != nil {
+		return err
+	}
+	if seeded && bytes.Equal(seed, data) {
+		return nil
+	}
+	return replaceAccountAuth(dir, seed, seeded, data)
+}
+
+// validateAuth accepts a bounded JSON object holding an API key or a
+// ChatGPT login's access and refresh tokens.
+func validateAuth(data []byte) error {
+	if len(data) == 0 || len(data) > maxAuthBytes {
+		return fmt.Errorf("session auth.json is empty or over %d bytes", maxAuthBytes)
+	}
+	var auth struct {
+		APIKey *string `json:"OPENAI_API_KEY"`
+		Tokens *struct {
+			Access  string `json:"access_token"`
+			Refresh string `json:"refresh_token"`
+		} `json:"tokens"`
+	}
+	if !bytes.HasPrefix(bytes.TrimLeft(data, " \t\r\n"), []byte("{")) {
+		return errors.New("session auth.json is not a JSON object")
+	}
+	if err := json.Unmarshal(data, &auth); err != nil {
+		return errors.New("session auth.json is not a valid Codex login")
+	}
+	if auth.APIKey != nil && *auth.APIKey != "" || auth.Tokens != nil && auth.Tokens.Access != "" && auth.Tokens.Refresh != "" {
+		return nil
+	}
+	return errors.New("session auth.json holds neither an API key nor ChatGPT tokens")
+}
+
+// AccountLock serializes the sessions of one Codex account. The zero value is
+// not usable; create it with NewAccountLock.
+type AccountLock struct {
+	ch chan struct{}
+	// retry is the first delay between kills that confirm an uncertain
+	// process stopped; it doubles up to a minute.
+	retry time.Duration
+}
+
+// NewAccountLock returns an unlocked AccountLock.
+func NewAccountLock() *AccountLock {
+	return &AccountLock{ch: make(chan struct{}, 1), retry: time.Second}
+}
+
+// start holds the lock from launch until the process is confirmed stopped.
+// Waiting for the lock is bounded by ctx.
+func (l *AccountLock) start(ctx context.Context, next workers.Launcher, req workers.LaunchRequest, uncertain func(error) bool) (workers.Process, error) {
+	if l == nil {
+		return next.Start(ctx, req)
+	}
+	select {
+	case l.ch <- struct{}{}:
+	case <-ctx.Done():
+		return nil, &workers.Error{
+			Kind: workers.ErrCancelled, Provider: workers.ProviderCodex, Transport: Transport,
+			Diagnostic: "cancelled while waiting for the account's running Codex session", Cause: ctx.Err(),
+		}
+	}
+	proc, err := next.Start(ctx, req)
+	if err != nil {
+		<-l.ch
+		return nil, err
+	}
+	return &lockedProcess{Process: proc, lock: l, isUncertain: uncertain, held: true}, nil
+}
+
+// lockedProcess releases the account lock once Wait confirms the process
+// exited. When the exit is uncertain (Wait's error is classified uncertain,
+// or Wait failed after a failed Kill), the lock stays held until a Kill
+// succeeds; a background retry keeps killing until then.
+type lockedProcess struct {
+	workers.Process
+	lock        *AccountLock
+	isUncertain func(error) bool
+
+	mu                                  sync.Mutex
+	held, waited, uncertain, killFailed bool
+}
+
+func (p *lockedProcess) Kill() error {
+	err := p.Process.Kill()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err != nil {
+		p.killFailed = true
+		return err
+	}
+	if p.waited && p.uncertain {
+		p.uncertain = false
+		p.releaseLocked()
+	}
+	return nil
+}
+
+func (p *lockedProcess) Wait() error {
+	err := p.Process.Wait()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.waited {
+		return err
+	}
+	p.waited = true
+	p.uncertain = err != nil && (p.killFailed || p.isUncertain != nil && p.isUncertain(err))
+	if p.uncertain {
+		go p.confirmStopped()
+	} else {
+		p.releaseLocked()
+	}
+	return err
+}
+
+// confirmStopped retries Kill until it succeeds. A Docker sandbox kill
+// succeeds once the container is gone or not running, so this also releases
+// the lock after recovery (or anything else) stops the sandbox.
+func (p *lockedProcess) confirmStopped() {
+	delay := p.lock.retry
+	for {
+		time.Sleep(delay)
+		p.mu.Lock()
+		pending := p.uncertain
+		p.mu.Unlock()
+		if !pending || p.Kill() == nil {
+			return
+		}
+		delay = min(2*delay, time.Minute)
+	}
+}
+
+func (p *lockedProcess) releaseLocked() {
+	if p.held {
+		p.held = false
+		<-p.lock.ch
+	}
 }
