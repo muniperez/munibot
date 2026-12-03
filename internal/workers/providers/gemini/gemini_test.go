@@ -99,7 +99,7 @@ func verifyLaunches(peer *acptest.Peer) func(*testing.T) {
 			if strings.Contains(string(wire), contracttest.SecretMarker) {
 				t.Error("launch request contains the synthetic secret")
 			}
-			if l.Executable != "/usr/bin/env" || !slices.Equal(l.Args, []string{"HOME=" + providerHome(t), executable, "--approval-mode", "default", "--acp"}) {
+			if l.Executable != "/usr/bin/env" || !slices.Equal(l.Args, []string{"HOME=" + providerHome(t), "NO_BROWSER=true", executable, "--approval-mode", "default", "--acp"}) {
 				t.Errorf("unexpected launch: %+v", l)
 			}
 		}
@@ -181,6 +181,58 @@ func TestContract(t *testing.T) {
 			},
 		}
 	})
+}
+
+func TestSignedOutLoginSkipsSignInLaunch(t *testing.T) {
+	peer := acptest.New(acptest.Options{AgentVersion: version})
+	c := config(t, peer)
+	c.AuthCheck = nil
+	c.VerifySignIn = true
+	c.LoginHome = t.TempDir()
+	w, err := gemini.New(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caps, err := w.Capabilities(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if caps.Authentication != workers.Unsupported {
+		t.Fatalf("authentication = %v, want unsupported", caps.Authentication)
+	}
+	// Only the capability probe's own initialize ran; the stored login
+	// showed the account signed out without a sign-in launch.
+	if n := len(peer.Launches()); n != 1 {
+		t.Fatalf("%d launches, want 1", n)
+	}
+}
+
+func TestGoogleLoginWithoutTokenIsNotLaunched(t *testing.T) {
+	peer := acptest.New(acptest.Options{AgentVersion: version})
+	c := config(t, peer)
+	c.AuthCheck = nil
+	c.VerifySignIn = true
+	c.LoginHome = t.TempDir()
+	dir := filepath.Join(c.LoginHome, ".gemini")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"security":{"auth":{"selectedType":"oauth-personal"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w, err := gemini.New(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = w.Capabilities(t.Context())
+	var typed *workers.Error
+	if !errors.As(err, &typed) || typed.Kind != workers.ErrAuthenticationRequired {
+		t.Fatalf("capabilities error = %v, want authentication_required", err)
+	}
+	// Gemini would run its interactive sign-in on the ACP stream.
+	if n := len(peer.Launches()); n != 0 {
+		t.Fatalf("%d launches, want 0", n)
+	}
 }
 
 func TestUnknownSignInFailsClosed(t *testing.T) {
@@ -343,7 +395,7 @@ func TestSessionModelIsPassedToCLI(t *testing.T) {
 	_ = s.Close()
 	var started bool
 	for _, l := range peer.Launches() {
-		if slices.Equal(l.Args, []string{"HOME=" + providerHome(t), executable, "--approval-mode", "default", "--acp", "--model", "gemini-2.5-pro"}) {
+		if slices.Equal(l.Args, []string{"HOME=" + providerHome(t), "NO_BROWSER=true", executable, "--approval-mode", "default", "--acp", "--model", "gemini-2.5-pro"}) {
 			started = true
 		}
 	}
@@ -361,17 +413,15 @@ func TestSessionModelIsPassedToCLI(t *testing.T) {
 	}
 }
 
-// In a sandbox the account's host home_dir is mounted at credential_mount and
-// the adapter's ProviderHome is that mount, which need not exist on the host
-// or equal home_dir. HOME must be exactly the configured mount path.
-func TestSandboxProviderHomeDiffersFromHostHome(t *testing.T) {
-	const mount = "/run/munibot/credentials/gemini"
-	if mount == providerHome(t) {
-		t.Fatal("fixture must differ from the host home")
-	}
+// TestSandboxHomeIsSeededFromCredentialMount: in a sandbox the account's
+// login is a read-only credential mount, which need not exist on the host.
+// HOME must be the writable sandbox home and each launch must seed it from
+// the mount's .gemini before running the pinned CLI.
+func TestSandboxHomeIsSeededFromCredentialMount(t *testing.T) {
+	const mount, home = "/run/munibot/credentials/gemini", "/home/worker"
 	peer := acptest.New(acptest.Options{AgentVersion: version})
 	c := config(t, peer)
-	c.ProviderHome = mount
+	c.ProviderHome, c.CredentialDir = home, mount
 	w, err := gemini.New(c)
 	if err != nil {
 		t.Fatal(err)
@@ -386,8 +436,14 @@ func TestSandboxProviderHomeDiffersFromHostHome(t *testing.T) {
 		t.Fatal("no launch")
 	}
 	for _, l := range launches {
-		if !slices.Equal(l.Args, []string{"HOME=" + mount, executable, "--approval-mode", "default", "--acp"}) {
+		if len(l.Args) != 11 || l.Executable != "/usr/bin/env" ||
+			!slices.Equal(l.Args[:3], []string{"HOME=" + home, "NO_BROWSER=true", "/bin/sh"}) ||
+			!slices.Equal(l.Args[5:], []string{"gemini-login", mount + "/.gemini", executable, "--approval-mode", "default", "--acp"}) {
 			t.Errorf("unexpected launch: %+v", l)
 		}
+	}
+	c.CredentialDir = home
+	if _, err := gemini.New(c); err == nil {
+		t.Fatal("credential directory equal to the provider home was accepted")
 	}
 }

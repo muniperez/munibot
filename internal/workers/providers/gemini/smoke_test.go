@@ -15,7 +15,8 @@ import (
 // executable path, the exact version the CLI must report, the account
 // reference and the isolated provider home. No credentials are read or logged.
 //
-// The account check runs one headless prompt with the isolated HOME.
+// The account check runs ACP initialize and session/new with the isolated
+// HOME; no prompt is sent.
 func TestSmokeCapabilities(t *testing.T) {
 	if os.Getenv("MUNIBOT_SMOKE") != "1" {
 		t.Skip("set MUNIBOT_SMOKE=1 to run the Gemini CLI smoke test")
@@ -32,12 +33,13 @@ func TestSmokeCapabilities(t *testing.T) {
 		t.Fatal(err)
 	}
 	w, err := gemini.New(gemini.Config{
-		Executable:       exe,
-		Verification:     acp.Verification{CLIVersions: []string{version}, TestedRange: version, At: time.Now()},
-		CredentialRef:    ref,
-		ProviderHome:     home,
-		ProbeDir:         wd,
-		VerifyWithPrompt: true,
+		Executable:    exe,
+		Verification:  acp.Verification{CLIVersions: []string{version}, TestedRange: version, At: time.Now()},
+		CredentialRef: ref,
+		ProviderHome:  home,
+		ProbeDir:      wd,
+		VerifySignIn:  true,
+		LoginHome:     home,
 	})
 	if err != nil {
 		t.Fatal(err)

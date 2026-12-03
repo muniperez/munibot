@@ -120,9 +120,9 @@ func buildRegistrations(cfg config.Workers, log *slog.Logger) ([]routing.Registr
 			// The sandbox runs with an empty tmpfs home, not the probed one,
 			// so it must not reuse (or feed) the host's sign-in verdict.
 			box.home, box.auth = sandboxHome, nil
-		case a.Provider == "copilot":
-			// Copilot cannot run from the read-only credential mount; it
-			// runs in the writable tmpfs home seeded from the mount.
+		case a.Provider == "copilot", a.Provider == "gemini":
+			// Copilot and Gemini cannot run from the read-only credential
+			// mount; they run in the writable tmpfs home seeded from it.
 			box.credDir, box.home = box.home, sandboxHome
 		case a.Provider == "codex":
 			// Codex runs in a writable tmpfs CODEX_HOME that the daemon
@@ -147,7 +147,7 @@ type accountWorker struct {
 	config.Account
 	executable, home, probeDir string
 	// credDir is the stored login that seeds home: the read-only mount for
-	// Copilot, the daemon-side home_dir for Codex.
+	// Copilot and Gemini, the daemon-side home_dir for Codex.
 	credDir string
 	// verifiedAt is the attestation time for the account's version and
 	// adapter transport; adapters that carry verification metadata get it.
@@ -188,8 +188,15 @@ func (a accountWorker) build(launch workers.Launcher, log *slog.Logger) (workers
 	case "copilot":
 		return asWorker(copilot.New(copilot.Config{Executable: a.executable, CredentialRef: ref, Home: a.home, CredentialDir: a.credDir, VerifyWithPrompt: true, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log, AuthCache: a.auth, AuthScope: a.authScope}))
 	case "gemini":
+		// GEMINI_API_KEY (metered) is forwarded only to an account whose own
+		// settings select the API key route.
+		env := []string{"PATH"}
+		if gemini.SelectsAPIKey(a.HomeDir) {
+			env = append(env, "GEMINI_API_KEY")
+		}
 		return asWorker(gemini.New(gemini.Config{
-			Executable: a.executable, CredentialRef: ref, ProviderHome: a.home, VerifyWithPrompt: true, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log, AuthCache: a.auth, AuthScope: a.authScope,
+			Executable: a.executable, CredentialRef: ref, ProviderHome: a.home, CredentialDir: a.credDir, LoginHome: a.HomeDir, VerifySignIn: true, EnvAllowlist: env,
+			Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log, AuthCache: a.auth, AuthScope: a.authScope,
 			Verification: acp.Verification{CLIVersions: nonEmpty(a.Version), TestedRange: a.Version, At: a.verifiedAt},
 		}))
 	case "grok":

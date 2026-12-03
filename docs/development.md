@@ -52,10 +52,12 @@ Each run builds `munibot-egress-proxy:local` and the worker image (`deploy/worke
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `MUNIBOT_LIVE_PROVIDERS` | `copilot` | Comma-separated providers to run: `copilot`, `codex`. |
+| `MUNIBOT_LIVE_PROVIDERS` | `copilot` | Comma-separated providers to run: `copilot`, `codex`, `gemini`. |
 | `MUNIBOT_LIVE_COPILOT_TOKEN` | none (Copilot skips) | Dedicated GitHub token for an account with a Copilot entitlement. It is stored only in the run's isolated home. |
 | `MUNIBOT_LIVE_CODEX_AUTH` | `~/.codex/auth.json` | Codex ChatGPT or API-key login copied into the run's isolated `CODEX_HOME`. Sessions write a refreshed login back to that copy, never to the source login. |
-| `MUNIBOT_LIVE_<PROVIDER>_MODEL` | `auto` (Copilot), `gpt-5.5` (Codex) | Route model. ChatGPT accounts reject `gpt-5.5`; use a model the account offers (for example its Codex default). |
+| `MUNIBOT_LIVE_GEMINI_AUTH` | none | Gemini Google login: an `oauth_creds.json` file, or a `.gemini` directory holding it and `google_accounts.json`. It is copied into the run's isolated home with settings selecting `oauth-personal`; your own settings are not copied. |
+| `MUNIBOT_LIVE_GEMINI_API_KEY` | none | Used when `MUNIBOT_LIVE_GEMINI_AUTH` is unset: a dedicated, metered Gemini API key. Gemini skips when neither is set. |
+| `MUNIBOT_LIVE_<PROVIDER>_MODEL` | `auto` (Copilot), `gpt-5.5` (Codex), `flash` (Gemini) | Route model. ChatGPT accounts reject `gpt-5.5`; use a model the account offers (for example its Codex default). |
 | `MUNIBOT_LIVE_<PROVIDER>_PATH` | pinned CLI in `.local/live-smoke/cli` | Host CLI for routing probes; it must report the image's pinned version. |
 | `MUNIBOT_LIVE_WORKER_IMAGE` | built locally | Digest-pinned worker image to use instead of building. |
 | `MUNIBOT_LIVE_ALLOWED_HOSTS` | provider defaults | Extra comma-separated egress hosts. Denials are in `egress-proxy.log`. |

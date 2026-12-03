@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -63,12 +64,32 @@ type Config struct {
 	// return Supported only after a positive check, and must not return or log
 	// credential material. Nil reports Unknown, which fails closed.
 	AuthCheck func(ctx context.Context, ref workers.CredentialRef) (workers.Support, error)
-	// VerifyWithPrompt checks this isolated account with a live model request
-	// when no explicit verifier is supplied.
-	VerifyWithPrompt bool
-	// EnvAllowlist names host variables the CLI needs (never values). Add API
-	// key variables only for an intentionally metered route. The default is
-	// PATH; HOME is always set from ProviderHome.
+	// VerifySignIn checks this isolated account, when no AuthCheck is
+	// supplied, by starting the CLI in ACP mode and running initialize and
+	// session/new. Gemini authenticates the account while creating a
+	// session, so success is a positive sign-in check; no prompt is sent.
+	// When LoginHome is set, its stored login is inspected first and a
+	// signed-out account is reported without launching the CLI.
+	VerifySignIn bool
+	// LoginHome is the daemon-side directory whose .gemini holds the
+	// account's stored login (ProviderHome for a host launch, the source of
+	// CredentialDir for a sandbox). VerifySignIn reads its settings.json and
+	// oauth_creds.json, without following symlinks, before launching, and
+	// no launch is made while Login with Google is selected without a
+	// refresh token: Gemini would then run its interactive sign-in on the
+	// ACP stream.
+	LoginHome string
+	// CredentialDir, when set, is an absolute directory holding the account's
+	// stored login (for example a read-only sandbox credential mount). Each
+	// launch copies its .gemini/oauth_creds.json, google_accounts.json and
+	// settings.json into ProviderHome/.gemini first, refusing symlinks and
+	// files over maxSeedBytes, because Gemini writes refreshed tokens and
+	// session state under HOME and cannot run from a read-only home.
+	CredentialDir string
+	// EnvAllowlist names host variables the CLI needs (never values). Add
+	// GEMINI_API_KEY only for an intentionally metered API-key route (see
+	// SelectsAPIKey). The default is PATH; HOME is always set from
+	// ProviderHome.
 	EnvAllowlist []string
 	// ProbeDir is the absolute working directory for capability probes.
 	ProbeDir string
@@ -85,7 +106,7 @@ type Config struct {
 	CancelGrace       time.Duration
 	PermissionTimeout time.Duration
 	Logger            *slog.Logger
-	// ProbeTimeout bounds the live sign-in prompt used by VerifyWithPrompt.
+	// ProbeTimeout bounds the sign-in check used by VerifySignIn.
 	// It defaults to DefaultProbeTimeout and is capped at the ACP startup
 	// timeout, which also bounds the whole probe.
 	ProbeTimeout time.Duration
@@ -119,6 +140,10 @@ func New(cfg Config) (*acp.Worker, error) {
 		cfg.ProviderHome == string(filepath.Separator) || strings.ContainsRune(cfg.ProviderHome, 0) {
 		return nil, fail("provider home must be an absolute path dedicated to the configured account")
 	}
+	if cfg.CredentialDir != "" && (!filepath.IsAbs(cfg.CredentialDir) || filepath.Clean(cfg.CredentialDir) != cfg.CredentialDir ||
+		strings.ContainsRune(cfg.CredentialDir, 0) || cfg.CredentialDir == cfg.ProviderHome) {
+		return nil, fail("credential directory must be absolute and differ from the provider home")
+	}
 	if cfg.Launcher == nil {
 		if info, err := os.Stat(cfg.ProviderHome); err != nil || !info.IsDir() {
 			return nil, fail("provider home must be an existing directory dedicated to the configured account")
@@ -149,10 +174,20 @@ func New(cfg Config) (*acp.Worker, error) {
 		cache = acp.NewAuthCache(cfg.AuthCacheTTL, cfg.Now)
 	}
 	account := acp.AuthAccount(cfg.AuthScope, cfg.CredentialRef)
-	isolated := homeLauncher{next: launcher, executable: cfg.Executable, home: cfg.ProviderHome}
-	if cfg.AuthCheck == nil && cfg.VerifyWithPrompt {
+	isolated := homeLauncher{next: launcher, executable: cfg.Executable, home: cfg.ProviderHome, credDir: cfg.CredentialDir, loginHome: cfg.LoginHome}
+	if cfg.AuthCheck == nil && cfg.VerifySignIn {
+		dir := cfg.ProbeDir
+		if dir == "" {
+			dir = cfg.ProviderHome
+		}
+		loginHome := cfg.LoginHome
 		cfg.AuthCheck = func(ctx context.Context, _ workers.CredentialRef) (workers.Support, error) {
-			return verifyPrompt(ctx, isolated, probeTimeout)
+			if loginHome != "" {
+				if s, err := checkStoredLogin(loginHome, env); s != workers.Supported {
+					return s, err
+				}
+			}
+			return verifySession(ctx, isolated, dir, env, probeTimeout)
 		}
 	}
 	return acp.New(acp.Config{
@@ -203,13 +238,37 @@ func requestArgs(req workers.StartRequest) ([]string, error) {
 }
 
 // homeLauncher starts the pinned CLI with HOME set to the account's provider
-// home. It runs `/usr/bin/env HOME=<home> <cli> <args>`, which sets the child
-// environment without a shell. Any other executable is refused.
+// home. It runs `/usr/bin/env HOME=<home> NO_BROWSER=true <cli> <args>`, which
+// sets the child environment without a shell; with credDir it first runs
+// seedLogin. NO_BROWSER keeps a signed-out CLI from opening a browser on the
+// daemon host. Any other executable is refused.
 type homeLauncher struct {
 	next       workers.Launcher
 	executable string
 	home       string
+	credDir    string
+	// loginHome is the daemon-side stored login checked by launchBlocked.
+	loginHome string
 }
+
+const shellCommand = "/bin/sh"
+
+// maxSeedBytes caps each login file copied into a writable home.
+const maxSeedBytes = 64 << 10
+
+// seedLogin copies the stored login files from "$1" (the credential
+// directory's .gemini) into $HOME/.gemini as owner-only files (the source may
+// be read-only), then runs the CLI. Symlinked sources, a symlinked source
+// directory and files over maxSeedBytes are refused. Missing files are
+// skipped, so a signed-out account fails the sign-in check rather than the
+// launch. Paths are passed as arguments, never interpolated into the script.
+var seedLogin = `set -e; umask 077; src=$1; shift; dst="$HOME/.gemini"; ` +
+	`[ ! -L "$dst" ] || exit 97; mkdir -p "$dst"; ` +
+	`if [ -d "$src" ] && [ ! -L "$src" ]; then for f in oauth_creds.json google_accounts.json settings.json; do ` +
+	`if [ -f "$src/$f" ] && [ ! -L "$src/$f" ]; then rm -f "$dst/$f" "$dst/.$f.seed"; ` +
+	`head -c ` + strconv.Itoa(maxSeedBytes+1) + ` -- "$src/$f" > "$dst/.$f.seed"; ` +
+	`[ $(wc -c < "$dst/.$f.seed") -le ` + strconv.Itoa(maxSeedBytes) + ` ] || { rm -f "$dst/.$f.seed"; exit 97; }; ` +
+	`mv -f "$dst/.$f.seed" "$dst/$f"; fi; done; fi; exec "$@"`
 
 func (l homeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (workers.Process, error) {
 	if req.Executable != l.executable {
@@ -218,8 +277,18 @@ func (l homeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (wor
 			Diagnostic: "launch executable is not the pinned Gemini CLI",
 		}
 	}
+	if l.loginHome != "" && launchBlocked(l.loginHome) {
+		return nil, &workers.Error{
+			Kind: workers.ErrAuthenticationRequired, Provider: workers.ProviderGemini, Transport: Transport,
+			Diagnostic: "Gemini account is not signed in",
+		}
+	}
+	prefix := []string{"HOME=" + l.home, "NO_BROWSER=true"}
+	if l.credDir != "" {
+		prefix = append(prefix, shellCommand, "-c", seedLogin, "gemini-login", filepath.Join(l.credDir, ".gemini"))
+	}
 	req.Executable = envCommand
-	req.Args = append([]string{"HOME=" + l.home, l.executable}, req.Args...)
+	req.Args = append(append(prefix, l.executable), req.Args...)
 	return l.next.Start(ctx, req)
 }
 

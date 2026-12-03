@@ -54,6 +54,13 @@ var liveProviders = []liveProvider{
 		hosts: []string{"chatgpt.com", "*.chatgpt.com", "api.openai.com", "*.openai.com"},
 		login: liveCodexLogin,
 	},
+	{
+		name: "gemini", pkg: "@google/gemini-cli", bin: "gemini", transport: "acp", model: "flash",
+		// OAuth token refresh and user info, Code Assist (Google login),
+		// the Gemini API (API key) and the CLI's usage statistics.
+		hosts: []string{"oauth2.googleapis.com", "www.googleapis.com", "cloudcode-pa.googleapis.com", "generativelanguage.googleapis.com", "play.googleapis.com"},
+		login: liveGeminiLogin,
+	},
 }
 
 // TestLiveLabeledIssueReachesDraftPR is TestE2ELabeledIssueReachesDraftPR
@@ -461,4 +468,53 @@ func liveCodexLogin(t *testing.T, _, _, home string) {
 	if err := os.WriteFile(filepath.Join(home, "auth.json"), b, 0o600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// liveGeminiLogin copies a Google login (MUNIBOT_LIVE_GEMINI_AUTH: an
+// oauth_creds.json file or a .gemini directory holding one) into the
+// isolated home, or, without one, selects the metered API key route with
+// MUNIBOT_LIVE_GEMINI_API_KEY. Sessions refresh tokens in a sandbox copy,
+// never in the source login.
+func liveGeminiLogin(t *testing.T, _, _, home string) {
+	t.Helper()
+	dir := filepath.Join(home, ".gemini")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	settings := func(authType string) {
+		s := `{"security":{"auth":{"selectedType":"` + authType + `"}},"privacy":{"usageStatisticsEnabled":false}}` + "\n"
+		if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(s), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	src := os.Getenv("MUNIBOT_LIVE_GEMINI_AUTH")
+	if src == "" {
+		key := os.Getenv("MUNIBOT_LIVE_GEMINI_API_KEY")
+		if key == "" {
+			t.Skip("set MUNIBOT_LIVE_GEMINI_AUTH to a Google login (oauth_creds.json or its .gemini directory) or MUNIBOT_LIVE_GEMINI_API_KEY to a dedicated, metered Gemini API key")
+		}
+		// The daemon forwards GEMINI_API_KEY only to accounts whose
+		// settings select the API key route.
+		t.Setenv("GEMINI_API_KEY", key)
+		settings("gemini-api-key")
+		return
+	}
+	files := map[string]string{"oauth_creds.json": src}
+	if fi, err := os.Stat(src); err == nil && fi.IsDir() {
+		files = map[string]string{"oauth_creds.json": filepath.Join(src, "oauth_creds.json"), "google_accounts.json": filepath.Join(src, "google_accounts.json")}
+	}
+	for name, from := range files {
+		b, err := os.ReadFile(from)
+		if err != nil {
+			if name == "oauth_creds.json" {
+				t.Skipf("no Gemini login: %v", err)
+			}
+			continue
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The operator's own settings (MCP servers, hooks) are never copied.
+	settings("oauth-personal")
 }

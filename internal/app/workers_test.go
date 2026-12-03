@@ -165,6 +165,51 @@ func TestCopilotSandboxSeedsWritableHomeFromCredentialMount(t *testing.T) {
 	}
 }
 
+// Gemini also runs in the writable tmpfs home seeded from the read-only
+// mount, and GEMINI_API_KEY is forwarded only when the account's own settings
+// select the metered API key route.
+func TestGeminiSandboxSeedsWritableHomeAndOptsIntoAPIKey(t *testing.T) {
+	for _, apiKey := range []bool{false, true} {
+		home := t.TempDir()
+		if apiKey {
+			if err := os.MkdirAll(filepath.Join(home, ".gemini"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(home, ".gemini", "settings.json"), []byte(`{"security":{"auth":{"selectedType":"gemini-api-key"}}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c := config.Candidate{Provider: "gemini", Transport: "acp", Model: "flash", Account: "g"}
+		cfg := config.Workers{
+			Enabled:      []string{"gemini"},
+			Accounts:     []config.Account{{ID: "g", Provider: "gemini", Version: "0.71.1", Executable: "/bin/sh", HomeDir: home, CredentialMount: "/run/munibot/credentials/gemini"}},
+			Attestations: []config.Attestation{{Provider: "gemini", Version: "0.71.1", Account: "g", Transport: "acp", VerifiedAt: "2026-02-03", Claims: []string{"auth"}}},
+			Routes:       config.Routes{Default: config.RoleRoutes{Planner: []config.Candidate{c}}},
+		}
+		regs, _ := buildRegistrations(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if len(regs) != 1 {
+			t.Fatalf("registrations = %d", len(regs))
+		}
+		l := &recordingLauncher{}
+		w, err := regs[0].Build(l)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Capabilities(t.Context())
+		if len(l.reqs) == 0 {
+			t.Fatal("no sandbox launch")
+		}
+		r := l.reqs[0]
+		if len(r.Args) < 8 || !slices.Equal(r.Args[:3], []string{"HOME=" + sandboxHome, "NO_BROWSER=true", "/bin/sh"}) ||
+			r.Args[6] != "/run/munibot/credentials/gemini/.gemini" || r.Args[7] != filepath.Join(sandboxCLIDir, "gemini") {
+			t.Fatalf("sandbox launch = %q", r.Args)
+		}
+		if got := slices.Contains(r.EnvAllowlist, "GEMINI_API_KEY"); got != apiKey {
+			t.Fatalf("api key route %t: allowlist = %q", apiKey, r.EnvAllowlist)
+		}
+	}
+}
+
 // scriptedLauncher answers the Codex probe commands and runs every other
 // launch as a session that completes one turn.
 type scriptedLauncher struct {

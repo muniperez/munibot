@@ -5,72 +5,86 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"strings"
+	"log/slog"
+	"slices"
 	"time"
 
+	acpsdk "github.com/coder/acp-go-sdk"
+
 	"github.com/muniperez/munibot/internal/workers"
+	"github.com/muniperez/munibot/internal/workers/acp"
 )
 
-// DefaultProbeTimeout bounds the live sign-in prompt. A cold CLI start can be
-// slow, so it is longer than a warm run needs.
+// DefaultProbeTimeout bounds the sign-in check. A cold CLI start can be slow,
+// so it is longer than a warm run needs.
 const DefaultProbeTimeout = 25 * time.Second
 
-func verifyPrompt(ctx context.Context, launcher homeLauncher, timeout time.Duration) (workers.Support, error) {
+// authRequiredCode is ACP's auth_required error. Gemini CLI returns it from
+// session/new when no auth type is selected in settings.json or the selected
+// credentials fail to load (docs/providers/gemini.md).
+const authRequiredCode = -32000
+
+// maxCheckOutput bounds what the sign-in check reads from the CLI.
+const maxCheckOutput = 1 << 20
+
+// verifySession starts the CLI in ACP mode with the isolated home and runs
+// initialize and session/new, which is where Gemini loads and checks the
+// selected credentials. Success is a positive sign-in; auth_required is a
+// signed-out account; anything else (including a timeout) is inconclusive.
+// No prompt is sent, so the check has no model cost.
+func verifySession(ctx context.Context, launcher homeLauncher, dir string, env []string, timeout time.Duration) (workers.Support, error) {
 	if timeout <= 0 {
 		timeout = DefaultProbeTimeout
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	p, err := launcher.Start(ctx, workers.LaunchRequest{
-		Executable: launcher.executable, WorkingDir: launcher.home, EnvAllowlist: []string{"PATH"},
-		Args: []string{"--approval-mode", "default", "--output-format", "json", "-p",
-			"Respond with exactly MUNIBOT_AUTH_OK. Do not use any tools."},
+		Executable: launcher.executable, Args: slices.Clone(launchArgs), WorkingDir: dir, EnvAllowlist: env,
 	})
 	if err != nil {
-		return workers.Unknown, errors.New("Gemini sign-in probe could not start")
+		return workers.Unknown, errors.New("Gemini sign-in check could not start")
 	}
-	_ = p.Stdin().Close()
-	stdout, stderr := p.Stdout(), p.Stderr()
 	stderrDone := make(chan struct{})
 	go func() {
 		defer close(stderrDone)
-		_, _ = io.Copy(io.Discard, stderr)
+		_, _ = io.Copy(io.Discard, p.Stderr())
 	}()
-	stdoutDone := make(chan struct{})
-	const maxOutput = 64 << 10
-	var out []byte
-	var readErr error
-	go func() {
-		defer close(stdoutDone)
-		out, readErr = io.ReadAll(io.LimitReader(stdout, maxOutput+1))
-		_, _ = io.Copy(io.Discard, stdout)
-		<-stderrDone
-	}()
-	select {
-	case <-stdoutDone:
-	case <-ctx.Done():
+	defer func() {
+		_ = p.Stdin().Close()
 		_ = p.Kill()
-		_ = stdout.Close()
-		_ = stderr.Close()
-		<-stdoutDone
+		_ = p.Stdout().Close()
+		_ = p.Stderr().Close()
+		<-stderrDone
+		_ = p.Wait()
+	}()
+	conn := acpsdk.NewConnection(func(_ context.Context, method string, _ json.RawMessage) (any, *acpsdk.RequestError) {
+		return nil, acpsdk.NewMethodNotFound(method)
+	}, p.Stdin(), io.LimitReader(p.Stdout(), maxCheckOutput))
+	conn.SetLogger(slog.New(slog.DiscardHandler))
+	if _, err := acpsdk.SendRequest[acpsdk.InitializeResponse](conn, ctx, acpsdk.AgentMethodInitialize, acpsdk.InitializeRequest{
+		ProtocolVersion: acpsdk.ProtocolVersionNumber,
+		ClientInfo:      &acpsdk.Implementation{Name: "munibot", Version: acp.AdapterVersion},
+	}); err != nil {
+		return workers.Unknown, checkFailure(ctx, "Gemini sign-in check: ACP initialize failed")
 	}
-	waitErr := p.Wait()
+	_, err = acpsdk.SendRequest[acpsdk.NewSessionResponse](conn, ctx, acpsdk.AgentMethodSessionNew, acpsdk.NewSessionRequest{
+		Cwd: dir, McpServers: []acpsdk.McpServer{},
+	})
+	var re *acpsdk.RequestError
+	switch {
+	case err == nil:
+		return workers.Supported, nil
+	case errors.As(err, &re) && re.Code == authRequiredCode:
+		return workers.Unsupported, nil
+	}
+	return workers.Unknown, checkFailure(ctx, "Gemini sign-in check: ACP session/new failed")
+}
+
+// checkFailure never wraps agent errors: their text is untrusted and may
+// contain credential material.
+func checkFailure(ctx context.Context, diagnostic string) error {
 	if err := ctx.Err(); err != nil {
-		return workers.Unknown, err
+		return errors.Join(errors.New(diagnostic), err)
 	}
-	if readErr != nil || waitErr != nil {
-		return workers.Unknown, errors.New("Gemini sign-in probe did not exit successfully")
-	}
-	var result struct {
-		Response string          `json:"response"`
-		Error    json.RawMessage `json:"error"`
-	}
-	if len(out) > maxOutput || json.Unmarshal(out, &result) != nil {
-		return workers.Unknown, errors.New("Gemini sign-in probe returned invalid output")
-	}
-	if strings.TrimSpace(result.Response) != "MUNIBOT_AUTH_OK" ||
-		(len(result.Error) != 0 && string(result.Error) != "null") {
-		return workers.Unknown, nil
-	}
-	return workers.Supported, nil
+	return errors.New(diagnostic)
 }
