@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -54,6 +56,8 @@ type fakeHost struct {
 	enrollState                                                             string
 	enrollRecord                                                            string
 	transportFail                                                           map[string]int
+	munibotApplyExit                                                        int
+	munibotApplyErr                                                         string
 	presentedKey                                                            string
 
 	config, hostKeyGot, daemonKeyGot string
@@ -161,6 +165,9 @@ func (f *fakeHost) Run(ctx context.Context, t Target, c Command) (Result, error)
 		}
 		return code(exitUnsatisfied)
 	case "munibot.apply":
+		if f.munibotApplyExit != 0 {
+			return Result{ExitCode: f.munibotApplyExit, Stderr: f.munibotApplyErr}, nil
+		}
 		f.munibot, f.munibotVersion, f.config = true, "1.2.3", string(c.Stdin)
 	case "egress_proxy.check":
 		if f.egressProxy {
@@ -821,6 +828,153 @@ func TestConfigDirWritableByDaemon(t *testing.T) {
 			if !strings.Contains(scripts[name], want) {
 				t.Errorf("%s missing %q:\n%s", name, want, scripts[name])
 			}
+		}
+	}
+}
+
+func TestInstallerDownloadFailures(t *testing.T) {
+	const testRelease = "v1.2.3"
+	ok := newFakeHost()
+	if _, err := newHarness(t, ok).apply(testInputs()); err != nil {
+		t.Fatal(err)
+	}
+	mb := ""
+	for _, c := range ok.calls {
+		if c.cmd.Name == "munibot.apply" {
+			mb = c.cmd.Script
+		}
+	}
+	if strings.Contains(mb, "--fail") || !strings.Contains(mb, "404|410) ") || !strings.Contains(mb, "exit 4 ;;") {
+		t.Errorf("downloads do not distinguish a definitive not-found:\n%s", mb)
+	}
+	t.Run("404 blocks for the operator without retries", func(t *testing.T) {
+		f := newFakeHost()
+		f.munibotApplyExit = exitNeedsOperator
+		f.munibotApplyErr = "pinned artifact not found (HTTP 404): " + fmt.Sprintf(installScriptURL, testRelease) + " (release " + testRelease + ")"
+		hs := newHarness(t, f)
+		run, err := hs.apply(testInputs())
+		if !errors.Is(err, seed.ErrNeedsOperator) || run.State != seed.StateBlocked {
+			t.Fatalf("err = %v, state = %s", err, run.State)
+		}
+		if !strings.Contains(err.Error(), testRelease) || !strings.Contains(err.Error(), "install.sh") {
+			t.Errorf("error does not name the artifact and tag: %v", err)
+		}
+		if n := countCalls(f, "munibot.apply"); n != 1 {
+			t.Errorf("munibot.apply ran %d times, want 1", n)
+		}
+	})
+	t.Run("5xx is retried", func(t *testing.T) {
+		f := newFakeHost()
+		f.munibotApplyExit = 22
+		f.munibotApplyErr = "download failed with HTTP 503"
+		hs := newHarness(t, f)
+		run, err := hs.apply(testInputs())
+		if errors.Is(err, seed.ErrNeedsOperator) || run.State == seed.StateBlocked {
+			t.Fatalf("5xx blocked: err = %v, state = %s", err, run.State)
+		}
+		if n := countCalls(f, "munibot.apply"); n < 2 {
+			t.Errorf("munibot.apply ran %d times, want retries", n)
+		}
+	})
+}
+
+func countCalls(f *fakeHost, name string) int {
+	n := 0
+	for _, c := range f.calls {
+		if c.cmd.Name == name {
+			n++
+		}
+	}
+	return n
+}
+
+// fakeCurl installs a curl that records its arguments, prints code via -w
+// semantics and exits rc.
+func fakeCurl(t *testing.T, code string, rc int) (dir string) {
+	t.Helper()
+	dir = t.TempDir()
+	body := fmt.Sprintf("#!/bin/sh\necho \"$@\" > %q\nprintf '%s'\nexit %d\n", filepath.Join(dir, "args"), code, rc)
+	if err := os.WriteFile(filepath.Join(dir, "curl"), []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestFetchExitCodes(t *testing.T) {
+	sh := releaseShell(settings{release: "v1.2.3", checksumsSHA: strings.Repeat("a", 64)})
+	cases := []struct {
+		name string
+		code string
+		rc   int
+		want int
+	}{
+		{"ok", "200", 0, 0},
+		{"404", "404", 0, exitNeedsOperator},
+		{"410", "410", 0, exitNeedsOperator},
+		{"503", "503", 0, 70},
+		{"network", "000", 6, 70},
+		{"curl exit 4 is not operator action", "", 4, 70},
+		{"curl exit 3 is not unsatisfied", "", 3, 70},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := fakeCurl(t, c.code, c.rc)
+			cmd := exec.Command("sh", "-c", "tag=v1.2.3\n"+sh+"\nfetch https://example.test/x "+filepath.Join(dir, "out"))
+			cmd.Env = []string{"PATH=" + dir + ":/usr/bin:/bin"}
+			err := cmd.Run()
+			got := 0
+			if ee, ok := err.(*exec.ExitError); ok {
+				got = ee.ExitCode()
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if got != c.want {
+				t.Fatalf("exit %d, want %d", got, c.want)
+			}
+			args, _ := os.ReadFile(filepath.Join(dir, "args"))
+			if !strings.HasPrefix(string(args), "-q ") {
+				t.Errorf("curl is not run with -q first: %q", args)
+			}
+		})
+	}
+}
+
+func TestInstallerCurlShimRecordsNotFound(t *testing.T) {
+	ok := newFakeHost()
+	if _, err := newHarness(t, ok).apply(testInputs()); err != nil {
+		t.Fatal(err)
+	}
+	var mb string
+	for _, c := range ok.calls {
+		if c.cmd.Name == "munibot.apply" {
+			mb = c.cmd.Script
+		}
+	}
+	_, rest, _ := strings.Cut(mb, "<<'SHIM'\n")
+	shim, _, _ := strings.Cut(rest, "\nSHIM\n")
+	for _, c := range []struct {
+		code     string
+		rc       int
+		recorded bool
+	}{{"404", 22, true}, {"410", 22, true}, {"503", 22, false}} {
+		dir := fakeCurl(t, c.code, c.rc)
+		shimPath := filepath.Join(dir, "shim")
+		if err := os.WriteFile(shimPath, []byte(shim+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		notfound := filepath.Join(dir, "notfound")
+		cmd := exec.Command("sh", shimPath, "--fail", "https://example.test/x?sig=secret")
+		cmd.Env = []string{"REAL_CURL=" + filepath.Join(dir, "curl"), "SEED_NOTFOUND=" + notfound}
+		err := cmd.Run()
+		if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != c.rc {
+			t.Fatalf("%s: err = %v, want exit %d", c.code, err, c.rc)
+		}
+		got, statErr := os.ReadFile(notfound)
+		if (statErr == nil) != c.recorded {
+			t.Errorf("%s: recorded = %v, want %v", c.code, statErr == nil, c.recorded)
+		}
+		if c.recorded && string(got) != c.code+" https://example.test/x\n" {
+			t.Errorf("%s: recorded %q, want status and requested URL only", c.code, got)
 		}
 	}
 }
