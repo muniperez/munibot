@@ -54,6 +54,8 @@ type fakeHost struct {
 	enrollState                                                             string
 	enrollRecord                                                            string
 	transportFail                                                           map[string]int
+	munibotApplyExit                                                        int
+	munibotApplyErr                                                         string
 	presentedKey                                                            string
 
 	config, hostKeyGot, daemonKeyGot string
@@ -161,6 +163,9 @@ func (f *fakeHost) Run(ctx context.Context, t Target, c Command) (Result, error)
 		}
 		return code(exitUnsatisfied)
 	case "munibot.apply":
+		if f.munibotApplyExit != 0 {
+			return Result{ExitCode: f.munibotApplyExit, Stderr: f.munibotApplyErr}, nil
+		}
 		f.munibot, f.munibotVersion, f.config = true, "1.2.3", string(c.Stdin)
 	case "egress_proxy.check":
 		if f.egressProxy {
@@ -823,4 +828,60 @@ func TestConfigDirWritableByDaemon(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestInstallerDownloadFailures(t *testing.T) {
+	const testRelease = "v1.2.3"
+	ok := newFakeHost()
+	if _, err := newHarness(t, ok).apply(testInputs()); err != nil {
+		t.Fatal(err)
+	}
+	mb := ""
+	for _, c := range ok.calls {
+		if c.cmd.Name == "munibot.apply" {
+			mb = c.cmd.Script
+		}
+	}
+	if strings.Contains(mb, "--fail") || !strings.Contains(mb, "404|410) ") || !strings.Contains(mb, "exit 4 ;;") {
+		t.Errorf("downloads do not distinguish a definitive not-found:\n%s", mb)
+	}
+	t.Run("404 blocks for the operator without retries", func(t *testing.T) {
+		f := newFakeHost()
+		f.munibotApplyExit = exitNeedsOperator
+		f.munibotApplyErr = "pinned artifact not found (HTTP 404): " + fmt.Sprintf(installScriptURL, testRelease) + " (release " + testRelease + ")"
+		hs := newHarness(t, f)
+		run, err := hs.apply(testInputs())
+		if !errors.Is(err, seed.ErrNeedsOperator) || run.State != seed.StateBlocked {
+			t.Fatalf("err = %v, state = %s", err, run.State)
+		}
+		if !strings.Contains(err.Error(), testRelease) || !strings.Contains(err.Error(), "install.sh") {
+			t.Errorf("error does not name the artifact and tag: %v", err)
+		}
+		if n := countCalls(f, "munibot.apply"); n != 1 {
+			t.Errorf("munibot.apply ran %d times, want 1", n)
+		}
+	})
+	t.Run("5xx is retried", func(t *testing.T) {
+		f := newFakeHost()
+		f.munibotApplyExit = 22
+		f.munibotApplyErr = "download failed with HTTP 503"
+		hs := newHarness(t, f)
+		run, err := hs.apply(testInputs())
+		if errors.Is(err, seed.ErrNeedsOperator) || run.State == seed.StateBlocked {
+			t.Fatalf("5xx blocked: err = %v, state = %s", err, run.State)
+		}
+		if n := countCalls(f, "munibot.apply"); n < 2 {
+			t.Errorf("munibot.apply ran %d times, want retries", n)
+		}
+	})
+}
+
+func countCalls(f *fakeHost, name string) int {
+	n := 0
+	for _, c := range f.calls {
+		if c.cmd.Name == name {
+			n++
+		}
+	}
+	return n
 }

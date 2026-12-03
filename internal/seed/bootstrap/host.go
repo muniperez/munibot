@@ -130,6 +130,17 @@ func releaseShell(s settings) string {
 		`tag=` + shellQuote(s.release),
 		`archive="munibot_${tag#v}_linux_${arch}.tar.gz"`,
 		`cache=/var/cache/munibot/releases/$tag`,
+		// fetch URL OUT exits 4 (operator action) on HTTP 404/410, which a
+		// retry cannot repair; other HTTP and network failures exit non-zero
+		// so they stay transient.
+		`fetch() {`,
+		`  code=$(curl --silent --show-error --location --proto '=https' -o "$2" -w '%{http_code}' "$1") || return $?`,
+		`  case "$code" in`,
+		`    2??) return 0 ;;`,
+		`    404|410) echo "pinned artifact not found (HTTP $code): $1 (release $tag); publish it or choose another pinned release, then resume" >&2; exit 4 ;;`,
+		`    *) echo "download of $1 failed with HTTP $code" >&2; return 22 ;;`,
+		`  esac`,
+		`}`,
 		`verify_release() {`,
 		`  echo ` + shellQuote(s.checksumsSHA+"  checksums.txt") + ` | (cd "$1" && sha256sum --check --status -) || { echo "checksums.txt in $1 does not match the approved digest" >&2; return 1; }`,
 		`  line=$(awk -v name="$archive" '$2 == name { line = $0; n++ } END { if (n != 1) exit 1; print line }' "$1/checksums.txt") || { echo "checksums.txt has no single entry for $archive" >&2; return 1; }`,
@@ -193,10 +204,10 @@ func munibotStage(cfg *Config) *stage {
 					`trap 'rm -rf "$dir"; if [ -e `+configPath+`.seed-hold ]; then mv -f `+configPath+`.seed-hold `+configPath+`; fi' EXIT`,
 					releaseShell(h.s),
 					`release_url=`+shellQuote(fmt.Sprintf(releaseDownloadURL, h.s.release)),
-					`curl --fail --silent --show-error --location --proto '=https' -o "$dir/install.sh" `+shellQuote(fmt.Sprintf(installScriptURL, h.s.release)),
+					`fetch `+shellQuote(fmt.Sprintf(installScriptURL, h.s.release))+` "$dir/install.sh"`,
 					`echo `+shellQuote(h.s.installerSHA+"  install.sh")+` | (cd "$dir" && sha256sum --check --status -) || { echo "install.sh does not match the approved digest" >&2; exit 4; }`,
-					`curl --fail --silent --show-error --location --proto '=https' -o "$dir/checksums.txt" "$release_url/checksums.txt"`,
-					`curl --fail --silent --show-error --location --proto '=https' -o "$dir/$archive" "$release_url/$archive"`,
+					`fetch "$release_url/checksums.txt" "$dir/checksums.txt"`,
+					`fetch "$release_url/$archive" "$dir/$archive"`,
 					`verify_release "$dir" || exit 4`,
 					`tar -xzf "$dir/$archive" -C "$dir" munibot`,
 					// install.sh restarts the service when a config exists; hold
