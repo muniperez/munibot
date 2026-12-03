@@ -99,7 +99,7 @@ func (d *Dispatcher) execute(j *jobRun, a attempt) error {
 			EnvAllowlist: a.route.EnvAllowlist, Limits: a.route.Limits,
 			CredentialRef: a.route.Selection.CredentialRef, Policy: a.route.Selection.Policy,
 		}
-		fin = &finalizer{d: d, sandbox: sandbox, dir: a.route.WorkingDir, branch: a.run.Branch, title: a.task.Spec.Title}
+		fin = newFinalizer(d, sandbox, a.route.WorkingDir, a.run.Branch, a.task.Spec.Title)
 		req.Finalize = fin.run
 		if err := req.Validate(); err != nil {
 			return err
@@ -141,6 +141,13 @@ func (d *Dispatcher) execute(j *jobRun, a attempt) error {
 	}
 	cleanup, cancel := d.cleanupContext(ctx)
 	defer cancel()
+	if finalizeErr != nil && ctx.Err() != nil {
+		// Cancelled mid-finalize: wait at most the stop grace, within the
+		// cleanup deadline, so stopping the sandbox keeps its budget.
+		grace, cancelGrace := context.WithTimeout(cleanup, d.opts.StopGrace)
+		finalizeErr = fin.wait(grace)
+		cancelGrace()
+	}
 	if err := d.stopAttempt(cleanup, owner, sandbox, sandboxAttempted, session, events, !success); err != nil {
 		log.Warn("task stop requires reconciliation")
 		return err

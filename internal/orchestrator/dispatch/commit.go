@@ -38,15 +38,40 @@ type finalizer struct {
 	dir, branch, title string
 	once               sync.Once
 	started            atomic.Bool
+	done               chan struct{}
 	err                error
 }
 
+func newFinalizer(d *Dispatcher, s ports.Sandbox, dir, branch, title string) *finalizer {
+	return &finalizer{d: d, sandbox: s, dir: dir, branch: branch, title: title, done: make(chan struct{})}
+}
+
+// run starts finalization under ctx, once, and waits for it until ctx ends.
 func (f *finalizer) run(ctx context.Context) error {
 	f.once.Do(func() {
 		f.started.Store(true)
-		f.err = f.d.commitLeftovers(ctx, f.sandbox, f.dir, f.branch, f.title)
+		go func() {
+			defer close(f.done)
+			f.err = f.d.commitLeftovers(ctx, f.sandbox, f.dir, f.branch, f.title)
+		}()
 	})
-	return f.err
+	return f.wait(ctx)
+}
+
+// wait waits for a started finalization until it completes or ctx ends, so
+// a hung Exec cannot hold up cleanup.
+func (f *finalizer) wait(ctx context.Context) error {
+	select {
+	case <-f.done:
+		return f.err
+	default:
+	}
+	select {
+	case <-f.done:
+		return f.err
+	case <-ctx.Done():
+		return fmt.Errorf("%w: %w", errFinalize, context.Cause(ctx))
+	}
 }
 
 // inProgress reports an unfinished merge, rebase, cherry-pick, revert or am,
@@ -55,6 +80,34 @@ const inProgress = `for p in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD REBASE_HEAD
 	f=$(git rev-parse --git-path "$p") || exit 2
 	if [ -e "$f" ]; then echo "$p"; exit 3; fi
 done`
+
+// filtered prints the filter attribute of every staged change, given the
+// isolated Git options as arguments. Paths go through a file in the Git
+// directory because they may contain any byte but NUL.
+const filtered = `set -e
+f=$(git "$@" rev-parse --git-path munibot-finalize-paths)
+git "$@" diff --cached --name-only -z --no-renames >"$f"
+git "$@" check-attr -z --stdin filter <"$f" 2>/dev/null
+rm -f "$f"`
+
+// filteredPaths parses "path NUL filter NUL value NUL" records and returns
+// the paths whose filter attribute is set.
+func filteredPaths(out string) ([]string, error) {
+	fields := strings.Split(out, "\x00")
+	if fields[len(fields)-1] != "" || len(fields)%3 != 1 {
+		return nil, errors.New("malformed check-attr output")
+	}
+	var paths []string
+	for i := 0; i+2 < len(fields); i += 3 {
+		if fields[i+1] != "filter" {
+			return nil, errors.New("malformed check-attr output")
+		}
+		if v := fields[i+2]; v != "unspecified" && v != "unset" {
+			paths = append(paths, fields[i])
+		}
+	}
+	return paths, nil
+}
 
 // commitLeftovers is the safety net for a successful implementer session:
 // it commits any uncommitted worktree changes on the run branch before the
@@ -75,19 +128,24 @@ func (d *Dispatcher) commitLeftovers(ctx context.Context, s ports.Sandbox, dir, 
 	env := map[string]string{"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0"}
 	safe := []string{"git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
 		"-c", "core.untrackedCache=false", "-c", "commit.gpgSign=false"}
-	exec := func(argv ...string) (ports.ExecResult, error) {
+	execMax := func(limit int, argv ...string) (ports.ExecResult, error) {
 		if err := ctx.Err(); err != nil {
 			return ports.ExecResult{}, err
 		}
 		res, err := d.Sandboxes.Exec(ctx, s.ID, ports.ExecSpec{
-			Argv: argv, Dir: dir, Env: env, Timeout: commitExecTimeout, MaxOutputBytes: 64 << 10,
+			Argv: argv, Dir: dir, Env: env, Timeout: commitExecTimeout, MaxOutputBytes: limit,
 		})
 		if err == nil && (res.TimedOut || res.Truncated) {
 			err = errors.New("git timed out or output was truncated")
 		}
 		return res, err
 	}
+	exec := func(argv ...string) (ports.ExecResult, error) { return execMax(64<<10, argv...) }
 
+	// Filter names are read once. An agent that is still running (ACP
+	// finalizes before teardown) could add a driver afterwards; that only
+	// affects content integrity, which review covers, because this Git runs
+	// in the same sandbox where the agent already executes code.
 	res, err := exec(append(safe, "config", "--name-only", "--get-regexp", `^filter\.`)...)
 	if err != nil || (res.ExitCode != 0 && res.ExitCode != 1) {
 		return fail("list filters: exit %d: %v", res.ExitCode, err)
@@ -129,6 +187,17 @@ func (d *Dispatcher) commitLeftovers(ctx context.Context, s ports.Sandbox, dir, 
 		return nil
 	case res.ExitCode != 1:
 		return fail("check staged changes: exit %d", res.ExitCode)
+	}
+	// Disabled filters would commit raw content (for example an LFS object
+	// instead of its pointer), so filtered paths are left to the worker.
+	res, err = execMax(16<<20, append([]string{"sh", "-c", filtered, "sh"}, safe[1:]...)...)
+	if err != nil || res.ExitCode != 0 {
+		return fail("check filter attributes: exit %d: %v", res.ExitCode, err)
+	}
+	if paths, err := filteredPaths(res.Output); err != nil {
+		return fail("check filter attributes: %v", err)
+	} else if len(paths) > 0 {
+		return fail("uncommitted paths need a filter driver: %s", strings.Join(paths, ", "))
 	}
 	if res, err = git("commit", "--no-verify", "-q", "-m", leftoverMessage(title)); err != nil || res.ExitCode != 0 {
 		return fail("commit: exit %d: %v", res.ExitCode, err)

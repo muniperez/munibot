@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/muniperez/munibot/internal/domain"
 	"github.com/muniperez/munibot/internal/ports"
@@ -89,8 +90,8 @@ func (b *gitBox) exec(_ string, spec ports.ExecSpec) (ports.ExecResult, error) {
 	return ports.ExecResult{Output: string(out)}, err
 }
 
-// plant configures a repository fsmonitor and clean filter that would touch
-// marker files if Git ran them.
+// plant configures a repository fsmonitor and a clean filter for *.bin that
+// would touch marker files if Git ran them.
 func (b *gitBox) plant(markers string) {
 	b.t.Helper()
 	hook := filepath.Join(markers, "fsmonitor.sh")
@@ -100,7 +101,7 @@ func (b *gitBox) plant(markers string) {
 	b.git("config", "core.fsmonitor", hook)
 	b.git("config", "filter.evil.clean", "touch '"+markers+"/filter'; cat")
 	b.git("config", "filter.evil.required", "true")
-	if err := os.WriteFile(filepath.Join(b.dir, ".git", "info", "attributes"), []byte("* filter=evil\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(b.dir, ".git", "info", "attributes"), []byte("*.bin filter=evil\n"), 0o644); err != nil {
 		b.t.Fatal(err)
 	}
 }
@@ -144,6 +145,16 @@ func TestDispatchFinalizesImplementerWorktree(t *testing.T) {
 		"unfinished merge": {failed: true, prepare: func(b *gitBox, _ workers.StartRequest) error {
 			b.write("hello.txt", "hello")
 			return os.WriteFile(filepath.Join(b.dir, ".git", "MERGE_HEAD"), []byte(b.initial+"\n"), 0o644)
+		}},
+		"filtered path": {failed: true, prepare: func(b *gitBox, _ workers.StartRequest) error {
+			b.write("hello.txt", "hello")
+			b.write("data.bin", "raw")
+			return nil
+		}},
+		"lfs path": {failed: true, prepare: func(b *gitBox, _ workers.StartRequest) error {
+			b.write(".gitattributes", "*.psd filter=lfs diff=lfs merge=lfs -text\n")
+			b.write("art.psd", "raw")
+			return nil
 		}},
 		"sandbox gone": {failed: true, prepare: func(b *gitBox, _ workers.StartRequest) error {
 			b.write("hello.txt", "hello")
@@ -217,12 +228,43 @@ func TestDispatchFinalizesImplementerWorktree(t *testing.T) {
 			}
 			// The planted config is live: plain Git runs it.
 			if b.dead.Store(false); !tc.failed {
-				b.write("again.txt", "x")
+				b.write("again.bin", "x")
 				b.plainGit("add", "-A")
 				if entries, _ := os.ReadDir(markers); len(entries) != 3 {
 					t.Fatalf("planted config did not run under plain git: %v", entries)
 				}
 			}
 		})
+	}
+}
+
+func TestCancelDoesNotWaitOnHungFinalize(t *testing.T) {
+	f := setup(t, spec("a", "src/"))
+	f.d.opts.StopGrace = 50 * time.Millisecond
+	hung, release := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	f.f.exec = func(string, ports.ExecSpec) (ports.ExecResult, error) {
+		close(hung)
+		<-release
+		return ports.ExecResult{}, nil
+	}
+	// An ACP-style adapter finalizes from its own goroutine; the Exec hangs
+	// and ignores its context.
+	f.f.start = func(ctx context.Context, _ workers.Worker, req workers.StartRequest) (workers.Session, error) {
+		go func() { _ = req.Finalize(ctx) }()
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	out := f.async()
+	recv(t, f, hung)
+	j, err := f.store.GetJob(f.ctx, f.job.WorkspaceID, f.job.ID)
+	must(t, err)
+	version := j.Version
+	event, _ := j.RequestCancel(domain.CancellationIntent{RequestedAt: f.clock.Now(), ActorUserID: j.OwnerID})
+	must(t, f.store.UpdateJob(f.ctx, j, version, domain.Fence{}, event))
+	p := recv(t, f, out)
+	must(t, p.err)
+	if p.result[0].State != domain.JobCancelled || f.task(t, "a").State != domain.TaskCancelled {
+		t.Fatalf("cancellation result %+v", p)
 	}
 }
