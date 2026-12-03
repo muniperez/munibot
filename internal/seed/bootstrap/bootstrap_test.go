@@ -855,6 +855,31 @@ func TestConfigDirWritableByDaemon(t *testing.T) {
 	}
 }
 
+func TestPostgresSocketOnlyScripts(t *testing.T) {
+	f := newFakeHost()
+	if _, err := newHarness(t, f).apply(testInputs()); err != nil {
+		t.Fatal(err)
+	}
+	scripts := map[string]string{}
+	for _, c := range f.calls {
+		scripts[c.cmd.Name] = c.cmd.Script
+	}
+	for name, wants := range map[string][]string{
+		"postgres.apply": {"ALTER SYSTEM SET listen_addresses = ''", "systemctl restart postgresql", "pg_isready -q -h /var/run/postgresql", `test "$ready" = 1`, "host=/var/run/postgresql"},
+		"postgres.check": {"SHOW listen_addresses", `ss -Hltn "sport = :$port"`},
+	} {
+		for _, want := range wants {
+			if !strings.Contains(scripts[name], want) {
+				t.Errorf("%s missing %q:\n%s", name, want, scripts[name])
+			}
+		}
+	}
+	chk := scripts["postgres.check"]
+	if strings.Index(chk, "SHOW listen_addresses") > strings.Index(chk, "SHOW server_version") {
+		t.Errorf("server_version must stay the last output line:\n%s", chk)
+	}
+}
+
 func TestInstallerDownloadFailures(t *testing.T) {
 	const testRelease = "v1.2.3"
 	ok := newFakeHost()
