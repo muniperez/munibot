@@ -131,14 +131,15 @@ func releaseShell(s settings) string {
 		`archive="munibot_${tag#v}_linux_${arch}.tar.gz"`,
 		`cache=/var/cache/munibot/releases/$tag`,
 		// fetch URL OUT exits 4 (operator action) on HTTP 404/410, which a
-		// retry cannot repair; other HTTP and network failures exit non-zero
-		// so they stay transient.
+		// retry cannot repair. Every other failure exits 70, so curl's own
+		// exit codes (4 is "feature not supported") never reach the reserved
+		// operator or unsatisfied codes. -q ignores host curlrc files.
 		`fetch() {`,
-		`  code=$(curl --silent --show-error --location --proto '=https' -o "$2" -w '%{http_code}' "$1") || return $?`,
+		`  code=$(curl -q --silent --show-error --location --proto '=https' -o "$2" -w '%{http_code}' "$1") || { echo "download of $1 failed (curl exit $?)" >&2; return 70; }`,
 		`  case "$code" in`,
 		`    2??) return 0 ;;`,
-		`    404|410) echo "pinned artifact not found (HTTP $code): $1 (release $tag); publish it or choose another pinned release, then resume" >&2; exit 4 ;;`,
-		`    *) echo "download of $1 failed with HTTP $code" >&2; return 22 ;;`,
+		`    404|410) echo "pinned artifact not found (HTTP $code): $1 (release $tag); restore or publish the same artifact and resume, or create a new plan for a different pin" >&2; exit 4 ;;`,
+		`    *) echo "download of $1 failed with HTTP $code" >&2; return 70 ;;`,
 		`  esac`,
 		`}`,
 		`verify_release() {`,
@@ -214,7 +215,27 @@ func munibotStage(cfg *Config) *stage {
 					// it aside so nothing from the release runs before the
 					// post-install check.
 					`if [ -e `+configPath+` ]; then mv -f `+configPath+` `+configPath+`.seed-hold; fi`,
-					`sh "$dir/install.sh" "$tag"`,
+					// The installer downloads the assets again; its curl is a
+					// shim that records a definitive not-found, which maps to
+					// operator action like fetch does.
+					`real_curl=$(command -v curl)`,
+					`install -d -m 0700 "$dir/bin"`,
+					`cat > "$dir/bin/curl" <<'SHIM'`,
+					`#!/bin/sh`,
+					`out=$("$REAL_CURL" -q "$@" -w '%{http_code} %{url_effective}') && exit 0`,
+					`rc=$?`,
+					`case "$out" in 404\ *|410\ *) printf '%s\n' "$out" > "$SEED_NOTFOUND" ;; esac`,
+					`exit $rc`,
+					`SHIM`,
+					`chmod 0700 "$dir/bin/curl"`,
+					`PATH="$dir/bin:$PATH" REAL_CURL="$real_curl" SEED_NOTFOUND="$dir/notfound" sh "$dir/install.sh" "$tag" || {`,
+					`  rc=$?`,
+					`  if [ -s "$dir/notfound" ]; then`,
+					`    echo "pinned artifact not found (HTTP $(cat "$dir/notfound")) (release $tag); restore or publish the same artifact and resume, or create a new plan for a different pin" >&2`,
+					`    exit 4`,
+					`  fi`,
+					`  exit $rc`,
+					`}`,
 					`if ! verify_release "$cache" || ! cmp -s "$dir/munibot" /usr/local/bin/munibot; then`,
 					`  systemctl disable --now munibot.service >/dev/null 2>&1 || true`,
 					`  rm -f /usr/local/bin/munibot`,

@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -884,4 +886,91 @@ func countCalls(f *fakeHost, name string) int {
 		}
 	}
 	return n
+}
+
+// fakeCurl installs a curl that records its arguments, prints code via -w
+// semantics and exits rc.
+func fakeCurl(t *testing.T, code string, rc int) (dir string) {
+	t.Helper()
+	dir = t.TempDir()
+	body := fmt.Sprintf("#!/bin/sh\necho \"$@\" > %q\nprintf '%s'\nexit %d\n", filepath.Join(dir, "args"), code, rc)
+	if err := os.WriteFile(filepath.Join(dir, "curl"), []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestFetchExitCodes(t *testing.T) {
+	sh := releaseShell(settings{release: "v1.2.3", checksumsSHA: strings.Repeat("a", 64)})
+	cases := []struct {
+		name string
+		code string
+		rc   int
+		want int
+	}{
+		{"ok", "200", 0, 0},
+		{"404", "404", 0, exitNeedsOperator},
+		{"410", "410", 0, exitNeedsOperator},
+		{"503", "503", 0, 70},
+		{"network", "000", 6, 70},
+		{"curl exit 4 is not operator action", "", 4, 70},
+		{"curl exit 3 is not unsatisfied", "", 3, 70},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := fakeCurl(t, c.code, c.rc)
+			cmd := exec.Command("sh", "-c", "tag=v1.2.3\n"+sh+"\nfetch https://example.test/x "+filepath.Join(dir, "out"))
+			cmd.Env = []string{"PATH=" + dir + ":/usr/bin:/bin"}
+			err := cmd.Run()
+			got := 0
+			if ee, ok := err.(*exec.ExitError); ok {
+				got = ee.ExitCode()
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if got != c.want {
+				t.Fatalf("exit %d, want %d", got, c.want)
+			}
+			args, _ := os.ReadFile(filepath.Join(dir, "args"))
+			if !strings.HasPrefix(string(args), "-q ") {
+				t.Errorf("curl is not run with -q first: %q", args)
+			}
+		})
+	}
+}
+
+func TestInstallerCurlShimRecordsNotFound(t *testing.T) {
+	ok := newFakeHost()
+	if _, err := newHarness(t, ok).apply(testInputs()); err != nil {
+		t.Fatal(err)
+	}
+	var mb string
+	for _, c := range ok.calls {
+		if c.cmd.Name == "munibot.apply" {
+			mb = c.cmd.Script
+		}
+	}
+	_, rest, _ := strings.Cut(mb, "<<'SHIM'\n")
+	shim, _, _ := strings.Cut(rest, "\nSHIM\n")
+	for _, c := range []struct {
+		code     string
+		rc       int
+		recorded bool
+	}{{"404", 22, true}, {"410", 22, true}, {"503", 22, false}} {
+		dir := fakeCurl(t, c.code+" https://example.test/x", c.rc)
+		shimPath := filepath.Join(dir, "shim")
+		if err := os.WriteFile(shimPath, []byte(shim+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		notfound := filepath.Join(dir, "notfound")
+		cmd := exec.Command("sh", shimPath, "--fail", "https://example.test/x")
+		cmd.Env = []string{"REAL_CURL=" + filepath.Join(dir, "curl"), "SEED_NOTFOUND=" + notfound}
+		err := cmd.Run()
+		if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != c.rc {
+			t.Fatalf("%s: err = %v, want exit %d", c.code, err, c.rc)
+		}
+		if _, statErr := os.Stat(notfound); (statErr == nil) != c.recorded {
+			t.Errorf("%s: recorded = %v, want %v", c.code, statErr == nil, c.recorded)
+		}
+	}
 }
