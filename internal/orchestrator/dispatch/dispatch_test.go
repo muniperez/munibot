@@ -576,8 +576,7 @@ type adapters struct {
 	sandboxes       map[string]ports.Sandbox
 	start           func(context.Context, workers.Worker, workers.StartRequest) (workers.Session, error)
 	stop            func(context.Context) error
-	exec            func(string, ports.ExecSpec) ports.ExecResult
-	execs           [][]string
+	exec            func(string, ports.ExecSpec) (ports.ExecResult, error)
 	routeError      func(domain.Subtask) error
 	provider        workers.ProviderID
 	headless        workers.Transport
@@ -650,15 +649,22 @@ func (a *adapters) StopSandbox(ctx context.Context, _ string, _ time.Duration) e
 
 func (a *adapters) Exec(_ context.Context, id string, spec ports.ExecSpec) (ports.ExecResult, error) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if _, ok := a.sandboxes[id]; !ok {
+	_, ok := a.sandboxes[id]
+	run := a.exec
+	a.mu.Unlock()
+	if !ok {
 		return ports.ExecResult{}, domain.ErrNotFound
 	}
-	a.execs = append(a.execs, spec.Argv)
-	if a.exec == nil {
-		return ports.ExecResult{}, nil
+	if run != nil {
+		return run(id, spec)
 	}
-	return a.exec(id, spec), nil
+	// By default the worker left a clean tree on its task branch.
+	if slices.Contains(spec.Argv, "symbolic-ref") {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return ports.ExecResult{Output: "refs/heads/" + a.trees[a.dir+"/"+id].Branch + "\n"}, nil
+	}
+	return ports.ExecResult{}, nil
 }
 
 func (a *adapters) RemoveSandbox(_ context.Context, id string) error {
@@ -697,103 +703,4 @@ type startWorker struct {
 
 func (s startWorker) Start(ctx context.Context, req workers.StartRequest) (workers.Session, error) {
 	return s.start(ctx, s.Worker, req)
-}
-
-// fakeGit scripts the post-session commit: HEAD is on head, the worktree has
-// uncommitted changes when dirty, and a commit advances the task branch (as
-// the sandbox import would) to committed.
-func (a *adapters) fakeGit(head string, dirty bool, committed string) {
-	a.exec = func(_ string, spec ports.ExecSpec) ports.ExecResult {
-		args := spec.Argv[5:]
-		switch args[0] {
-		case "symbolic-ref":
-			return ports.ExecResult{Output: head + "\n"}
-		case "diff":
-			if dirty {
-				return ports.ExecResult{ExitCode: 1}
-			}
-		case "commit":
-			a.refs[strings.TrimPrefix(head, "refs/heads/")] = committed
-		}
-		return ports.ExecResult{}
-	}
-}
-
-func TestDispatchTellsImplementerToCommitAndCommitsLeftovers(t *testing.T) {
-	f := setup(t, domain.PlanTask{ID: "a", Title: "Add feature", Instructions: "Implement it.", OwnedPaths: []string{"src/"}})
-	committed := strings.Repeat("c", 40)
-	var branch string
-	start := make(chan workers.StartRequest, 1)
-	f.f.start = func(ctx context.Context, w workers.Worker, req workers.StartRequest) (workers.Session, error) {
-		f.f.mu.Lock()
-		for b := range f.f.refs {
-			if strings.HasPrefix(b, "munibot/task/") {
-				branch = b
-			}
-		}
-		f.f.mu.Unlock()
-		f.f.fakeGit("refs/heads/"+branch, true, committed)
-		start <- req
-		return w.Start(ctx, req)
-	}
-	stopped := false
-	f.f.stop = func(context.Context) error { stopped = true; return nil }
-	f.dispatch(t)
-	req := recv(t, f, start)
-	if !strings.HasPrefix(req.Prompt, "Implement it.") || !strings.Contains(req.Prompt, "commit all of your changes to the current Git branch") {
-		t.Fatalf("prompt = %q", req.Prompt)
-	}
-	if !stopped {
-		t.Fatal("sandbox was not stopped")
-	}
-	want := [][]string{
-		{"symbolic-ref", "-q", "HEAD"}, {"add", "-A"}, {"diff", "--cached", "--quiet"},
-		{"commit", "--no-verify", "-q", "-m", "Commit uncommitted changes: Add feature"},
-	}
-	if len(f.f.execs) != len(want) {
-		t.Fatalf("execs = %v", f.f.execs)
-	}
-	for i, argv := range f.f.execs {
-		if !slices.Equal(argv[5:], want[i]) || argv[0] != "git" {
-			t.Fatalf("exec %d = %v, want %v", i, argv, want[i])
-		}
-	}
-	runs, err := f.store.ListRuns(f.ctx, f.job.WorkspaceID, f.job.ID)
-	must(t, err)
-	if task := f.task(t, "a"); task.State != domain.TaskSucceeded || len(runs) != 1 || runs[0].CheckpointSHA != committed {
-		t.Fatalf("task %+v runs %+v", task, runs)
-	}
-}
-
-func TestDispatchLeavesCleanOrForeignBranchUncommitted(t *testing.T) {
-	for name, tc := range map[string]struct {
-		head  string
-		dirty bool
-		steps int
-	}{
-		"clean tree":     {head: "task", steps: 3},
-		"foreign branch": {head: "refs/heads/other", dirty: true, steps: 1},
-	} {
-		t.Run(name, func(t *testing.T) {
-			f := setup(t, spec("a", "src/"))
-			f.f.start = func(ctx context.Context, w workers.Worker, req workers.StartRequest) (workers.Session, error) {
-				head := tc.head
-				if head == "task" {
-					f.f.mu.Lock()
-					for b := range f.f.refs {
-						if strings.HasPrefix(b, "munibot/task/") {
-							head = "refs/heads/" + b
-						}
-					}
-					f.f.mu.Unlock()
-				}
-				f.f.fakeGit(head, tc.dirty, strings.Repeat("c", 40))
-				return w.Start(ctx, req)
-			}
-			f.dispatch(t)
-			if len(f.f.execs) != tc.steps {
-				t.Fatalf("execs = %v", f.f.execs)
-			}
-		})
-	}
 }

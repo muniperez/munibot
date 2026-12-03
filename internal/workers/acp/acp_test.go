@@ -696,3 +696,41 @@ func TestAuthErrorsInvalidateAuthCache(t *testing.T) {
 		t.Fatal("typed authentication error left the cache warm")
 	}
 }
+
+func TestFinalizeRunsBeforeTeardownOnlyAfterSuccess(t *testing.T) {
+	for name, tc := range map[string]struct {
+		stop     acpsdk.StopReason
+		finalize error
+		called   bool
+		outcome  workers.Outcome
+	}{
+		"success":          {stop: acpsdk.StopReasonEndTurn, called: true, outcome: workers.OutcomeSuccess},
+		"finalize failure": {stop: acpsdk.StopReasonEndTurn, finalize: errors.New("dirty"), called: true, outcome: workers.OutcomeFailed},
+		"refusal":          {stop: acpsdk.StopReasonRefusal, outcome: workers.OutcomeFailed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			peer := acptest.New(acptest.Options{Turn: func(*acptest.Turn) (acpsdk.PromptResponse, error) {
+				return acpsdk.PromptResponse{StopReason: tc.stop}, nil
+			}})
+			w := newWorker(t, peer, nil)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			req := request(t)
+			var called, live atomic.Bool
+			req.Finalize = func(context.Context) error {
+				called.Store(true)
+				live.Store(peer.Live() > 0)
+				return tc.finalize
+			}
+			s, err := w.Start(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = s.Close() }()
+			r := terminal(t, drainAll(t, ctx, s))
+			if called.Load() != tc.called || (tc.called && !live.Load()) || r.Outcome != tc.outcome {
+				t.Fatalf("called=%v live=%v result=%+v", called.Load(), live.Load(), r)
+			}
+		})
+	}
+}

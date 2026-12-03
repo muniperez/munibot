@@ -121,6 +121,12 @@ func (s *session) run(text string) {
 	if unresolved {
 		s.stop(workers.ErrSessionFailed, "turn ended with an unresolved permission request")
 	}
+	// Finalize while the agent process, and so its sandbox, is still alive.
+	if s.req.Finalize != nil && s.result(resp, turnErr).Outcome == workers.OutcomeSuccess {
+		if err := s.req.Finalize(s.parent); err != nil {
+			s.fail(workers.ErrSessionFailed, "finalizing the session's work failed")
+		}
+	}
 	s.conn.shutdown(s.w.cfg.CancelGrace)
 	result := s.result(resp, turnErr)
 	if s.conn.uncertain.Load() {

@@ -29,6 +29,7 @@ func (d *Dispatcher) execute(j *jobRun, a attempt) error {
 	var session workers.Session
 	var events <-chan workers.Event
 	var sandboxAttempted bool
+	var fin *finalizer
 	log := d.Logger.With("job", a.job.ID.String(), "task", a.task.ID.String(), "run", a.run.ID.String(), "attempt", a.run.Attempt)
 	log.Info("task attempt claimed", "provider", a.run.Selected.Provider, "transport", a.run.Selected.Transport)
 	startErr := func() error {
@@ -98,6 +99,8 @@ func (d *Dispatcher) execute(j *jobRun, a attempt) error {
 			EnvAllowlist: a.route.EnvAllowlist, Limits: a.route.Limits,
 			CredentialRef: a.route.Selection.CredentialRef, Policy: a.route.Selection.Policy,
 		}
+		fin = &finalizer{d: d, sandbox: sandbox, dir: a.route.WorkingDir, branch: a.run.Branch, title: a.task.Spec.Title}
+		req.Finalize = fin.run
 		if err := req.Validate(); err != nil {
 			return err
 		}
@@ -130,8 +133,11 @@ func (d *Dispatcher) execute(j *jobRun, a attempt) error {
 			startErr = fmt.Errorf("persist startup quota: %w", err)
 		}
 	}
-	if success {
-		d.commitLeftovers(ctx, sandbox, a.route.WorkingDir, a.run.Branch, a.task.Spec.Title)
+	// Adapters whose teardown stops the sandbox finalize through the hook;
+	// otherwise the sandbox is still running here.
+	var finalizeErr error
+	if fin != nil && (success || fin.started.Load()) {
+		finalizeErr = fin.run(ctx)
 	}
 	cleanup, cancel := d.cleanupContext(ctx)
 	defer cancel()
@@ -150,6 +156,9 @@ func (d *Dispatcher) execute(j *jobRun, a attempt) error {
 	if errors.Is(startErr, errStop) || errors.Is(context.Cause(ctx), errStop) {
 		log.Info("task stopped locally", "provider_stop_verified", false)
 		return d.finish(j.ctx, j, &a, disposition{domain.RunCancelled, domain.TaskCancelled, "dispatch_stopped"}, "")
+	}
+	if finalizeErr != nil && !errors.Is(startErr, errDurability) {
+		return d.finish(j.ctx, j, &a, disposition{domain.RunFailed, domain.TaskFailed, "task_finalize_failed"}, "")
 	}
 	if startErr != nil {
 		if errors.Is(startErr, errDurability) {

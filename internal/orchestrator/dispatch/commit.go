@@ -2,7 +2,11 @@ package dispatch
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/muniperez/munibot/internal/ports"
@@ -21,48 +25,132 @@ func implementerPrompt(instructions string) string {
 
 const commitExecTimeout = time.Minute
 
-// commitLeftovers is a safety net run after a successful implementer session
-// and before the sandbox stops (which imports its branch commits): it commits
-// any uncommitted worktree changes on the run branch. It runs Git inside the
-// sandbox, so the untrusted repository config and hooks can do nothing the
-// worker could not already do there. Failures are logged and leave the
-// branch as the worker left it.
-func (d *Dispatcher) commitLeftovers(ctx context.Context, s ports.Sandbox, dir, branch, title string) {
-	if s.ID == "" || ctx.Err() != nil {
-		return
+// errFinalize marks a worktree that could not be finalized: the attempt
+// fails instead of recording a head that may be missing the worker's edits.
+var errFinalize = errors.New("finalize task worktree")
+
+// finalizer commits a successful session's leftover changes exactly once,
+// either through the adapter's StartRequest.Finalize hook (before teardown
+// may stop the sandbox) or by dispatch after the session.
+type finalizer struct {
+	d                  *Dispatcher
+	sandbox            ports.Sandbox
+	dir, branch, title string
+	once               sync.Once
+	started            atomic.Bool
+	err                error
+}
+
+func (f *finalizer) run(ctx context.Context) error {
+	f.once.Do(func() {
+		f.started.Store(true)
+		f.err = f.d.commitLeftovers(ctx, f.sandbox, f.dir, f.branch, f.title)
+	})
+	return f.err
+}
+
+// inProgress reports an unfinished merge, rebase, cherry-pick, revert or am,
+// whose state must not be committed as the task result.
+const inProgress = `for p in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD REBASE_HEAD rebase-merge rebase-apply sequencer; do
+	f=$(git rev-parse --git-path "$p") || exit 2
+	if [ -e "$f" ]; then echo "$p"; exit 3; fi
+done`
+
+// commitLeftovers is the safety net for a successful implementer session:
+// it commits any uncommitted worktree changes on the run branch before the
+// sandbox stops and its commits are imported. Git runs inside the sandbox
+// with daemon-controlled config: hooks, fsmonitor, signing, system and
+// global config, and the repository's clean/smudge filters are disabled, so
+// planted repository config cannot run commands. Any error means the
+// branch may not hold the worker's edits.
+func (d *Dispatcher) commitLeftovers(ctx context.Context, s ports.Sandbox, dir, branch, title string) error {
+	fail := func(format string, args ...any) error {
+		err := fmt.Errorf("%w: "+format, append([]any{errFinalize}, args...)...)
+		d.Logger.Warn("post-session commit failed", "sandbox", s.ID, "branch", branch, "error", err)
+		return err
 	}
-	log := d.Logger.With("sandbox", s.ID, "branch", branch)
-	git := func(args ...string) (ports.ExecResult, bool) {
-		argv := append([]string{"git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false"}, args...)
-		res, err := d.Sandboxes.Exec(ctx, s.ID, ports.ExecSpec{
-			Argv: argv, Dir: dir, Timeout: commitExecTimeout, MaxOutputBytes: 4096,
-		})
-		if err != nil || res.TimedOut {
-			log.Warn("post-session commit check failed", "step", args[0], "error", err, "timed_out", res.TimedOut)
-			return res, false
+	if s.ID == "" {
+		return fail("no sandbox")
+	}
+	env := map[string]string{"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0"}
+	safe := []string{"git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+		"-c", "core.untrackedCache=false", "-c", "commit.gpgSign=false"}
+	exec := func(argv ...string) (ports.ExecResult, error) {
+		if err := ctx.Err(); err != nil {
+			return ports.ExecResult{}, err
 		}
-		return res, true
+		res, err := d.Sandboxes.Exec(ctx, s.ID, ports.ExecSpec{
+			Argv: argv, Dir: dir, Env: env, Timeout: commitExecTimeout, MaxOutputBytes: 64 << 10,
+		})
+		if err == nil && (res.TimedOut || res.Truncated) {
+			err = errors.New("git timed out or output was truncated")
+		}
+		return res, err
 	}
-	res, ok := git("symbolic-ref", "-q", "HEAD")
-	if !ok {
-		return
+
+	res, err := exec(append(safe, "config", "--name-only", "--get-regexp", `^filter\.`)...)
+	if err != nil || (res.ExitCode != 0 && res.ExitCode != 1) {
+		return fail("list filters: exit %d: %v", res.ExitCode, err)
 	}
-	if res.ExitCode != 0 || strings.TrimSpace(res.Output) != "refs/heads/"+branch {
-		log.Warn("post-session commit skipped: run branch is not checked out")
-		return
+	for _, name := range filterNames(res.Output) {
+		if strings.ContainsRune(name, '=') {
+			return fail("filter driver %q cannot be overridden", name)
+		}
+		safe = append(safe, "-c", "filter."+name+".clean=", "-c", "filter."+name+".smudge=",
+			"-c", "filter."+name+".process=", "-c", "filter."+name+".required=false")
 	}
-	if res, ok = git("add", "-A"); !ok || res.ExitCode != 0 {
-		log.Warn("post-session commit skipped: staging failed", "exit_code", res.ExitCode)
-		return
+	git := func(args ...string) (ports.ExecResult, error) { return exec(append(safe, args...)...) }
+
+	switch res, err = git("symbolic-ref", "-q", "HEAD"); {
+	case err != nil:
+		return fail("resolve HEAD: %v", err)
+	case res.ExitCode == 1:
+		return fail("HEAD is detached; an operation may be in progress")
+	case res.ExitCode != 0:
+		return fail("resolve HEAD: exit %d", res.ExitCode)
+	case strings.TrimSpace(res.Output) != "refs/heads/"+branch:
+		return fail("worktree is not on the run branch")
 	}
-	if res, ok = git("diff", "--cached", "--quiet"); !ok || res.ExitCode != 1 {
-		return // Exit 0: nothing left uncommitted.
+	switch res, err = exec("sh", "-c", inProgress); {
+	case err != nil:
+		return fail("check for unfinished operations: %v", err)
+	case res.ExitCode == 3:
+		return fail("unfinished %s in the worktree", strings.TrimSpace(res.Output))
+	case res.ExitCode != 0:
+		return fail("check for unfinished operations: exit %d", res.ExitCode)
 	}
-	if res, ok = git("commit", "--no-verify", "-q", "-m", leftoverMessage(title)); !ok || res.ExitCode != 0 {
-		log.Warn("post-session commit failed", "exit_code", res.ExitCode)
-		return
+	if res, err = git("add", "-A"); err != nil || res.ExitCode != 0 {
+		return fail("stage changes: exit %d: %v", res.ExitCode, err)
 	}
-	log.Info("committed changes the worker left uncommitted")
+	switch res, err = git("diff", "--cached", "--quiet", "--no-ext-diff", "--no-textconv"); {
+	case err != nil:
+		return fail("check staged changes: %v", err)
+	case res.ExitCode == 0:
+		return nil
+	case res.ExitCode != 1:
+		return fail("check staged changes: exit %d", res.ExitCode)
+	}
+	if res, err = git("commit", "--no-verify", "-q", "-m", leftoverMessage(title)); err != nil || res.ExitCode != 0 {
+		return fail("commit: exit %d: %v", res.ExitCode, err)
+	}
+	d.Logger.Info("committed changes the worker left uncommitted", "sandbox", s.ID, "branch", branch)
+	return nil
+}
+
+// filterNames extracts driver names from "filter.<name>.<key>" config keys.
+func filterNames(out string) []string {
+	var names []string
+	seen := map[string]bool{}
+	for line := range strings.Lines(out) {
+		key, ok := strings.CutPrefix(strings.TrimSpace(line), "filter.")
+		i := strings.LastIndexByte(key, '.')
+		if !ok || i <= 0 || seen[key[:i]] {
+			continue
+		}
+		seen[key[:i]] = true
+		names = append(names, key[:i])
+	}
+	return names
 }
 
 func leftoverMessage(title string) string {
