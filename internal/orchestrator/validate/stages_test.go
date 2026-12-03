@@ -382,7 +382,6 @@ func TestValidationCorrectionBudgetAndInfrastructure(t *testing.T) {
 }
 
 func TestEmptyCorrectiveTaskIntegratesAsNoOpAndRevalidates(t *testing.T) {
-	fixSHA := strings.Repeat("c", 40)
 	for _, tc := range []struct {
 		name       string
 		laterPass  bool
@@ -394,10 +393,12 @@ func TestEmptyCorrectiveTaskIntegratesAsNoOpAndRevalidates(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t, domain.PolicyNone)
+			f.git.ranges = map[[2]string][]Change{{baseSHA, taskSHA}: f.git.changes}
+			f.git.diffs = map[[2]string]string{{baseSHA, taskSHA}: "base-to-task patch"}
 			reviews := 0
 			f.Review = reviewFunc(func(_ context.Context, in ReviewInput) (ReviewOutput, error) {
-				if in.Job.HeadSHA != taskSHA {
-					t.Fatalf("re-review did not pin the unchanged candidate: %+v", in.Job)
+				if in.Job.HeadSHA != taskSHA || in.Diff != "base-to-task patch" {
+					t.Fatalf("re-review did not pin the original base-to-head candidate: %+v %q", in.Job, in.Diff)
 				}
 				reviews++
 				if tc.laterPass && reviews > 1 {
@@ -407,8 +408,7 @@ func TestEmptyCorrectiveTaskIntegratesAsNoOpAndRevalidates(t *testing.T) {
 			})
 			f.integrate(t)
 			j := f.validate(t)
-			// Corrective results are empty: their history and net diff have no changes.
-			f.git.history, f.git.firstChanges = []string{fixSHA}, nil
+			// A clean corrective worker leaves its result at its parent commit.
 			for j.State == domain.JobRunning {
 				tasks, err := f.db.Subtasks().ListSubtasks(t.Context(), j.WorkspaceID, j.ID)
 				must(t, err)
@@ -421,9 +421,9 @@ func TestEmptyCorrectiveTaskIntegratesAsNoOpAndRevalidates(t *testing.T) {
 				task := tasks[i]
 				prior := task.Version
 				task.Version++
-				task.State, task.ParentSHA, task.ResultSHA, task.Route = domain.TaskSucceeded, taskSHA, fixSHA, f.task.Route
+				task.State, task.ParentSHA, task.ResultSHA, task.Route = domain.TaskSucceeded, taskSHA, taskSHA, f.task.Route
 				must(t, f.db.Subtasks().UpdateSubtask(t.Context(), task, prior, f.fence))
-				f.git.refs[TaskBranch(j.ID, task.ID.String())] = fixSHA
+				f.git.refs[TaskBranch(j.ID, task.ID.String())] = taskSHA
 				writes, merges := f.git.refWrites, f.git.merges
 				j, err = f.Integrate(t.Context(), f.fence, task.ID)
 				must(t, err)
@@ -477,6 +477,9 @@ type fakeGit struct {
 	changes, firstChanges []Change
 	loseRef               bool
 	refWrites, merges     int
+	// When set, ranges and diffs are keyed by (from, to); missing ranges are empty.
+	ranges map[[2]string][]Change
+	diffs  map[[2]string]string
 }
 
 func (g *fakeGit) ResolveRef(_ context.Context, _ domain.Repository, ref string) (string, error) {
@@ -494,7 +497,10 @@ func (g *fakeGit) UpdateRef(_ context.Context, _ domain.Repository, ref, old, ne
 	}
 	return nil
 }
-func (g *fakeGit) LinearHistory(context.Context, domain.Repository, string, string) ([]string, error) {
+func (g *fakeGit) LinearHistory(_ context.Context, _ domain.Repository, from, to string) ([]string, error) {
+	if from == to {
+		return nil, nil
+	}
 	if len(g.history) > 0 {
 		return g.history, nil
 	}
@@ -503,7 +509,10 @@ func (g *fakeGit) LinearHistory(context.Context, domain.Repository, string, stri
 func (*fakeGit) IsAncestor(context.Context, domain.Repository, string, string) (bool, error) {
 	return true, nil
 }
-func (g *fakeGit) Changes(_ context.Context, _ domain.Repository, _, to string) ([]Change, error) {
+func (g *fakeGit) Changes(_ context.Context, _ domain.Repository, from, to string) ([]Change, error) {
+	if g.ranges != nil {
+		return g.ranges[[2]string{from, to}], nil
+	}
 	if len(g.history) > 0 && to == g.history[0] {
 		return g.firstChanges, nil
 	}
@@ -513,7 +522,10 @@ func (g *fakeGit) PrepareMerge(_ context.Context, _ domain.Repository, _, source
 	g.merges++
 	return source, nil
 }
-func (*fakeGit) Diff(context.Context, domain.Repository, string, string) (string, error) {
+func (g *fakeGit) Diff(_ context.Context, _ domain.Repository, from, to string) (string, error) {
+	if g.diffs != nil {
+		return g.diffs[[2]string{from, to}], nil
+	}
 	return "patch", nil
 }
 
