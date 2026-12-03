@@ -91,14 +91,22 @@ func TestLiveLabeledIssueReachesDraftPR(t *testing.T) {
 
 func runLive(t *testing.T, root, artifacts, image string, p liveProvider) {
 	start := time.Now()
-	run, err := os.MkdirTemp(filepath.Join(root, ".local", "live-smoke"), "run-"+p.name+"-")
+	runs := filepath.Join(root, ".local", "live-smoke")
+	if err := os.MkdirAll(runs, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	run, err := os.MkdirTemp(runs, "run-"+p.name+"-")
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A run-unique Docker instance and network prefix keep the proxy,
+	// sandboxes and networks apart from any other daemon or run.
+	instance := "live" + strings.TrimPrefix(filepath.Base(run), "run")
+	network := liveEgressNetwork + "-" + instance
 	// Docker Desktop shares the repository, not os.TempDir; the account
 	// home holds a credential, so the run directory never outlives the test.
 	t.Cleanup(func() { _ = os.RemoveAll(run) })
-	t.Cleanup(liveRemoveProxy)
+	t.Cleanup(func() { liveRemoveProxy(root, instance) })
 
 	exe := liveHostCLI(t, root, artifacts, p)
 	home := filepath.Join(run, "acct-"+p.name)
@@ -167,7 +175,7 @@ func runLive(t *testing.T, root, artifacts, image string, p liveProvider) {
 		},
 		Sandbox: config.Sandbox{
 			Root: filepath.Join(run, "sandbox"), Image: image, SessionTimeout: 15 * time.Minute,
-			Egress: config.Egress{Network: liveEgressNetwork, ProxyURL: "http://munibot-egress-proxy:3128", AllowedHosts: hosts},
+			Egress: config.Egress{Network: network, ProxyURL: "http://munibot-egress-proxy:3128", AllowedHosts: hosts},
 		},
 		Policy: config.Policy{Default: config.PolicyNone},
 	}
@@ -189,7 +197,7 @@ func runLive(t *testing.T, root, artifacts, image string, p liveProvider) {
 		NewQueue: func(h queue.Handler) (QueueRunner, error) {
 			return queue.New(db, queue.Options{Handler: h, Logger: log})
 		},
-		Intents:         postgres.NewLaunchIntentStore(db),
+		Intents: postgres.NewLaunchIntentStore(db), SandboxInstance: instance,
 		GitHubEndpoints: GitHubEndpoints{APIURL: gh.URL + "/", GitURL: remotes, AllowLocalRemotes: true},
 		Logger:          log,
 	})
@@ -239,16 +247,17 @@ func runLive(t *testing.T, root, artifacts, image string, p liveProvider) {
 		}
 	}
 	shutdown()
-	liveNoLeftovers(t)
+	liveNoLeftovers(t, instance, network)
 }
 
-// liveNoLeftovers requires every work sandbox and its network to be gone.
-func liveNoLeftovers(t *testing.T) {
+// liveNoLeftovers requires every work sandbox of instance and its network to
+// be gone.
+func liveNoLeftovers(t *testing.T, instance, network string) {
 	t.Helper()
 	deadline := time.Now().Add(time.Minute)
 	for {
-		boxes := liveDocker(t, "ps", "-aq", "--filter", "label=io.munibot.run")
-		nets := liveDocker(t, "network", "ls", "-q", "--filter", "name="+liveEgressNetwork+"-")
+		boxes := liveDocker(t, "ps", "-aq", "--filter", "label=io.munibot.instance="+instance, "--filter", "label=io.munibot.run")
+		nets := liveDocker(t, "network", "ls", "-q", "--filter", "name="+network+"-")
 		if boxes == "" && nets == "" {
 			return
 		}
@@ -306,39 +315,35 @@ func liveDocker(t *testing.T, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// liveWorkerImage returns MUNIBOT_LIVE_WORKER_IMAGE, or builds
-// deploy/worker-image once as munibot-worker:live-smoke. Images are never
+// liveWorkerImage returns MUNIBOT_LIVE_WORKER_IMAGE, or (re)builds
+// deploy/worker-image as munibot-worker:live-smoke so Dockerfile changes are
+// always tested; the layer cache keeps rebuilds cheap. Images are never
 // pulled, and a locally built one is pinned by its image ID.
 func liveWorkerImage(t *testing.T, root, artifacts string) string {
 	t.Helper()
 	if img := os.Getenv("MUNIBOT_LIVE_WORKER_IMAGE"); img != "" {
 		return img
 	}
-	if exec.Command("docker", "image", "inspect", liveWorkerTag).Run() != nil {
-		liveRun(t, filepath.Join(artifacts, "build.log"), exec.Command("docker", "build", "-t", liveWorkerTag, filepath.Join(root, "deploy", "worker-image")))
-	}
+	liveRun(t, filepath.Join(artifacts, "build.log"), exec.Command("docker", "build", "-t", liveWorkerTag, filepath.Join(root, "deploy", "worker-image")))
 	return "munibot-worker@" + liveDocker(t, "image", "inspect", "-f", "{{.Id}}", liveWorkerTag)
 }
 
 func liveProxy(t *testing.T, root, artifacts string) {
 	t.Helper()
-	if exec.Command("docker", "image", "inspect", liveProxyImage).Run() == nil {
-		return
-	}
 	cmd := exec.Command("docker", "build", "-f", "deploy/egress-proxy/Dockerfile", "-t", liveProxyImage, ".")
 	cmd.Dir = root
 	liveRun(t, filepath.Join(artifacts, "build.log"), cmd)
 }
 
-// liveRemoveProxy saves the proxy's denial log, then removes the proxy, which
-// the manager keeps running between sandboxes.
-func liveRemoveProxy() {
-	const name = "munibot-default-egress-proxy"
-	if out, err := exec.Command("docker", "logs", name).CombinedOutput(); err == nil {
-		if root, err := exec.Command("git", "rev-parse", "--show-toplevel").Output(); err == nil {
-			_ = os.WriteFile(filepath.Join(strings.TrimSpace(string(root)), ".local", "artifacts", "live-smoke", "egress-proxy.log"), out, 0o640)
-		}
+// liveRemoveProxy saves the run instance's proxy denial log, then removes
+// that proxy, which the manager keeps running between sandboxes.
+func liveRemoveProxy(root, instance string) {
+	name := "munibot-" + instance + "-egress-proxy"
+	out, err := exec.Command("docker", "logs", name).CombinedOutput()
+	if err != nil {
+		return
 	}
+	_ = os.WriteFile(filepath.Join(root, ".local", "artifacts", "live-smoke", "egress-proxy.log"), out, 0o640)
 	_ = exec.Command("docker", "rm", "-f", name).Run()
 }
 
@@ -396,18 +401,15 @@ func livePinnedVersion(t *testing.T, root, pkg string) string {
 	return m.Dependencies[pkg]
 }
 
-// liveCopilotLogin stores MUNIBOT_LIVE_COPILOT_TOKEN (or the gh CLI's token)
-// in the isolated home as a plaintext login, since the sandbox has no
+// liveCopilotLogin stores MUNIBOT_LIVE_COPILOT_TOKEN in the isolated home as a plaintext login, since the sandbox has no
 // keychain. The token's account must have a Copilot entitlement.
 func liveCopilotLogin(t *testing.T, _, exe, home string) {
 	t.Helper()
+	// Only an explicit, dedicated credential is used: never the operator's
+	// own gh or Copilot login.
 	token := os.Getenv("MUNIBOT_LIVE_COPILOT_TOKEN")
 	if token == "" {
-		out, err := exec.Command("gh", "auth", "token").Output()
-		if err != nil {
-			t.Skip("no Copilot token: set MUNIBOT_LIVE_COPILOT_TOKEN or sign in to gh")
-		}
-		token = strings.TrimSpace(string(out))
+		t.Skip("set MUNIBOT_LIVE_COPILOT_TOKEN to a dedicated token for an account with a Copilot entitlement")
 	}
 	dir := filepath.Join(home, ".copilot")
 	if err := os.MkdirAll(dir, 0o700); err != nil {

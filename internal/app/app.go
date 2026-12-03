@@ -187,6 +187,9 @@ type Deps struct {
 	Engine docker.Engine
 	// Sandboxes overrides the Docker sandbox manager (tests).
 	Sandboxes Sandboxes
+	// SandboxInstance scopes the Docker manager's labels, networks and egress
+	// proxy; empty is the manager's default instance (tests).
+	SandboxInstance string
 	// Registrations overrides the worker adapters built from accounts (tests).
 	Registrations []routing.Registration
 	// GitHubEndpoints overrides GitHub's API and git endpoints.
@@ -349,7 +352,9 @@ func Build(ctx context.Context, d Deps) (*Graph, error) {
 			}
 			engine = e
 		}
-		m, err := docker.NewManager(engine, dockerOptions(cfg, wtRoot, named("sandbox")))
+		o := dockerOptions(cfg, wtRoot, named("sandbox"))
+		o.Instance = d.SandboxInstance
+		m, err := docker.NewManager(engine, o)
 		if err != nil {
 			return nil, fmt.Errorf("sandbox: %w", err)
 		}

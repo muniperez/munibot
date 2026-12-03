@@ -48,16 +48,16 @@ Prefer these over custom code: `spf13/cobra`, `knadh/koanf/v2` (YAML plus enviro
 MUNIBOT_LIVE_SMOKE=1 go test ./internal/app -run Live -count=1 -v -timeout 30m
 ```
 
-On first use it builds `munibot-egress-proxy:local` and the worker image (`deploy/worker-image`, tagged `munibot-worker:live-smoke`, about 4 GB, pinned by image ID), and installs the image's pinned CLIs with `npm ci` into `.local/live-smoke/cli` for the host probes. Logs go to `.local/artifacts/live-smoke/` (`<provider>.log`, `egress-proxy.log`, `build.log`). The test signs in an isolated account home under `.local/live-smoke/run-*`, which it removes afterward along with the egress proxy container. Remove the images yourself when done: `docker image rm munibot-worker:live-smoke munibot-egress-proxy:local`.
+Each run builds `munibot-egress-proxy:local` and the worker image (`deploy/worker-image`, tagged `munibot-worker:live-smoke`, about 4 GB, pinned by image ID), so Dockerfile changes are always tested; the layer cache keeps rebuilds fast. On first use it also installs the image's pinned CLIs with `npm ci` into `.local/live-smoke/cli` for the host probes. Logs go to `.local/artifacts/live-smoke/` (`<provider>.log`, `egress-proxy.log`, `build.log`). The test signs in an isolated account home under `.local/live-smoke/run-*`, which it removes afterward. Each run uses its own Docker sandbox instance and egress network prefix, so it never touches another daemon's proxy or sandboxes; it removes its own proxy container afterward. Remove the images yourself when done: `docker image rm munibot-worker:live-smoke munibot-egress-proxy:local`.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `MUNIBOT_LIVE_PROVIDERS` | `copilot` | Comma-separated providers to run: `copilot`, `codex`. |
-| `MUNIBOT_LIVE_COPILOT_TOKEN` | `gh auth token` | GitHub token for an account with a Copilot entitlement. It is stored only in the run's isolated home. |
+| `MUNIBOT_LIVE_COPILOT_TOKEN` | none (Copilot skips) | Dedicated GitHub token for an account with a Copilot entitlement. It is stored only in the run's isolated home. |
 | `MUNIBOT_LIVE_CODEX_AUTH` | `~/.codex/auth.json` | Codex ChatGPT login copied into the run's isolated `CODEX_HOME`. |
 | `MUNIBOT_LIVE_<PROVIDER>_MODEL` | `auto` (Copilot), `gpt-5.5` (Codex) | Route model. |
 | `MUNIBOT_LIVE_<PROVIDER>_PATH` | pinned CLI in `.local/live-smoke/cli` | Host CLI for routing probes; it must report the image's pinned version. |
-| `MUNIBOT_LIVE_WORKER_IMAGE` | built locally | Digest-pinned worker image to use instead. |
+| `MUNIBOT_LIVE_WORKER_IMAGE` | built locally | Digest-pinned worker image to use instead of building. |
 | `MUNIBOT_LIVE_ALLOWED_HOSTS` | provider defaults | Extra comma-separated egress hosts. Denials are in `egress-proxy.log`. |
 
 The test fails fast if the account cannot sign in, and when the job is blocked or failed, with its reason code. It passes once a draft PR exists whose head branch on the remote has `hello.txt` containing `hello`, and no work sandbox or sandbox network is left.

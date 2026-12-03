@@ -119,7 +119,8 @@ MUNIBOT_LIVE_SMOKE=1 MUNIBOT_LIVE_COPILOT_TOKEN=<token> \
   go test ./internal/app -run Live -count=1 -v -timeout 30m
 ```
 
-The token's account needs an active Copilot entitlement; without one the sign-in
+Use a dedicated token; without `MUNIBOT_LIVE_COPILOT_TOKEN` the Copilot run
+skips. The token's account needs an active Copilot entitlement; without one the sign-in
 probe fails with `authentication_required` and the test stops there. The
 sandbox egress allowlist it uses is `api.github.com`, `github.com`,
 `api.githubcopilot.com`, `*.githubcopilot.com` and `*.githubusercontent.com`.
