@@ -94,7 +94,7 @@ func (d *Dispatcher) execute(j *jobRun, a attempt) error {
 			WorkspaceID: workers.WorkspaceID(a.job.WorkspaceID.String()), TaskID: workers.TaskID(a.task.ID.String()),
 			AttemptID: workers.AttemptID(a.run.ID.String()), WorkingDir: a.route.WorkingDir,
 			RepositoryScope: a.task.Spec.OwnedPaths, RepositoryRevision: a.task.ParentSHA,
-			Prompt: a.task.Spec.Instructions, AcceptanceCriteria: a.task.Spec.Acceptance,
+			Prompt: implementerPrompt(a.task.Spec.Instructions), AcceptanceCriteria: a.task.Spec.Acceptance,
 			EnvAllowlist: a.route.EnvAllowlist, Limits: a.route.Limits,
 			CredentialRef: a.route.Selection.CredentialRef, Policy: a.route.Selection.Policy,
 		}
@@ -129,6 +129,9 @@ func (d *Dispatcher) execute(j *jobRun, a attempt) error {
 		if err := d.persistEvent(ctx, &a, workers.Event{Kind: workers.EventQuota, Sequence: 1}, nil); err != nil {
 			startErr = fmt.Errorf("persist startup quota: %w", err)
 		}
+	}
+	if success {
+		d.commitLeftovers(ctx, sandbox, a.route.WorkingDir, a.run.Branch, a.task.Spec.Title)
 	}
 	cleanup, cancel := d.cleanupContext(ctx)
 	defer cancel()

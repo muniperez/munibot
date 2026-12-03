@@ -132,6 +132,10 @@ type Options struct {
 	WorkspaceDir string
 	// HomeDir is the user's tmpfs-backed home. Default "/home/worker".
 	HomeDir string
+	// GitUserName and GitUserEmail are the Git identity sandbox processes
+	// commit with, so an implementer's plain "git commit" works. Defaults
+	// "MuniBot" and "munibot@munibot.invalid".
+	GitUserName, GitUserEmail string
 	// TmpfsSize bounds each of /tmp and HomeDir (Docker size syntax).
 	// Tmpfs usage counts toward the memory limit. Default "1g".
 	TmpfsSize string
@@ -162,6 +166,8 @@ const (
 	defaultUser      = "1000:1000"
 	defaultWorkspace = "/workspace"
 	defaultHome      = "/home/worker"
+	defaultGitName   = "MuniBot"
+	defaultGitEmail  = "munibot@munibot.invalid"
 	defaultTmpfsSize = "1g"
 	maxAllowedHosts  = 64
 
@@ -217,6 +223,15 @@ func (o Options) withDefaults() (Options, resolved, error) {
 	}
 	if o.HomeDir == "" {
 		o.HomeDir = defaultHome
+	}
+	if o.GitUserName == "" {
+		o.GitUserName = defaultGitName
+	}
+	if o.GitUserEmail == "" {
+		o.GitUserEmail = defaultGitEmail
+	}
+	if strings.ContainsAny(o.GitUserName+o.GitUserEmail, "\x00\n<>") {
+		return invalid("sandbox git identity %q <%s>", o.GitUserName, o.GitUserEmail)
 	}
 	for _, dir := range []string{o.WorkspaceDir, o.HomeDir} {
 		if !isCleanAbs(dir) || dir == "/" {
@@ -466,7 +481,12 @@ func (m *Manager) buildCreate(spec ports.SandboxSpec) (client.ContainerCreateOpt
 
 	// The worktree is owned by the host user; git's ownership check would
 	// otherwise refuse it. The sandbox already treats the repo as untrusted.
-	env := []string{"HOME=" + o.HomeDir, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=safe.directory", "GIT_CONFIG_VALUE_0=*"}
+	// The bot identity lets implementers commit; as command-line-level
+	// config, an explicit "git -c user.name=..." still overrides it.
+	env := []string{"HOME=" + o.HomeDir, "GIT_CONFIG_COUNT=3",
+		"GIT_CONFIG_KEY_0=safe.directory", "GIT_CONFIG_VALUE_0=*",
+		"GIT_CONFIG_KEY_1=user.name", "GIT_CONFIG_VALUE_1=" + o.GitUserName,
+		"GIT_CONFIG_KEY_2=user.email", "GIT_CONFIG_VALUE_2=" + o.GitUserEmail}
 	networkMode := container.NetworkMode("none")
 	switch spec.Network {
 	case "", ports.NetworkNone:

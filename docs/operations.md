@@ -122,6 +122,8 @@ The turn's chat run record is written before the sandbox is created. If MuniBot 
 
 Implementer sandboxes commit to their task branch inside the container. Each writable sandbox gets its own Git directory (`GIT_DIR=/munibot/git`, created under `sandbox.root/worktrees/sandboxes/`) whose objects borrow the read-only repository mirror. When the sandbox stops, MuniBot copies only the new objects, verifies them, and fast-forwards the mirror's task branch; it never accepts other refs or a rewritten branch. The per-sandbox directory is deleted with the sandbox.
 
+Implementer prompts tell the agent to commit its work on the current branch, and sandboxes commit as `MuniBot <munibot@munibot.invalid>` unless the agent passes its own identity. After a successful session, MuniBot also runs `git add -A` and commits anything left uncommitted on the task branch (inside the sandbox, with hooks disabled) before the sandbox stops.
+
 The console **Settings** page edits instance settings, provider enablement, policy, projects, and write-only secrets with validation and revision checks. Routes, accounts, and attestations are edited in the YAML file. Restart the service after editing the file (`systemctl restart munibot`); `munibot serve` validates the whole file at startup and refuses to run on errors.
 
 ## Health and readiness
