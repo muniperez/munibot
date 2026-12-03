@@ -1,0 +1,122 @@
+{{define "title"}}{{.Data.Title}}{{end}}
+{{define "content"}}
+<link rel="stylesheet" href="/static/jobs/dashboard.css">
+<script src="/static/jobs/live.js" defer></script>
+<div class="jobs-dashboard">
+  <header class="jobs-heading">
+    <h1>{{.Data.Title}}</h1>
+    <p class="muted" id="jobs-live-status" role="status">Live updates are off. <a href="{{.Data.Path}}">Reload</a></p>
+  </header>
+  <div id="jobs-live" data-stream="{{.Data.StreamURL}}" hx-get="{{.Data.FragmentURL}}"
+       hx-trigger="jobs-update" hx-target="#jobs-content" hx-sync="this:queue last">
+    <div id="jobs-content">{{template "jobs-content" .Data}}</div>
+  </div>
+</div>
+{{end}}
+
+{{define "jobs-content"}}
+{{if .Run}}{{template "jobs-run" .}}{{else if .Job}}{{template "jobs-detail" .}}{{else}}
+  <h2>Recent jobs</h2>
+  {{if .Jobs}}<ul class="jobs-stack">
+    {{range .Jobs}}<li>
+      <a href="/jobs/{{.ID}}">{{.ID}}</a> · <strong>{{.State}}</strong>{{if .CancellationPending}} · Cancellation requested{{end}}
+      <div class="muted">Updated {{template "jobs-time" .UpdatedAt}}</div>
+    </li>{{end}}
+  </ul>{{else}}<p>No jobs in this workspace yet.</p>{{end}}
+{{end}}
+{{end}}
+
+{{define "jobs-detail"}}
+<p><a href="/jobs">All jobs</a></p>
+<p>Job <code>{{.Job.ID}}</code> · <strong>{{.Job.State}}</strong>{{if .Job.CancellationPending}} · Cancellation requested{{end}}</p>
+<dl>
+  <dt>Approval policy</dt><dd>{{.Job.Policy.Approval}}</dd>
+  {{if .Job.HoldReason}}<dt>Hold reason</dt><dd>{{.Job.HoldReason}}</dd>{{end}}
+  {{if .Job.FailureCode}}<dt>Failure</dt><dd>{{.Job.FailureCode}}</dd>{{end}}
+</dl>
+<section>
+  <h2>Plan{{if .Plan}} · revision {{.Plan.Revision}}{{end}}</h2>
+  {{if .Plan}}
+    {{if or .PreviousPlan .NextPlan}}<nav aria-label="Plan revisions"><ul>
+      {{if .PreviousPlan}}<li><a href="{{.Path}}?plan={{.PreviousPlan}}">Previous revision</a></li>{{end}}
+      {{if .NextPlan}}<li><a href="{{.Path}}?plan={{.NextPlan}}">Next revision</a></li>{{end}}
+    </ul></nav>{{end}}
+    <p>{{.Plan.Document.Summary}}</p>
+    {{if .Plan.Document.Acceptance}}<h3>Acceptance criteria</h3>
+      <ul>{{range .Plan.Document.Acceptance}}<li>{{.}}</li>{{end}}</ul>
+    {{end}}
+    {{if .Plan.Document.Subtasks}}<h3>Subtasks</h3>
+      <ol class="jobs-stack">{{range .Plan.Document.Subtasks}}<li>
+        <strong>{{.Title}}</strong> (<code>{{.ID}}</code>)
+        <p>{{.Instructions}}</p>
+        {{if .OwnedPaths}}<p>Owned paths: {{range .OwnedPaths}}<code>{{.}}</code> {{end}}</p>{{end}}
+        {{if .DependsOn}}<p>Depends on: {{range .DependsOn}}<code>{{.}}</code> {{end}}</p>{{end}}
+        {{if .Acceptance}}<ul>{{range .Acceptance}}<li>{{.}}</li>{{end}}</ul>{{end}}
+      </li>{{end}}</ol>
+    {{end}}
+  {{else}}<p>No plan is available yet.</p>{{end}}
+</section>
+{{if .Gate}}
+<section>
+  <h2>Approval required</h2>
+  {{if eq .Gate.Kind "publish"}}
+    <p>Publish plan revision {{.Gate.PlanRevision}} as a draft pull request.</p>
+    <dl><dt>Validated commit</dt><dd><code>{{.Gate.ValidatedHeadSHA}}</code></dd>
+      <dt>Repository ID</dt><dd>{{.Gate.RepositoryID}}</dd><dt>Base ref</dt><dd><code>{{.Gate.BaseRef}}</code></dd></dl>
+  {{else}}<p>Review plan revision {{.Gate.PlanRevision}} before dispatch.</p>{{end}}
+  {{if not .Gate.ExpiresAt.IsZero}}<p>Expires {{template "jobs-time" .Gate.ExpiresAt}}.</p>{{end}}
+  <form method="post" action="{{.Path}}/decision">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="hidden" name="event_id" value="{{.GateEvent}}">
+    <input type="hidden" name="kind" value="{{.Gate.Kind}}">
+    <input type="hidden" name="token" value="{{.Gate.Token}}">
+    <button name="decision" value="approve">Approve {{.Gate.Kind}}</button>
+    <button name="decision" value="reject">Reject {{.Gate.Kind}}</button>
+  </form>
+</section>
+{{end}}
+{{if .CancelEvent}}
+<form method="post" action="{{.Path}}/cancel">
+  <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+  <input type="hidden" name="event_id" value="{{.CancelEvent}}">
+  <button type="submit">Cancel job</button>
+</form>
+{{end}}
+<section>
+  <h2>Runs</h2>
+  {{if .Runs}}<ul class="jobs-stack">{{range .Runs}}<li>
+    <a href="/jobs/{{$.Job.ID}}/runs/{{.ID}}">{{.Kind}} attempt {{.Attempt}}</a> · {{.Status}}
+    {{if .Selected.Provider}} · {{.Selected.Provider}} {{.Selected.Model}}{{end}}
+  </li>{{end}}</ul>{{else}}<p>No runs yet.</p>{{end}}
+</section>
+<section>
+  <h2>Recent job events</h2>
+  {{if .JobEvents}}<ul class="jobs-stack">{{range .JobEvents}}<li>
+    <strong>#{{.Seq}} {{if .From}}{{.From}} → {{end}}{{.To}}</strong>
+    {{if .Decision}} · {{.GateKind}} {{.Decision}}{{end}}
+    {{if .Reason}} · {{.Reason}}{{end}} <span class="muted">· {{template "jobs-time" .At}}</span>
+  </li>{{end}}</ul>{{else}}<p>No job events yet.</p>{{end}}
+</section>
+{{end}}
+
+{{define "jobs-run"}}
+<p><a href="/jobs/{{.Job.ID}}">Back to job</a></p>
+<p>Run <code>{{.Run.ID}}</code> · <strong>{{.Run.Status}}</strong></p>
+<dl>
+  <dt>Kind</dt><dd>{{.Run.Kind}}</dd>
+  <dt>Attempt</dt><dd>{{.Run.Attempt}}</dd>
+  {{if .Run.Selected.Provider}}<dt>Worker</dt><dd>{{.Run.Selected.Provider}} {{.Run.Selected.Model}} ({{.Run.Selected.Transport}})</dd>{{end}}
+  {{if .Run.FailureCategory}}<dt>Failure</dt><dd>{{.Run.FailureCategory}}</dd>{{end}}
+  {{if not .Run.StartedAt.IsZero}}<dt>Started</dt><dd>{{template "jobs-time" .Run.StartedAt}}</dd>{{end}}
+  {{if not .Run.FinishedAt.IsZero}}<dt>Finished</dt><dd>{{template "jobs-time" .Run.FinishedAt}}</dd>{{end}}
+</dl>
+<section>
+  <h2>Recent worker events</h2>
+  {{if .WorkerEvents}}<ul class="jobs-stack">{{range .WorkerEvents}}<li>
+    <strong>#{{.Seq}} {{.Kind}}</strong> <span class="muted">· {{template "jobs-time" .At}}</span>
+    {{if .Summary}}<div class="jobs-event-summary">{{.Summary}}</div>{{end}}
+  </li>{{end}}</ul>{{else}}<p>No worker events yet.</p>{{end}}
+</section>
+{{end}}
+
+{{define "jobs-time"}}<time datetime="{{.UTC.Format "2006-01-02T15:04:05Z"}}">{{.UTC.Format "2006-01-02 15:04:05 UTC"}}</time>{{end}}

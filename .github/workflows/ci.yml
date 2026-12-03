@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [v1-integration, main]
+  pull_request:
+    branches: [v1-integration, main]
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    name: Build, vet, and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check formatting
+        run: make lint
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race ./...
+        env:
+          # Docker is available on the runner: fail, don't skip, Docker tests. Not MUNIBOT_-prefixed, which config loading reserves.
+          REQUIRE_DOCKER_TESTS: "1"

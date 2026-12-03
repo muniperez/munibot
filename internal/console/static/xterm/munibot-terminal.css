@@ -1,0 +1,2 @@
+/* MuniBot glue for the provider login terminal (not part of xterm.js). */
+.munibot-terminal { height: 70vh; min-height: 20rem; padding: .25rem; background: #000; border: 1px solid var(--border); }

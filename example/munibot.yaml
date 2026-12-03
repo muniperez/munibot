@@ -1,0 +1,147 @@
+# Example MuniBot configuration with synthetic values only.
+#
+# Copy to a private path such as /etc/munibot/munibot.yaml with restrictive
+# permissions. Secret fields are references: set exactly one of `file` (a path
+# to a protected file) or `env` (an environment variable name). Never put a
+# secret value in this file.
+#
+# Scalar settings and map entries can also be set with MUNIBOT_ environment
+# variables, using "__" for nesting, for example MUNIBOT_GITHUB__APP_ID=123456.
+# The projects list is YAML-only. MUNIBOT_SMOKE is a test switch, not a
+# configuration key. MUNIBOT_CONFIG supplies the config file path when
+# --config is not given; an explicit --config wins.
+
+database:
+  url:
+    file: /etc/munibot/secrets/database-url
+
+tailscale:
+  hostname: munibot
+  state_dir: /var/lib/munibot/tsnet
+
+discord:
+  enabled: false
+  bot_token:
+    file: /etc/munibot/secrets/discord-bot-token
+  allowed_channel_ids: []
+
+github:
+  app_id: 123456
+  installation_id: 7890123
+  private_key:
+    file: /etc/munibot/secrets/github-app-private-key.pem
+  # Optional. Without bot_id and bot_login (set both), delivery looks up the
+  # App's "<slug>[bot]" user lazily. oauth_client_id is public (no secret) and
+  # enables GitHub device linking when set.
+  bot_id: 41898282
+  bot_login: example-munibot[bot]
+  oauth_client_id: Iv1.0000000000000000
+
+workers:
+  enabled:
+    - claude
+    - codex
+  versions:
+    claude: "0.0.0-example"
+    codex: "0.0.0-example"
+  # Isolated provider accounts. Credentials live in home_dir on the host and are
+  # mounted read-only into sandboxes at credential_mount (omit for none).
+  accounts:
+    - id: claude-main
+      provider: claude
+      executable: /usr/local/bin/claude
+      version: "0.0.0-example"
+      home_dir: /var/lib/munibot/providers/claude/main
+      credential_mount: /run/munibot/credentials/claude
+      concurrency: 2
+    - id: codex-main
+      provider: codex
+      executable: /usr/local/bin/codex
+      version: "0.0.0-example"
+      home_dir: /var/lib/munibot/providers/codex/main
+  # A provider+version+account+transport combination is selectable only when
+  # attested here. Use the transport each adapter registers: claude-stream-json
+  # (claude), codex-exec (codex), grok-headless, muse-exec, or acp (copilot,
+  # gemini).
+  attestations:
+    - provider: claude
+      version: "0.0.0-example"
+      account: claude-main
+      transport: claude-stream-json
+      verified_at: 2026-01-01
+      claims: [auth, streaming, cancel]
+    - provider: codex
+      version: "0.0.0-example"
+      account: codex-main
+      transport: codex-exec
+      verified_at: 2026-01-01
+      claims: [auth, streaming, cancel]
+  # Ordered candidates per role; later entries are explicit, recorded
+  # fallbacks. projects.<name> (a configured project) overrides the default per
+  # role. OpenCode is never a route candidate or fallback; map a requested model
+  # no native CLI covers under opencode_models (needs an attested opencode
+  # account; munibot serve does not run OpenCode yet).
+  routes:
+    reviewer_distinct_provider: true
+    default:
+      planner:
+        - {provider: claude, transport: claude-stream-json, model: example-model, account: claude-main}
+      implementer:
+        - {provider: claude, transport: claude-stream-json, model: example-model, account: claude-main}
+      reviewer:
+        - {provider: codex, transport: codex-exec, model: example-model, account: codex-main}
+      chat:
+        - {provider: claude, transport: claude-stream-json, model: example-model, account: claude-main}
+    projects:
+      example-app:
+        reviewer:
+          - {provider: codex, transport: codex-exec, model: example-model, account: codex-main}
+  # Session caps. Work and chat pools are separate; chat slots are never
+  # loaned to work. These values are the defaults from docs/specs/orchestration.md.
+  capacity:
+    work:
+      global: 4
+      workspace: 2
+      provider: 4
+      account: 2
+    chat:
+      global: 1
+      workspace: 1
+      provider: 1
+      account: 1
+
+sandbox:
+  root: /var/lib/munibot/worktrees
+  session_timeout: 1h
+  # Digest-pinned worker image (deploy/worker-image); required with routes.
+  image: ghcr.io/example-org/munibot-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  # Restricted egress for planner, implementer and reviewer sandboxes; required
+  # with routes. MuniBot creates a per-sandbox internal network named with the
+  # `network` prefix and runs the egress proxy that enforces allowed_hosts.
+  # Checks get no network.
+  egress:
+    network: munibot-egress
+    # Host name (becomes the proxy's alias on each sandbox network) and port.
+    proxy_url: http://munibot-egress-proxy:3128
+    allowed_hosts: [api.anthropic.com, api.openai.com, chatgpt.com]
+    # deny_cidrs: extra IPv4/IPv6 prefixes the proxy refuses, for internal
+    # networks that use publicly routable addresses.
+    # deny_cidrs: [203.0.113.0/24, "2001:db8::/32"]
+
+# Job policy: none (run without approval), plan (approve the plan first), or
+# plan_and_publish (approve the plan and the publish step). MuniBot opens draft
+# PRs only and never merges.
+policy:
+  default: none
+  # sandbox: Docker is the boundary; a sandboxed CLI need not pause for approval.
+  # required: only transports with verified per-operation mediation are selected.
+  # Daemon-host chat requires mediation regardless of this setting.
+  permission_mediation: sandbox
+
+projects:
+  - name: example-app
+    repo: example-org/example-app
+    base_branch: main
+    allowed_branches:
+      - main
+    policy: plan

@@ -1,0 +1,9 @@
+{{define "link_github_status"}}<div id="github-link-status"{{if eq .Status "pending"}} hx-get="/link/github/status" hx-trigger="every 3s" hx-swap="outerHTML"{{end}}>
+{{if eq .Status "pending"}}<p>Open <a href="{{.VerificationURI}}" target="_blank" rel="noopener noreferrer">{{.VerificationURI}}</a> and enter <code>{{.UserCode}}</code>. Waiting for authorization…</p>
+{{else}}{{if eq .Status "linked"}}<p>GitHub account {{.Login}} linked. <a href="/link">Refresh</a></p>
+{{else if eq .Status "denied"}}<p role="alert">Authorization was denied on GitHub.</p>
+{{else if eq .Status "expired"}}<p role="alert">The GitHub code expired.</p>
+{{else if eq .Status "refused"}}<p role="alert">This GitHub account cannot be linked.</p>
+{{else if eq .Status "failed"}}<p role="alert">GitHub linking failed; try again.</p>{{end}}
+<form method="post" action="/link/github"><input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><button type="submit">Link GitHub</button></form>{{end}}
+</div>{{end}}

@@ -1,0 +1,9 @@
+Vendored, unmodified except for removed sourceMappingURL comments.
+
+@xterm/xterm      6.0.0   lib/xterm.js, css/xterm.css   LICENSE (MIT)
+@xterm/addon-fit  0.11.0  lib/addon-fit.js              LICENSE.addon-fit (MIT)
+
+Source: https://www.npmjs.com/package/@xterm/xterm and
+https://www.npmjs.com/package/@xterm/addon-fit (npm pack).
+
+munibot-terminal.js and munibot-terminal.css are MuniBot's own glue.

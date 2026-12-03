@@ -6,7 +6,7 @@
 
 ## Purpose and constraints
 
-MuniBot is an open-source, self-hosted, always-on software engineer. A user sends work through a chat channel or assigns a GitHub issue. MuniBot should produce a useful engineering outcome—typically a reviewed draft pull request—not merely run a command and return its output.
+MuniBot is an open-source, self-hosted, always-on software engineer. A user sends work through a chat channel, or a mapped user adds the `munibot` label to a GitHub issue (assignment alone does not trigger intake). MuniBot should produce a useful engineering outcome—typically a reviewed draft pull request—not merely run a command and return its output.
 
 The v1 target is one user operating one MuniBot instance on a VPS. The architecture must preserve user and workspace ownership boundaries so a future multi-user edition does not have to retrofit ownership into existing records. Each operator hosts and controls their own instance; MuniBot is not a hosted service.
 
@@ -60,7 +60,7 @@ The web console, Discord, and GitHub are separate interfaces to the same control
 | `munibot` CLI | Seed, configure, inspect status, run or supervise the service | Go command tree; seed plan/apply uses a reviewed, resumable plan |
 | Control plane | Owns domain logic, authorization, job lifecycle, policy, and service interfaces | Go packages with explicit interfaces; adapters are replaceable |
 | Discord gateway | Receive user messages and commands; deliver progress, approval requests, and results | `discordgo`; map Discord stable user IDs to MuniBot principals |
-| GitHub intake/delivery | Discover assigned or labeled issues, report progress, publish results and draft PRs | GitHub App via `go-github` and `ghinstallation`; use private-safe polling initially unless webhook reachability is intentionally configured |
+| GitHub intake/delivery | Discover issues labeled `munibot` by mapped users, report progress, publish results and draft PRs | GitHub App via `go-github` and `ghinstallation`; use private-safe polling initially unless webhook reachability is intentionally configured |
 | Orchestrator | Turn a request into a plan, dispatch independent subtasks, coordinate agents, collect results, and decide whether work meets acceptance criteria | Manager runs through a configured native CLI; durable coordination state is outside the model session |
 | Scheduler/queue | Persist and execute asynchronous jobs, retries, leases, and concurrency limits | PostgreSQL with River; queue jobs are wake-ups, not the sole record of business state |
 | Worker adapters | Run an agent session through a provider's native CLI, normalize events and capabilities | Prefer ACP (`coder/acp-go-sdk`) where supported; provider-specific headless mode is an explicit adapter path |
@@ -88,7 +88,7 @@ sequenceDiagram
     participant W as Native CLI workers
     participant GH as GitHub
 
-    U->>I: Message or assign an issue
+    U->>I: Work request or mapped user adds munibot label
     I->>C: Normalized request + verified source identity
     C->>C: Authenticate, authorize, deduplicate
     C->>DB: Persist request and enqueue durable job

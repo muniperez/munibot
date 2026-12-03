@@ -1,0 +1,83 @@
+name: Release
+
+on:
+  pull_request:
+    paths:
+      - .goreleaser.yaml
+      - deploy/egress-proxy/**
+      - internal/sandbox/egress/**
+      - .github/workflows/release.yml
+      - deploy/install.sh
+      - deploy/install_test.sh
+      - deploy/systemd/munibot.service
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate release packaging
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: check
+
+      - uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: release --snapshot --clean
+
+      - name: Test release installer
+        run: sh deploy/install_test.sh dist
+
+      - name: Check release archive carries the egress proxy
+        run: |
+          for arch in amd64 arm64; do
+            a=$(ls dist/munibot_*_linux_${arch}.tar.gz)
+            d=$(mktemp -d)
+            tar -xzf "$a" -C "$d" egress-proxy
+            file "$d/egress-proxy" | grep -q 'statically linked' || { echo "egress-proxy in $a is not static" >&2; file "$d/egress-proxy" >&2; exit 1; }
+          done
+          d=$(mktemp -d)
+          tar -xzf dist/munibot_*_linux_amd64.tar.gz -C "$d" egress-proxy
+          "$d/egress-proxy" --probe 127.0.0.1:1 --probe-timeout 100ms 2>/dev/null || rc=$?
+          test "${rc:-0}" -eq 1
+
+  release:
+    needs: validate
+    if: github.event_name == 'push'
+    name: Build and publish release assets
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

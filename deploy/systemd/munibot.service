@@ -1,0 +1,31 @@
+[Unit]
+Description=MuniBot service
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=munibot
+Group=munibot
+WorkingDirectory=/var/lib/munibot
+Environment=MUNIBOT_CONFIG=/etc/munibot/config.yaml
+EnvironmentFile=-/etc/munibot/munibot.env
+ExecStart=/usr/local/bin/munibot serve --config /etc/munibot/config.yaml
+Restart=on-failure
+RestartSec=5s
+StateDirectory=munibot
+StateDirectoryMode=0750
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/etc/munibot
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
