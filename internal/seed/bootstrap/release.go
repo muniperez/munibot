@@ -1,6 +1,7 @@
 package bootstrap
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -27,6 +28,11 @@ var localArchivePattern = regexp.MustCompile(`^munibot_([0-9A-Za-z.+-]+)_linux_(
 // stagingRoot holds uploaded local artifacts on the host, one directory per
 // release tag. It survives reboots so resume can reuse it.
 const stagingRoot = "/var/lib/munibot-seed/artifacts"
+
+// offlineInstallMarker is the environment variable deploy/install.sh reads
+// to install from a directory of verified files instead of downloading. The
+// munibot stage installs that way in both release modes.
+const offlineInstallMarker = "MUNIBOT_RELEASE_DIR"
 
 const (
 	maxSmallAsset = 1 << 20
@@ -142,8 +148,8 @@ func parseReleaseSource(in seed.Inputs, s *settings) []error {
 }
 
 // localFetchShell, in local artifact mode, replaces the munibot stage's
-// downloads with copies from the staged upload and points install.sh at it
-// (MUNIBOT_RELEASE_DIR). It is empty for published releases.
+// downloads with copies from the staged upload. It is empty for published
+// releases.
 func localFetchShell(s settings) string {
 	if s.source != ReleaseSourceLocal {
 		return ""
@@ -151,8 +157,6 @@ func localFetchShell(s settings) string {
 	return strings.Join([]string{
 		`staged=` + shellQuote(stagingDir(s)),
 		`fetch() { cp "$staged/${2##*/}" "$2" || { echo "local release artifact ${2##*/} is not staged in $staged (host architecture $arch, local archive ` + s.archiveName + `); resume from ` + StageRelease + `" >&2; exit 4; }; }`,
-		`MUNIBOT_RELEASE_DIR="$staged"`,
-		`export MUNIBOT_RELEASE_DIR`,
 	}, "\n")
 }
 
@@ -268,6 +272,9 @@ func verifyPublished(ctx context.Context, c *http.Client, s settings) (string, e
 	if got := sha256Hex(installer); got != s.installerSHA {
 		return "", fmt.Errorf("MuniBot release %s: installer at %s has SHA-256 %s, but the plan pins %s; check settings.%s", s.release, installerURL, got, s.installerSHA, SettingInstallerSHA256)
 	}
+	if !bytes.Contains(installer, []byte(offlineInstallMarker)) {
+		return "", fmt.Errorf("MuniBot release %s: installer at %s cannot install from verified files (%s), which seed requires; pin a newer release or validate a local build with release.local_archive and release.local_installer", s.release, installerURL, offlineInstallMarker)
+	}
 	sums, err := fetchAsset(ctx, c, s, "asset checksums.txt", base+"/checksums.txt", false)
 	if err != nil {
 		return "", err
@@ -307,6 +314,9 @@ func verifyLocal(s settings) error {
 	installer, err := readLimited(s.localInstaller, maxLocalInstaller)
 	if err != nil {
 		return fmt.Errorf("read local installer: %w", err)
+	}
+	if !bytes.Contains(installer, []byte(offlineInstallMarker)) {
+		return fmt.Errorf("local installer %s cannot install from verified files (%s); use deploy/install.sh from this checkout", s.localInstaller, offlineInstallMarker)
 	}
 	if got := sha256Hex(installer); got != s.installerSHA {
 		return fmt.Errorf("local installer %s has SHA-256 %s, but the plan pins %s; it changed since planning, so create a new plan", s.localInstaller, got, s.installerSHA)

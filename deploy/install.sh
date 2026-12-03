@@ -78,8 +78,9 @@ mkdir -p "$release_dir"
 chmod 700 "$cache_root" "$release_dir"
 
 # MUNIBOT_RELEASE_DIR names a directory that already holds the archive and
-# checksums.txt, such as artifacts staged by `munibot seed` in local artifact
-# mode. They are verified exactly like downloaded ones.
+# checksums.txt that `munibot seed` already fetched or uploaded and verified,
+# so the installer does not download them again. They are verified exactly
+# like downloaded ones.
 if [ -n "${MUNIBOT_RELEASE_DIR:-}" ]; then
   cp "$MUNIBOT_RELEASE_DIR/$archive" "$release_dir/$archive" ||
     fail "local release directory $MUNIBOT_RELEASE_DIR has no $archive"

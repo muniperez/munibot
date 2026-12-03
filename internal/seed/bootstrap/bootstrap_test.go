@@ -268,7 +268,7 @@ func (providerStage) Apply(context.Context, *seed.StageContext) error { return n
 
 // The synthetic published release v1.2.3 that fakeRelease serves.
 var (
-	installerBody = "#!/bin/sh\n# synthetic installer\n"
+	installerBody = "#!/bin/sh\n# synthetic installer; reads MUNIBOT_RELEASE_DIR\n"
 	checksumsBody = strings.Repeat("3", 64) + "  munibot_1.2.3_linux_amd64.tar.gz\n" + strings.Repeat("4", 64) + "  munibot_1.2.3_linux_arm64.tar.gz\n"
 	installerSHA  = sha256Hex([]byte(installerBody))
 	checksumsSHA  = sha256Hex([]byte(checksumsBody))
@@ -956,45 +956,5 @@ func TestFetchExitCodes(t *testing.T) {
 				t.Errorf("curl is not run with -q first: %q", args)
 			}
 		})
-	}
-}
-
-func TestInstallerCurlShimRecordsNotFound(t *testing.T) {
-	ok := newFakeHost()
-	if _, err := newHarness(t, ok).apply(testInputs()); err != nil {
-		t.Fatal(err)
-	}
-	var mb string
-	for _, c := range ok.calls {
-		if c.cmd.Name == "munibot.apply" {
-			mb = c.cmd.Script
-		}
-	}
-	_, rest, _ := strings.Cut(mb, "<<'SHIM'\n")
-	shim, _, _ := strings.Cut(rest, "\nSHIM\n")
-	for _, c := range []struct {
-		code     string
-		rc       int
-		recorded bool
-	}{{"404", 22, true}, {"410", 22, true}, {"503", 22, false}} {
-		dir := fakeCurl(t, c.code, c.rc)
-		shimPath := filepath.Join(dir, "shim")
-		if err := os.WriteFile(shimPath, []byte(shim+"\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		notfound := filepath.Join(dir, "notfound")
-		cmd := exec.Command("sh", shimPath, "--fail", "https://example.test/x?sig=secret")
-		cmd.Env = []string{"REAL_CURL=" + filepath.Join(dir, "curl"), "SEED_NOTFOUND=" + notfound}
-		err := cmd.Run()
-		if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != c.rc {
-			t.Fatalf("%s: err = %v, want exit %d", c.code, err, c.rc)
-		}
-		got, statErr := os.ReadFile(notfound)
-		if (statErr == nil) != c.recorded {
-			t.Errorf("%s: recorded = %v, want %v", c.code, statErr == nil, c.recorded)
-		}
-		if c.recorded && string(got) != c.code+" https://example.test/x\n" {
-			t.Errorf("%s: recorded %q, want status and requested URL only", c.code, got)
-		}
 	}
 }

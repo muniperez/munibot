@@ -197,8 +197,30 @@ func TestVerifiedReleaseProceeds(t *testing.T) {
 	if releaseCheck(run.Plan).Status != seed.CheckPassed {
 		t.Fatalf("release check = %+v", releaseCheck(run.Plan))
 	}
-	if strings.Contains(hs.host.munibotApplyCmd, "MUNIBOT_RELEASE_DIR") {
+	cmd := hs.host.munibotApplyCmd
+	if strings.Contains(cmd, stagingRoot) {
 		t.Error("published install uses the local artifact path")
+	}
+	if !strings.Contains(cmd, `MUNIBOT_RELEASE_DIR="$dir" sh "$dir/install.sh"`) || strings.Contains(cmd, "SHIM") {
+		t.Error("published install does not run the installer offline from the verified files")
+	}
+}
+
+func TestInstallerWithoutOfflineModeBlocks(t *testing.T) {
+	hs, creates := newReleaseHarness(t)
+	old := "#!/bin/sh\n# installer that downloads again\n"
+	hs.release.assets[fmt.Sprintf(installScriptURL, "v1.2.3")] = old
+	in := testInputs()
+	in.Settings[SettingInstallerSHA256] = sha256Hex([]byte(old))
+	p, d, err := hs.engine.Plan(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := releaseCheck(p); c.Status != seed.CheckFailed || !strings.Contains(c.Detail, offlineInstallMarker) {
+		t.Fatalf("release check = %+v", c)
+	}
+	if _, err := hs.engine.Apply(context.Background(), seed.ApplyRequest{RunID: p.RunID, Digest: string(d)}); err == nil || *creates != 0 {
+		t.Fatalf("apply err = %v, creates = %d", err, *creates)
 	}
 }
 
@@ -210,7 +232,7 @@ func writeLocalRelease(t *testing.T) (archive, installer string) {
 	if err := os.WriteFile(archive, []byte("synthetic local archive"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(installer, []byte("#!/bin/sh\n# local installer\n"), 0o600); err != nil {
+	if err := os.WriteFile(installer, []byte("#!/bin/sh\n# local installer; reads MUNIBOT_RELEASE_DIR\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return archive, installer
@@ -264,7 +286,7 @@ func TestLocalArtifactPlanUploadAndInstall(t *testing.T) {
 	}
 	f := hs.host
 	want := map[string]string{
-		"install.sh":                       "#!/bin/sh\n# local installer\n",
+		"install.sh":                       "#!/bin/sh\n# local installer; reads MUNIBOT_RELEASE_DIR\n",
 		"munibot_1.2.3_linux_amd64.tar.gz": "synthetic local archive",
 		"checksums.txt":                    sha256Hex([]byte("synthetic local archive")) + "  munibot_1.2.3_linux_amd64.tar.gz\n",
 	}
@@ -279,7 +301,7 @@ func TestLocalArtifactPlanUploadAndInstall(t *testing.T) {
 	if f.stagedAtInstall != 3 {
 		t.Errorf("munibot.apply ran with %d staged artifacts", f.stagedAtInstall)
 	}
-	for _, s := range []string{`staged='` + stagingRoot + `/v1.2.3'`, `fetch() { cp "$staged/`, `MUNIBOT_RELEASE_DIR="$staged"`, "export MUNIBOT_RELEASE_DIR"} {
+	for _, s := range []string{`staged='` + stagingRoot + `/v1.2.3'`, `fetch() { cp "$staged/`, `MUNIBOT_RELEASE_DIR="$dir" sh "$dir/install.sh"`} {
 		if !strings.Contains(f.munibotApplyCmd, s) {
 			t.Errorf("munibot.apply script lacks %q", s)
 		}

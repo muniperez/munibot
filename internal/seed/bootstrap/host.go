@@ -216,31 +216,10 @@ func munibotStage(cfg *Config) *stage {
 					// it aside so nothing from the release runs before the
 					// post-install check.
 					`if [ -e `+configPath+` ]; then mv -f `+configPath+` `+configPath+`.seed-hold; fi`,
-					// The installer downloads the assets again; its curl is a
-					// shim that records a definitive not-found, which maps to
-					// operator action like fetch does.
-					`real_curl=$(command -v curl)`,
-					`install -d -m 0700 "$dir/bin"`,
-					`cat > "$dir/bin/curl" <<'SHIM'`,
-					`#!/bin/sh`,
-					// Record only the status and the requested URL; the effective
-					// URL after a redirect may carry a signed query string.
-					`out=$("$REAL_CURL" -q "$@" -w '%{http_code}') && exit 0`,
-					`rc=$?`,
-					`case "$out" in 404|410)`,
-					`  for a in "$@"; do case "$a" in https://*) printf '%s %s\n' "$out" "${a%%\?*}" > "$SEED_NOTFOUND"; break ;; esac; done ;;`,
-					`esac`,
-					`exit $rc`,
-					`SHIM`,
-					`chmod 0700 "$dir/bin/curl"`,
-					`PATH="$dir/bin:$PATH" REAL_CURL="$real_curl" SEED_NOTFOUND="$dir/notfound" sh "$dir/install.sh" "$tag" || {`,
-					`  rc=$?`,
-					`  if [ -s "$dir/notfound" ]; then`,
-					`    echo "pinned artifact not found (HTTP $(cat "$dir/notfound")) (release $tag); restore or publish the same artifact and resume, or create a new plan for a different pin" >&2`,
-					`    exit 4`,
-					`  fi`,
-					`  exit $rc`,
-					`}`,
+					// Install offline from the files verified above, in both
+					// release modes; the installer must not download them again.
+					`grep -q MUNIBOT_RELEASE_DIR "$dir/install.sh" || { echo "install.sh for $tag cannot install from verified files (MUNIBOT_RELEASE_DIR); pin a release whose installer supports it" >&2; exit 4; }`,
+					`MUNIBOT_RELEASE_DIR="$dir" sh "$dir/install.sh" "$tag"`,
 					`if ! verify_release "$cache" || ! cmp -s "$dir/munibot" /usr/local/bin/munibot; then`,
 					`  systemctl disable --now munibot.service >/dev/null 2>&1 || true`,
 					`  rm -f /usr/local/bin/munibot`,
