@@ -178,8 +178,10 @@ func (l *scriptedLauncher) Start(_ context.Context, r workers.LaunchRequest) (wo
 	l.mu.Unlock()
 	out := `{"type":"turn.completed"}` + "\n"
 	switch {
-	case slices.Contains(r.Args, "codex-auth"):
-		out = `{"tokens":"refreshed"}`
+	case slices.Contains(r.Args, "codex-seed") && slices.Contains(r.Args, "exec"):
+		// Play the seed script: the session's login follows the marker.
+		marker := r.Args[slices.Index(r.Args, "codex-seed")+1]
+		out += marker + "\n" + refreshedCodexLogin
 	case slices.Contains(r.Args, "--version"):
 		out = "codex-cli 0.172.0\n"
 	case slices.Contains(r.Args, "login"):
@@ -187,6 +189,8 @@ func (l *scriptedLauncher) Start(_ context.Context, r workers.LaunchRequest) (wo
 	}
 	return &scriptedProcess{out: io.NopCloser(strings.NewReader(out))}, nil
 }
+
+const refreshedCodexLogin = `{"tokens":{"access_token":"synthetic-a","refresh_token":"synthetic-r"}}`
 
 type scriptedProcess struct{ out io.ReadCloser }
 
@@ -202,8 +206,7 @@ func (p *scriptedProcess) Wait() error           { return nil }
 
 // Codex probes on the host with the daemon's PATH (so an npm shim finds
 // node). Sandbox sessions run without that PATH, in a tmpfs CODEX_HOME
-// seeded from the read-only credential mount, and write a refreshed login
-// back to home_dir. A launcher that is not the Docker sandbox launcher
+// that the daemon seeds from home_dir, and write a refreshed login back. A launcher that is not the Docker sandbox launcher
 // never gets full access.
 func TestCodexHostProbeAndSandboxSession(t *testing.T) {
 	// The host CLI is an npm-style shim whose interpreter is found on PATH.
@@ -267,10 +270,10 @@ func TestCodexHostProbeAndSandboxSession(t *testing.T) {
 	i := slices.Index(session.Args, filepath.Join(sandboxCLIDir, "codex"))
 	want := []string{"exec", "--json", "--sandbox", "workspace-write"}
 	if session.Executable != "/usr/bin/env" || session.Args[0] != "CODEX_HOME="+sandboxHome+"/.codex" || i < 0 ||
-		session.Args[i-1] != mount || !slices.Equal(session.Args[i+1:i+1+len(want)], want) {
+		session.Args[i-2] != "codex-seed" || !strings.HasPrefix(session.Args[i-1], "MUNIBOT-CODEX-AUTH-") || !slices.Equal(session.Args[i+1:i+1+len(want)], want) {
 		t.Fatalf("sandbox session = %q %q", session.Executable, session.Args)
 	}
-	if b, err := os.ReadFile(filepath.Join(accountHome, "auth.json")); err != nil || string(b) != `{"tokens":"refreshed"}` {
+	if b, err := os.ReadFile(filepath.Join(accountHome, "auth.json")); err != nil || string(b) != refreshedCodexLogin {
 		t.Fatalf("written-back login = %q, %v", b, err)
 	}
 }

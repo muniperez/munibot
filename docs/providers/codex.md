@@ -34,15 +34,27 @@ that account entitlements remain valid for a future run. `CODEX_API_KEY` and
 daemon's environment is never passed into a sandbox.
 
 Codex writes state under `CODEX_HOME`, so the home must be writable. A ChatGPT
-login also refreshes and rotates its tokens there. For a read-only credential
-mount, set `Config.CredentialDir` to the mount and `Home` to a separate writable
-directory. Each launch then copies `auth.json`, only when it is a regular file,
-into `Home`. With `Config.WriteBackDir` (the daemon-side account directory),
-each session's `auth.json` is read back through the launcher after the CLI
-exits. It replaces `WriteBackDir/auth.json` only when it is a regular file, at
-most 32 KiB, a JSON object, and changed. The replacement is atomic (temporary
-file and rename, `0600`) and never writes through a symlink. `munibot serve`
-uses this for sandboxes.
+login also refreshes and rotates its tokens there. When `Home` is a separate
+writable directory inside the launcher (a sandbox's tmpfs), set
+`Config.CredentialDir` to the daemon-side account directory. Each launch then
+reads `CredentialDir/auth.json` with `O_NOFOLLOW` relative to the opened
+directory, requires a regular file (checked with `fstat` on the opened file),
+reads at most 32 KiB, and sends it on stdin to a small `/bin/sh` script. The
+script writes it to a fresh `Home/auth.json` before it runs the CLI, so the
+login never appears in arguments. For sessions, the script prints a random
+marker line and the session's `auth.json` (only a regular file, never through a
+symlink) on stdout after the CLI exits. That happens in the same process,
+before teardown. The adapter strips this trailer before the output parser,
+then writes it back only if all of these hold:
+
+- it is a JSON object with an `OPENAI_API_KEY` or `tokens.access_token` and
+  `tokens.refresh_token`, at most 32 KiB;
+- the session changed it;
+- the stored file still equals the session's seed (compare-and-swap), so a
+  stale copy never overwrites a newer operator login.
+
+The write is a `0600` temporary file renamed in the same directory, and never
+writes through a symlink. `munibot serve` uses this for sandboxes.
 
 A rotated refresh token invalidates the old one, so concurrent sessions on one
 login could log the account out. Set `Config.SessionLock` to one
@@ -50,9 +62,12 @@ login could log the account out. Set `Config.SessionLock` to one
 held from a session's launch until its process is confirmed stopped, and the
 write-back happens before release. When `Config.CleanupUncertain` classifies
 the `Wait` error as uncertain, or `Wait` fails after a failed `Kill`, the lock
-stays held until a later `Kill` succeeds. Probes (`--version`, `login status`)
-are not serialized. The lock is in-process only. See
-[operations](../operations.md) for the residual risk after a restart.
+stays held and the adapter keeps retrying `Kill` (backing off to once a minute)
+until one succeeds. A Docker sandbox kill succeeds once the container is
+gone or stopped, so the lock is also released after recovery stops the
+sandbox. Probes (`--version`, `login status`) are not serialized. The lock is
+in-process only. See [operations](../operations.md) for the residual risk
+after a restart.
 
 The adapter passes prompts through stdin and uses `--sandbox workspace-write`
 with `-c 'approval_policy="never"'`. With `Config.ContainerSandbox` it uses

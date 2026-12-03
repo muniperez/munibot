@@ -125,9 +125,9 @@ func buildRegistrations(cfg config.Workers, log *slog.Logger) ([]routing.Registr
 			// runs in the writable tmpfs home seeded from the mount.
 			box.credDir, box.home = box.home, sandboxHome
 		case a.Provider == "codex":
-			// Codex runs in a writable tmpfs CODEX_HOME seeded from the
-			// read-only mount; a refreshed login is written back to home_dir.
-			box.credDir, box.home, box.writeBack = box.home, sandboxHome+"/.codex", a.HomeDir
+			// Codex runs in a writable tmpfs CODEX_HOME that the daemon
+			// seeds from home_dir; a refreshed login is written back there.
+			box.credDir, box.home = a.HomeDir, sandboxHome+"/.codex"
 		}
 		regs = append(regs, routing.Registration{
 			Account: a.ID, Transport: providerSpecs[a.Provider].transport, Probe: probe,
@@ -146,7 +146,8 @@ func buildRegistrations(cfg config.Workers, log *slog.Logger) ([]routing.Registr
 type accountWorker struct {
 	config.Account
 	executable, home, probeDir string
-	// credDir is a read-only stored login that seeds home (Copilot, Codex).
+	// credDir is the stored login that seeds home: the read-only mount for
+	// Copilot, the daemon-side home_dir for Codex.
 	credDir string
 	// verifiedAt is the attestation time for the account's version and
 	// adapter transport; adapters that carry verification metadata get it.
@@ -159,9 +160,6 @@ type accountWorker struct {
 	// account's configured home) keys it identically for host and sandbox.
 	auth      *acp.AuthCache
 	authScope string
-	// writeBack is the daemon-side account home that receives a sandbox
-	// session's refreshed login (Codex only).
-	writeBack string
 	// codexLock serializes the account's Codex sessions (Codex only).
 	codexLock *codex.AccountLock
 }
@@ -183,7 +181,7 @@ func (a accountWorker) build(launch workers.Launcher, log *slog.Logger) (workers
 		}
 		return asWorker(codex.New(codex.Config{
 			Executable: a.executable, CLIVersion: a.Version, CredentialRef: ref, Home: a.home, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log,
-			EnvAllowlist: env, CredentialDir: a.credDir, WriteBackDir: a.writeBack, ContainerSandbox: dockerLauncher(launch), SessionLock: a.codexLock,
+			EnvAllowlist: env, CredentialDir: a.credDir, ContainerSandbox: dockerLauncher(launch), SessionLock: a.codexLock,
 			CleanupUncertain: func(err error) bool { return errors.Is(err, docker.ErrCleanupUncertain) },
 			Verification:     codex.Verification{At: a.verifiedAt, TestedRange: a.Version},
 		}))

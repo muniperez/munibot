@@ -2,15 +2,16 @@
 package codex
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -50,17 +51,14 @@ type Config struct {
 	// session runs with CODEX_HOME=Home (through env(1)) and the variable is
 	// never taken from the launcher's environment.
 	Home string
-	// CredentialDir, when set, is a (typically read-only) directory in the
-	// launcher's filesystem holding the account's stored login. Each launch
-	// first copies its auth.json, when it is a regular file, into Home, which
-	// must then be writable and differ from CredentialDir.
+	// CredentialDir, when set, is the daemon-side account directory holding
+	// the stored login, for a launcher (a sandbox) whose Home is a separate
+	// writable directory. Each launch reads CredentialDir/auth.json without
+	// following symlinks and seeds Home with it through stdin. After each
+	// session, the session's auth.json, collected from the same process,
+	// atomically replaces CredentialDir/auth.json when it is a valid login,
+	// changed, and the stored login still equals the session's seed.
 	CredentialDir string
-	// WriteBackDir, with CredentialDir, is the daemon-side account directory
-	// behind CredentialDir. After each session, the session's auth.json is
-	// read back through the launcher and, when it is a regular file, at most
-	// maxAuthBytes, a JSON object and changed, atomically replaces
-	// WriteBackDir/auth.json, so a refreshed ChatGPT login persists.
-	WriteBackDir string
 	// ContainerSandbox reports that Launcher runs Codex inside an external
 	// sandbox (a MuniBot Docker container) that is the isolation boundary.
 	// Codex's own bubblewrap sandbox cannot create namespaces in an
@@ -143,12 +141,11 @@ func New(cfg Config) (*headless.Worker, error) {
 		}
 		sandboxMode = "danger-full-access"
 	}
-	if cfg.CredentialDir != "" || cfg.WriteBackDir != "" {
-		if cfg.Home == "" || cfg.CredentialDir == "" || !filepath.IsAbs(cfg.CredentialDir) || filepath.Clean(cfg.CredentialDir) != cfg.CredentialDir ||
-			cfg.CredentialDir == cfg.Home || cfg.WriteBackDir != "" && (!filepath.IsAbs(cfg.WriteBackDir) || filepath.Clean(cfg.WriteBackDir) != cfg.WriteBackDir) {
+	if cfg.CredentialDir != "" {
+		if cfg.Home == "" || !filepath.IsAbs(cfg.CredentialDir) || filepath.Clean(cfg.CredentialDir) != cfg.CredentialDir || cfg.CredentialDir == cfg.Home {
 			return nil, &workers.Error{
 				Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderCodex,
-				Transport: Transport, Diagnostic: "Codex credential directories must be clean absolute paths, used with a separate home",
+				Transport: Transport, Diagnostic: "the Codex credential directory must be a clean absolute path, used with a separate home",
 			}
 		}
 	}
@@ -165,7 +162,7 @@ func New(cfg Config) (*headless.Worker, error) {
 		if log == nil {
 			log = slog.New(slog.DiscardHandler)
 		}
-		launcher = homeLauncher{next: launcher, executable: cfg.Executable, home: cfg.Home, credDir: cfg.CredentialDir, writeBack: cfg.WriteBackDir, log: log}
+		launcher = homeLauncher{next: launcher, executable: cfg.Executable, home: cfg.Home, authDir: cfg.CredentialDir, log: log}
 	}
 	return headless.New(headless.Spec{
 		Provider:      workers.ProviderCodex,
@@ -559,35 +556,38 @@ func usageItems(usage *struct {
 	}}}
 }
 
-// homeLauncher runs the pinned CLI as `env CODEX_HOME=<home> <cli> ...`,
-// seeding home from credDir first when set.
+// homeLauncher runs the pinned CLI as `env CODEX_HOME=<home> <cli> ...`.
+// With authDir it also seeds home with the account's login through stdin and,
+// for sessions, collects the session's login for write-back.
 type homeLauncher struct {
 	next       workers.Launcher
 	executable string
 	home       string
-	credDir    string
-	writeBack  string
+	authDir    string
 	log        *slog.Logger
 }
 
 const (
 	envBinary   = "/usr/bin/env"
 	shellBinary = "/bin/sh"
-	// maxAuthBytes bounds the auth.json read back from a session.
+	// maxAuthBytes bounds every auth.json MuniBot reads or writes.
 	maxAuthBytes = 32 << 10
+	authFile     = "auth.json"
 )
 
-// seedAuth copies "$1/auth.json" into CODEX_HOME when it is a regular file
-// (never through a symlink), then runs the CLI. Paths are arguments, never
-// interpolated into the script.
-const seedAuth = `set -e; umask 077; mkdir -p "$CODEX_HOME"; ` +
-	`if [ -f "$1/auth.json" ] && [ ! -L "$1/auth.json" ]; then rm -f "$CODEX_HOME/auth.json"; cat "$1/auth.json" > "$CODEX_HOME/auth.json"; fi; ` +
-	`shift; exec "$@"`
-
-// readAuth prints CODEX_HOME/auth.json, up to one byte over the cap, only
-// when it is a regular file and not a symlink.
-var readAuth = `f="$CODEX_HOME/auth.json"; if [ -f "$f" ] && [ ! -L "$f" ]; then exec head -c ` +
-	strconv.Itoa(maxAuthBytes+1) + ` -- "$f"; fi; exit 3`
+// seedAuth reads "<length>\n<auth.json bytes>" from stdin (dd reads one byte
+// at a time, so the CLI keeps the rest of stdin) into a fresh
+// CODEX_HOME/auth.json, then runs the CLI. With a marker ($1), it runs the
+// CLI as a child and, once it exits, prints the marker line and the session's
+// auth.json (only a regular file, never through a symlink) on stdout, so the
+// login is collected in the same process, before teardown. Paths and the
+// marker are arguments, never interpolated into the script.
+var seedAuth = `umask 077; mkdir -p "$CODEX_HOME" || exit 97; IFS= read -r n || exit 97; ` +
+	`case $n in ''|*[!0-9]*) exit 97;; esac; [ "$n" -le ` + strconv.Itoa(maxAuthBytes) + ` ] || exit 97; ` +
+	`rm -f "$CODEX_HOME/auth.json" || exit 97; ` +
+	`if [ "$n" -gt 0 ]; then dd bs=1 count="$n" of="$CODEX_HOME/auth.json" 2>/dev/null || exit 97; fi; ` +
+	`m=$1; shift; [ -n "$m" ] || exec "$@"; "$@"; rc=$?; printf '%s\n' "$m"; f="$CODEX_HOME/auth.json"; ` +
+	`if [ -f "$f" ] && [ ! -L "$f" ]; then head -c ` + strconv.Itoa(maxAuthBytes+1) + ` -- "$f"; fi; exit $rc`
 
 func (l homeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (workers.Process, error) {
 	if req.Executable != l.executable {
@@ -596,108 +596,206 @@ func (l homeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (wor
 			Transport: Transport, Diagnostic: "launch executable is not the pinned Codex CLI",
 		}
 	}
-	session := len(req.Args) > 0 && req.Args[0] == "exec"
 	req.EnvAllowlist = slices.DeleteFunc(slices.Clone(req.EnvAllowlist), func(n string) bool { return n == "CODEX_HOME" })
 	cli := append([]string{l.executable}, req.Args...)
 	prefix := []string{"CODEX_HOME=" + l.home}
-	if l.credDir != "" {
-		prefix = append(prefix, shellBinary, "-c", seedAuth, "codex-seed", l.credDir)
+	var seed []byte
+	var seeded bool
+	var marker string
+	if l.authDir != "" {
+		var err error
+		if seed, seeded, err = readAccountAuth(l.authDir); err != nil {
+			return nil, &workers.Error{
+				Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderCodex,
+				Transport: Transport, Diagnostic: "read the account's stored Codex login", Cause: err,
+			}
+		}
+		if len(req.Args) > 0 && req.Args[0] == "exec" {
+			marker = newMarker()
+		}
+		prefix = append(prefix, shellBinary, "-c", seedAuth, "codex-seed", marker)
 	}
 	req.Args = append(prefix, cli...)
 	req.Executable = envBinary
 	proc, err := l.next.Start(ctx, req)
-	if err != nil || !session || l.writeBack == "" {
+	if err != nil || l.authDir == "" {
 		return proc, err
 	}
-	return &writeBackProcess{Process: proc, l: l, dir: req.WorkingDir}, nil
+	// A failed write makes the script exit before the CLI runs.
+	if _, err := proc.Stdin().Write(append([]byte(strconv.Itoa(len(seed))+"\n"), seed...)); err != nil {
+		l.log.Debug("Codex login was not seeded", slog.Any("error", err))
+	}
+	if marker == "" {
+		return proc, nil
+	}
+	return &writeBackProcess{
+		Process: proc, l: l, seed: seed, seeded: seeded,
+		out: &authSplitter{src: proc.Stdout(), r: bufio.NewReader(proc.Stdout()), marker: []byte(marker + "\n"), lineStart: true},
+	}, nil
 }
 
-// writeBackProcess persists the session's refreshed login once the CLI has
-// exited, before the caller (and the session lock) sees the exit.
+func newMarker() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return "MUNIBOT-CODEX-AUTH-" + hex.EncodeToString(b[:])
+}
+
+// authSplitter passes the CLI's stdout through until a line equal to the
+// marker, then captures the rest (the session's auth.json) and reports EOF,
+// so the login never reaches the output parser or logs.
+type authSplitter struct {
+	src       io.ReadCloser
+	r         *bufio.Reader
+	marker    []byte
+	lineStart bool
+
+	mu    sync.Mutex
+	done  bool
+	found bool
+	auth  []byte
+	err   error
+}
+
+func (s *authSplitter) Read(p []byte) (int, error) {
+	s.mu.Lock()
+	done := s.done
+	s.mu.Unlock()
+	if done {
+		return 0, io.EOF
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if s.lineStart {
+		// Only bytes matching the marker so far are held back.
+		for i := 1; i <= len(s.marker); i++ {
+			b, _ := s.r.Peek(i)
+			if len(b) < i || b[i-1] != s.marker[i-1] {
+				break
+			}
+			if i == len(s.marker) {
+				_, _ = s.r.Discard(i)
+				auth, err := io.ReadAll(io.LimitReader(s.r, maxAuthBytes+1))
+				if err == nil {
+					_, err = io.Copy(io.Discard, s.r)
+				}
+				s.mu.Lock()
+				s.done, s.found, s.auth, s.err = true, true, auth, err
+				s.mu.Unlock()
+				return 0, io.EOF
+			}
+		}
+	}
+	if s.r.Buffered() == 0 {
+		if _, err := s.r.Peek(1); err != nil {
+			return 0, err
+		}
+	}
+	buf, _ := s.r.Peek(min(s.r.Buffered(), len(p)))
+	n := len(buf)
+	if i := bytes.IndexByte(buf, '\n'); i >= 0 {
+		n = i + 1
+	}
+	copy(p, buf[:n])
+	_, _ = s.r.Discard(n)
+	s.lineStart = buf[n-1] == '\n'
+	return n, nil
+}
+
+func (s *authSplitter) Close() error { return s.src.Close() }
+
+func (s *authSplitter) result() ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case !s.found:
+		return nil, errors.New("session ended without returning its login")
+	case s.err != nil:
+		return nil, fmt.Errorf("read the session's login: %w", s.err)
+	}
+	return s.auth, nil
+}
+
+// writeBackProcess persists the session's login once the CLI has exited,
+// before the caller (and the session lock) sees the exit.
 type writeBackProcess struct {
 	workers.Process
-	l    homeLauncher
-	dir  string
-	once sync.Once
+	l      homeLauncher
+	out    *authSplitter
+	seed   []byte
+	seeded bool
+	once   sync.Once
 }
+
+func (p *writeBackProcess) Stdout() io.ReadCloser { return p.out }
 
 func (p *writeBackProcess) Wait() error {
 	err := p.Process.Wait()
 	p.once.Do(func() {
-		if wbErr := p.l.persistAuth(p.dir); wbErr != nil {
-			p.l.log.Warn("Codex login was not written back", slog.Any("error", wbErr))
+		data, rerr := p.out.result()
+		if rerr == nil {
+			rerr = writeBackAuth(p.l.authDir, p.seed, p.seeded, data)
+		}
+		if rerr != nil {
+			p.l.log.Warn("Codex login was not written back", slog.Any("error", rerr))
 		}
 	})
 	return err
 }
 
-func (l homeLauncher) persistAuth(dir string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	out, err := captureProbe(ctx, l.next, workers.LaunchRequest{
-		Executable: envBinary, WorkingDir: dir,
-		Args: []string{"CODEX_HOME=" + l.home, shellBinary, "-c", readAuth, "codex-auth"},
-	})
-	if err != nil {
+var errLoginChanged = errors.New("the account's stored login changed during the session; keeping it")
+
+// writeBackAuth replaces dir/auth.json with data when data is a valid login
+// that the session changed, and the stored login still equals the session's
+// seed (compare-and-swap), so a stale copy never overwrites a newer login.
+func writeBackAuth(dir string, seed []byte, seeded bool, data []byte) error {
+	if err := validateAuth(data); err != nil {
 		return err
 	}
-	if out.waitErr != nil {
-		return fmt.Errorf("read session auth.json: %w", out.waitErr)
+	if seeded && bytes.Equal(seed, data) {
+		return nil
 	}
-	return writeAuth(l.writeBack, []byte(out.stdout))
+	return replaceAccountAuth(dir, seed, seeded, data)
 }
 
-// writeAuth atomically replaces dir/auth.json with data when data is a
-// bounded JSON object that differs from the current regular file. It never
-// writes through a symlink.
-func writeAuth(dir string, data []byte) error {
+// validateAuth accepts a bounded JSON object holding an API key or a
+// ChatGPT login's access and refresh tokens.
+func validateAuth(data []byte) error {
 	if len(data) == 0 || len(data) > maxAuthBytes {
 		return fmt.Errorf("session auth.json is empty or over %d bytes", maxAuthBytes)
 	}
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(data, &obj); err != nil {
-		return fmt.Errorf("session auth.json is not a JSON object: %w", err)
+	var auth struct {
+		APIKey *string `json:"OPENAI_API_KEY"`
+		Tokens *struct {
+			Access  string `json:"access_token"`
+			Refresh string `json:"refresh_token"`
+		} `json:"tokens"`
 	}
-	target := filepath.Join(dir, "auth.json")
-	if fi, err := os.Lstat(target); err == nil {
-		if !fi.Mode().IsRegular() {
-			return errors.New("account auth.json is not a regular file")
-		}
-		if cur, err := os.ReadFile(target); err == nil && bytes.Equal(cur, data) {
-			return nil
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return err
+	if !bytes.HasPrefix(bytes.TrimLeft(data, " \t\r\n"), []byte("{")) {
+		return errors.New("session auth.json is not a JSON object")
 	}
-	tmp, err := os.CreateTemp(dir, ".auth.json-*")
-	if err != nil {
-		return err
+	if err := json.Unmarshal(data, &auth); err != nil {
+		return errors.New("session auth.json is not a valid Codex login")
 	}
-	defer os.Remove(tmp.Name())
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
+	if auth.APIKey != nil && *auth.APIKey != "" || auth.Tokens != nil && auth.Tokens.Access != "" && auth.Tokens.Refresh != "" {
+		return nil
 	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), target)
+	return errors.New("session auth.json holds neither an API key nor ChatGPT tokens")
 }
 
 // AccountLock serializes the sessions of one Codex account. The zero value is
 // not usable; create it with NewAccountLock.
-type AccountLock struct{ ch chan struct{} }
+type AccountLock struct {
+	ch chan struct{}
+	// retry is the first delay between kills that confirm an uncertain
+	// process stopped; it doubles up to a minute.
+	retry time.Duration
+}
 
 // NewAccountLock returns an unlocked AccountLock.
-func NewAccountLock() *AccountLock { return &AccountLock{ch: make(chan struct{}, 1)} }
+func NewAccountLock() *AccountLock {
+	return &AccountLock{ch: make(chan struct{}, 1), retry: time.Second}
+}
 
 // start holds the lock from launch until the process is confirmed stopped.
 // Waiting for the lock is bounded by ctx.
@@ -723,9 +821,8 @@ func (l *AccountLock) start(ctx context.Context, next workers.Launcher, req work
 
 // lockedProcess releases the account lock once Wait confirms the process
 // exited. When the exit is uncertain (Wait's error is classified uncertain,
-// or Wait failed after a failed Kill), the lock stays held until a later
-// Kill succeeds; otherwise until the daemon restarts and recovery
-// reconciles the sandbox.
+// or Wait failed after a failed Kill), the lock stays held until a Kill
+// succeeds; a background retry keeps killing until then.
 type lockedProcess struct {
 	workers.Process
 	lock        *AccountLock
@@ -759,10 +856,29 @@ func (p *lockedProcess) Wait() error {
 	}
 	p.waited = true
 	p.uncertain = err != nil && (p.killFailed || p.isUncertain != nil && p.isUncertain(err))
-	if !p.uncertain {
+	if p.uncertain {
+		go p.confirmStopped()
+	} else {
 		p.releaseLocked()
 	}
 	return err
+}
+
+// confirmStopped retries Kill until it succeeds. A Docker sandbox kill
+// succeeds once the container is gone or not running, so this also releases
+// the lock after recovery (or anything else) stops the sandbox.
+func (p *lockedProcess) confirmStopped() {
+	delay := p.lock.retry
+	for {
+		time.Sleep(delay)
+		p.mu.Lock()
+		pending := p.uncertain
+		p.mu.Unlock()
+		if !pending || p.Kill() == nil {
+			return
+		}
+		delay = min(2*delay, time.Minute)
+	}
 }
 
 func (p *lockedProcess) releaseLocked() {
