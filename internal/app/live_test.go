@@ -232,17 +232,48 @@ func runLive(t *testing.T, root, artifacts, image string, p liveProvider) {
 		jobs, _ := store.Jobs().ListJobs(ctx, ws, ports.JobFilter{Limit: 10})
 		for _, j := range jobs {
 			if j.State == domain.JobFailed || j.State == domain.JobBlocked {
+				liveLogJob(t, store, j)
 				t.Fatalf("job %s: %s (hold %q, failure %q); logs: %s", j.ID, j.State, j.HoldReason, j.FailureCode, logFile.Name())
 			}
 		}
 		select {
 		case <-ctx.Done():
+			for _, j := range jobs {
+				liveLogJob(t, store, j)
+			}
 			t.Fatalf("no draft PR before timeout; jobs = %+v (logs: %s)", jobs, logFile.Name())
 		case <-time.After(time.Second):
 		}
 	}
 	shutdown()
 	liveNoLeftovers(t, instance, network)
+}
+
+// liveLogJob records a non-published job's tasks and review/integration
+// artifacts (verdicts, findings, corrective evidence) before the test
+// database is torn down, so live failures can be diagnosed.
+func liveLogJob(t *testing.T, store ports.Store, j domain.Job) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 10*time.Second)
+	defer cancel()
+	tasks, err := store.Subtasks().ListSubtasks(ctx, j.WorkspaceID, j.ID)
+	if err != nil {
+		t.Logf("job %s: list tasks: %v", j.ID, err)
+	}
+	for _, task := range tasks {
+		t.Logf("job %s task %s round %d: %s parent %s result %s", j.ID, task.Key, task.CorrectiveRound, task.State, task.ParentSHA, task.ResultSHA)
+	}
+	artifacts, err := store.Artifacts().ListArtifacts(ctx, j.WorkspaceID, j.ID)
+	if err != nil {
+		t.Logf("job %s: list artifacts: %v", j.ID, err)
+	}
+	for _, a := range artifacts {
+		if a.Kind != domain.ArtifactReview && a.Kind != domain.ArtifactCommit {
+			continue
+		}
+		attrs, _ := json.Marshal(a.Attributes)
+		t.Logf("job %s artifact %s %q ref %s: %s", j.ID, a.Kind, a.Summary, a.Ref, attrs)
+	}
 }
 
 // liveNoLeftovers requires every work sandbox of instance and its network to

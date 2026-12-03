@@ -87,13 +87,13 @@ func (s Service) Integrate(ctx context.Context, f domain.Fence, taskID domain.Su
 			}
 			return j, err
 		}
-		result, err := s.prepare(ctx, j, p, selected, artifacts)
+		result, err := s.prepare(ctx, j, p, selected)
 		if err != nil {
 			if errors.Is(err, domain.ErrConflict) {
 				return s.blockIntegration(ctx, j, f, "integration_conflict")
 			}
 			if errors.Is(err, domain.ErrPermissionDenied) || domain.CodeOf(err) == "invalid_task_history" ||
-				domain.CodeOf(err) == "task_result_mismatch" || domain.CodeOf(err) == "empty_task_unverified" {
+				domain.CodeOf(err) == "task_result_mismatch" {
 				return s.blockIntegration(ctx, j, f, domain.CodeOf(err))
 			}
 			return j, err
@@ -171,7 +171,7 @@ func scopedToPlan(paths []string, plan domain.Plan) bool {
 	return true
 }
 
-func (s Service) prepare(ctx context.Context, j domain.Job, p domain.Project, t domain.Subtask, artifacts []domain.Artifact) (string, error) {
+func (s Service) prepare(ctx context.Context, j domain.Job, p domain.Project, t domain.Subtask) (string, error) {
 	actual, err := s.Refs.ResolveRef(ctx, p.Repository, TaskBranch(j.ID, t.ID.String()))
 	if err != nil {
 		return "", fmt.Errorf("resolve successful task ref: %w", err)
@@ -208,12 +208,12 @@ func (s Service) prepare(ctx context.Context, j domain.Job, p domain.Project, t 
 	if err != nil {
 		return "", err
 	}
-	if n == 0 && !slices.ContainsFunc(artifacts, func(a domain.Artifact) bool {
-		return a.Kind == domain.ArtifactCheckResult && a.Ref == t.ResultSHA &&
-			a.Attributes["task"] == t.ID.String() && a.Attributes["task_version"] == strconv.FormatInt(t.Version, 10) &&
-			a.Attributes["acceptance"] == "verified"
-	}) {
-		return "", precondition("empty_task_unverified", "an empty task result requires verified acceptance evidence")
+	if n == 0 {
+		// An empty result (for example a corrective task that found nothing to
+		// change) integrates as a no-op: the intent records the unchanged head,
+		// so no empty merge commit is created. Validation of the full candidate
+		// diff remains the gate before publication.
+		return j.HeadSHA, nil
 	}
 	result, err := s.Git.PrepareMerge(ctx, p.Repository, j.HeadSHA, t.ResultSHA, t.Key)
 	if err != nil {

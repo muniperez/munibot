@@ -6,9 +6,11 @@ cancelled on lease loss. Task dispatch and approval decisions are separate.
 - `Integrate` accepts a persisted successful task result on its deterministic
   `TaskBranch`. It verifies each commit and both sides of any rename, writes a
   recovery intent, then compares and swaps the job ref. It reconciles the
-  previous intent before starting another integration. Empty task results
-  require a trusted `ArtifactCheckResult` matching the result SHA, with
-  attributes `task`, `task_version`, and `acceptance=verified`.
+  previous intent before starting another integration. An empty task result
+  (original or corrective) integrates as a no-op: the intent records the
+  unchanged head, no merge commit is created, and the task becomes
+  integrated. Validation of the full candidate then gates publication, and
+  a candidate with no net change fails with `no_changes`.
 - `Validate` runs trusted configured checks in order and reviews the same
   pinned SHA. Configure a redactor for diffs, findings, and check output.
   At most two corrective rounds are persisted using the approved task
