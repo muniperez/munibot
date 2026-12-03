@@ -50,9 +50,19 @@ func TestCapabilitiesRequireAuthAndExactVersionAndRemainUnverified(t *testing.T)
 			wantErr:  workers.ErrAuthenticationRequired,
 		},
 		{
-			name:        "API key login is not subscription auth",
+			name:        "stored API key login",
 			version:     "codex-cli " + VerifiedCLIVersion,
-			loginOutput: "Logged in using API key",
+			loginOutput: "Logged in using an API key - sk-***",
+		},
+		{
+			name:        "stored API key login, newer wording",
+			version:     "codex-cli " + VerifiedCLIVersion,
+			loginOutput: "API key configured - ***",
+		},
+		{
+			name:        "unrecognized login mode",
+			version:     "codex-cli " + VerifiedCLIVersion,
+			loginOutput: "Not logged in",
 			wantErr:     workers.ErrAuthenticationRequired,
 		},
 		{
@@ -228,7 +238,7 @@ func TestResumeNeedsSessionKeyAndUsesNativeResume(t *testing.T) {
 	}
 	req := headlessRequest()
 	req.Resume = &workers.SessionReference{ID: "native-thread"}
-	cmd, err := buildCommand(req)
+	cmd, err := buildCommand(req, "workspace-write")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +273,7 @@ func TestNewRequiresIsolatedCodexHome(t *testing.T) {
 func TestBuildCommandValidatesModelArgument(t *testing.T) {
 	req := headlessRequest()
 	req.Model = "gpt-6.1-codex"
-	cmd, err := buildCommand(req)
+	cmd, err := buildCommand(req, "workspace-write")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +281,7 @@ func TestBuildCommandValidatesModelArgument(t *testing.T) {
 		t.Fatalf("model argument missing: %q", cmd.Args)
 	}
 	req.Model = "--dangerously-bypass-approvals-and-sandbox"
-	if _, err := buildCommand(req); err == nil {
+	if _, err := buildCommand(req, "workspace-write"); err == nil {
 		t.Fatal("invalid model name was accepted")
 	}
 }
@@ -464,8 +474,10 @@ type fakeLauncher struct {
 	loginStderr   string
 	loginErr      error
 	sessionOutput string
-	requests      []workers.LaunchRequest
-	sessionInput  *captureStdin
+	// sessionGate, when set, holds session output until it is closed.
+	sessionGate  chan struct{}
+	requests     []workers.LaunchRequest
+	sessionInput *captureStdin
 }
 
 func (l *fakeLauncher) Start(_ context.Context, req workers.LaunchRequest) (workers.Process, error) {
@@ -486,9 +498,13 @@ func (l *fakeLauncher) Start(_ context.Context, req workers.LaunchRequest) (work
 	default:
 		stdout = l.sessionOutput
 		l.sessionInput = &captureStdin{}
+		var out io.Reader = strings.NewReader(stdout)
+		if l.sessionGate != nil {
+			out = gatedReader{gate: l.sessionGate, r: out}
+		}
 		return &fakeProcess{
 			stdin:  l.sessionInput,
-			stdout: io.NopCloser(strings.NewReader(stdout)),
+			stdout: io.NopCloser(out),
 			stderr: io.NopCloser(strings.NewReader(stderr)),
 		}, nil
 	}
@@ -583,4 +599,142 @@ func TestHomeSetsCodexHomeForProbesAndSessions(t *testing.T) {
 	if _, err := New(Config{Executable: "/synthetic/codex", CLIVersion: VerifiedCLIVersion, CredentialRef: testCredential, Home: "rel"}); err == nil {
 		t.Fatal("relative home accepted")
 	}
+}
+
+func TestContainerSandboxRunsWithFullAccessInsideTheContainer(t *testing.T) {
+	for _, tt := range []struct {
+		container bool
+		want      string
+	}{{false, "workspace-write"}, {true, "danger-full-access"}} {
+		launcher := &fakeLauncher{
+			version: "codex-cli " + VerifiedCLIVersion, loginOutput: "Logged in using ChatGPT",
+			sessionOutput: `{"type":"turn.completed"}` + "\n",
+		}
+		worker, err := New(Config{
+			Executable: "/synthetic/codex", CLIVersion: VerifiedCLIVersion, CredentialRef: testCredential,
+			Launcher: envUnwrap{t: t, home: "/run/munibot/credentials/codex", next: launcher}, Home: "/run/munibot/credentials/codex", ContainerSandbox: tt.container,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runSession(t, worker)
+		run := launcher.lastExec(t)
+		want := []string{"exec", "--json", "--sandbox", tt.want, "-c", `approval_policy="never"`, "-"}
+		if !slices.Equal(run.Args, want) {
+			t.Errorf("container=%v: args = %q, want %q", tt.container, run.Args, want)
+		}
+	}
+}
+
+func TestSessionLockSerializesSessionsButNotProbes(t *testing.T) {
+	lock := NewAccountLock()
+	gate := make(chan struct{})
+	launcher := &fakeLauncher{
+		version: "codex-cli " + VerifiedCLIVersion, loginOutput: "Logged in using ChatGPT",
+		sessionOutput: `{"type":"turn.completed"}` + "\n", sessionGate: gate,
+	}
+	cfg := Config{
+		Executable: "/synthetic/codex", CLIVersion: VerifiedCLIVersion, CredentialRef: testCredential,
+		Launcher: envUnwrap{t: t, home: "/run/munibot/credentials/codex", next: launcher}, Home: "/run/munibot/credentials/codex", SessionLock: lock,
+	}
+	first, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstDone := make(chan struct{})
+	go func() { defer close(firstDone); runSession(t, first) }()
+	waitFor(t, func() bool { return launcher.execCount() == 1 })
+
+	// The second adapter can still probe, but its session waits.
+	if _, err := second.Capabilities(context.Background()); err != nil {
+		t.Fatalf("probe blocked by the session lock: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	_, err = second.Start(ctx, sessionRequest(t))
+	cancel()
+	if err == nil || launcher.execCount() != 1 {
+		t.Fatalf("second session started while the first held the lock: err=%v execs=%d", err, launcher.execCount())
+	}
+
+	close(gate)
+	<-firstDone
+	runSession(t, second)
+	if launcher.execCount() != 2 {
+		t.Fatalf("execs = %d, want 2", launcher.execCount())
+	}
+}
+
+func sessionRequest(t *testing.T) workers.StartRequest {
+	t.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return workers.StartRequest{
+		Provider: workers.ProviderCodex, Transport: Transport, WorkspaceID: "workspace",
+		TaskID: "task", AttemptID: "attempt", WorkingDir: dir, Prompt: "synthetic prompt",
+		CredentialRef: testCredential,
+		Policy:        workers.PolicyContext{Role: workers.RoleDelegated, ApprovalMode: workers.ApprovalNone},
+	}
+}
+
+func runSession(t *testing.T, worker workers.Worker) {
+	t.Helper()
+	session, err := worker.Start(context.Background(), sessionRequest(t))
+	if err != nil {
+		t.Errorf("Start() error = %v", err)
+		return
+	}
+	for range session.Events() {
+	}
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not reached")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func (l *fakeLauncher) execCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, r := range l.requests {
+		if len(r.Args) > 0 && r.Args[0] == "exec" {
+			n++
+		}
+	}
+	return n
+}
+
+func (l *fakeLauncher) lastExec(t *testing.T) workers.LaunchRequest {
+	t.Helper()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := len(l.requests) - 1; i >= 0; i-- {
+		if len(l.requests[i].Args) > 0 && l.requests[i].Args[0] == "exec" {
+			return l.requests[i]
+		}
+	}
+	t.Fatal("no Codex session launched")
+	return workers.LaunchRequest{}
+}
+
+type gatedReader struct {
+	gate <-chan struct{}
+	r    io.Reader
+}
+
+func (g gatedReader) Read(p []byte) (int, error) {
+	<-g.gate
+	return g.r.Read(p)
 }

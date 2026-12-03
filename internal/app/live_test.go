@@ -38,9 +38,6 @@ type liveProvider struct {
 	name, pkg, bin, transport string
 	model                     string
 	hosts                     []string
-	// native globs the platform binary under the install directory, for a
-	// CLI whose npm shim needs node on PATH (host probes run without PATH).
-	native string
 	// login prepares the isolated account home; it skips the test when no
 	// credential is available.
 	login func(t *testing.T, root, exe, home string)
@@ -54,9 +51,8 @@ var liveProviders = []liveProvider{
 	},
 	{
 		name: "codex", pkg: "@openai/codex", bin: "codex", transport: "codex-exec", model: "gpt-5.5",
-		hosts:  []string{"chatgpt.com", "*.chatgpt.com", "api.openai.com", "*.openai.com"},
-		native: "node_modules/@openai/codex-*/vendor/*/bin/codex",
-		login:  liveCodexLogin,
+		hosts: []string{"chatgpt.com", "*.chatgpt.com", "api.openai.com", "*.openai.com"},
+		login: liveCodexLogin,
 	},
 }
 
@@ -355,18 +351,8 @@ func liveHostCLI(t *testing.T, root, artifacts string, p liveProvider) string {
 	}
 	dir := filepath.Join(root, ".local", "live-smoke", "cli")
 	exe := filepath.Join(dir, "node_modules", ".bin", p.bin)
-	resolve := func() string {
-		if p.native == "" {
-			return exe
-		}
-		m, _ := filepath.Glob(filepath.Join(dir, p.native))
-		if len(m) == 0 {
-			t.Fatalf("no native %s binary under %s", p.bin, dir)
-		}
-		return m[0]
-	}
 	if _, err := os.Stat(exe); err == nil {
-		return resolve()
+		return exe
 	}
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		t.Fatal(err)
@@ -383,7 +369,7 @@ func liveHostCLI(t *testing.T, root, artifacts string, p liveProvider) string {
 	cmd := exec.Command("npm", "ci", "--no-audit", "--no-fund")
 	cmd.Dir = dir
 	liveRun(t, filepath.Join(artifacts, "npm.log"), cmd)
-	return resolve()
+	return exe
 }
 
 func livePinnedVersion(t *testing.T, root, pkg string) string {
@@ -428,7 +414,8 @@ func liveCopilotLogin(t *testing.T, _, exe, home string) {
 }
 
 // liveCodexLogin copies a ChatGPT or API key login (MUNIBOT_LIVE_CODEX_AUTH,
-// default ~/.codex/auth.json) into the isolated CODEX_HOME.
+// default ~/.codex/auth.json) into the isolated CODEX_HOME. Sandboxes mount
+// that copy writable, so a token refresh never touches the source login.
 func liveCodexLogin(t *testing.T, _, _, home string) {
 	t.Helper()
 	src := os.Getenv("MUNIBOT_LIVE_CODEX_AUTH")

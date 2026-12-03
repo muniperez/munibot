@@ -26,14 +26,27 @@ allowlists. Credentials are not passed in arguments or task
 requests. The composer must mount that home with the narrowest feasible access
 and restrict network egress; a coding agent may read and exfiltrate credentials
 available to its process. Never mount a shared operator home into a task
-sandbox. `login status` must identify a ChatGPT login; API-key login is rejected
-to avoid silently using an API-billed route. This verifies only the local CLI
-mode and does not prove that account entitlements remain valid for a future run.
-`CODEX_API_KEY` and `OPENAI_API_KEY` are rejected from the environment
-allowlist.
+sandbox. `login status` must report a login stored in the home: ChatGPT, or an
+API key saved with `codex login --with-api-key` (an explicit operator choice of
+an API-billed route). This verifies only the local CLI mode and does not prove
+that account entitlements remain valid for a future run. `CODEX_API_KEY` and
+`OPENAI_API_KEY` are rejected from the environment allowlist, so a key in the
+daemon's environment is never passed into a sandbox.
+
+Codex writes state, and a ChatGPT login refreshes and rotates its tokens, under
+`CODEX_HOME`, so the home must be writable (`munibot serve` mounts the account's
+`credential_mount` read-write for Codex only). A rotated refresh token
+invalidates the old one, so concurrent sessions on one home could log the
+account out. Set `Config.SessionLock` to one `codex.NewAccountLock()` shared by
+every adapter on the same home: it holds the lock from a session's launch until
+its process is reaped. Probes (`--version`, `login status`) are not serialized.
 
 The adapter passes prompts through stdin and uses `--sandbox workspace-write`
-with `-c 'approval_policy="never"'`; Codex CLI 0.172.0 does not accept
+with `-c 'approval_policy="never"'`. With `Config.ContainerSandbox` (set by
+`munibot serve` for Docker sandbox sessions) it uses `--sandbox
+danger-full-access` instead: Codex's bubblewrap sandbox cannot create
+namespaces in an unprivileged container, and the MuniBot container (read-only
+root filesystem, dropped capabilities, egress proxy) is the isolation boundary. Codex CLI 0.172.0 does not accept
 `--ask-for-approval` in `codex exec`. This setting controls Codex's own command
 approval prompts; MuniBot's independent authorization and policy checks remain
 in force. The headless protocol cannot pause for MuniBot permission decisions,
@@ -52,7 +65,7 @@ provider credential and must not be stored in a repository or task prompt.
 | Capability | Status | Basis / limit |
 |---|---|---|
 | Headless JSONL events | Supported | `codex exec --json`; maps thread ID, agent messages, turn completion/failure, and token usage |
-| Workspace write sandbox | Supported | Uses documented `--sandbox workspace-write` |
+| Workspace write sandbox | Supported | Uses documented `--sandbox workspace-write`; `danger-full-access` inside a MuniBot Docker sandbox (`ContainerSandbox`) |
 | Permission request/pause | Unsupported | Non-interactive command uses `-c 'approval_policy="never"'` |
 | Resume | Supported only with session key | `codex exec resume <thread-id> -`; continuation still requires the same CLI home and worktree |
 | Token usage | Supported when reported | Provider-reported `turn.completed` input/output token fields |

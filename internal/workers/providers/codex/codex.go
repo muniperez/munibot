@@ -47,6 +47,17 @@ type Config struct {
 	// session runs with CODEX_HOME=Home (through env(1)) and the variable is
 	// never taken from the launcher's environment.
 	Home string
+	// ContainerSandbox reports that the launcher runs Codex inside an
+	// external sandbox (a MuniBot Docker container) that is the isolation
+	// boundary. Codex's own bubblewrap sandbox cannot create namespaces in an
+	// unprivileged container, so sessions then run with
+	// --sandbox danger-full-access; otherwise they use workspace-write.
+	ContainerSandbox bool
+	// SessionLock, when set, serializes this account's sessions (probes are
+	// not serialized). Share one lock among every adapter that uses the same
+	// writable CODEX_HOME, so concurrent sessions cannot race to refresh and
+	// rotate a ChatGPT login's tokens.
+	SessionLock *AccountLock
 	// Verification records the operator's attestation of a live smoke run of
 	// CLIVersion with this adapter. While zero, the registry will not select
 	// this worker.
@@ -97,9 +108,13 @@ func New(cfg Config) (*headless.Worker, error) {
 		if name == "CODEX_API_KEY" || name == "OPENAI_API_KEY" {
 			return nil, &workers.Error{
 				Kind: workers.ErrConfigurationInvalid, Provider: workers.ProviderCodex,
-				Transport: Transport, Diagnostic: "API-key environment credentials are not supported; use an isolated Codex login home",
+				Transport: Transport, Diagnostic: "API-key environment credentials are not supported; store the key in the isolated Codex home with `codex login --with-api-key`",
 			}
 		}
+	}
+	sandboxMode := "workspace-write"
+	if cfg.ContainerSandbox {
+		sandboxMode = "danger-full-access"
 	}
 	models, err := cloneModels(cfg.Models)
 	if err != nil {
@@ -117,7 +132,7 @@ func New(cfg Config) (*headless.Worker, error) {
 		Transport:     Transport,
 		CredentialRef: cfg.CredentialRef,
 		Executable:    cfg.Executable,
-		Launcher:      probeLauncher{next: launcher, allowedEnv: env, home: cfg.Home != ""},
+		Launcher:      probeLauncher{next: launcher, allowedEnv: env, home: cfg.Home != "", lock: cfg.SessionLock},
 		ProbeDir:      cfg.ProbeDir,
 		EnvAllowlist:  env,
 		ProbeArgs:     []string{probeArgs},
@@ -128,8 +143,10 @@ func New(cfg Config) (*headless.Worker, error) {
 			}
 			return result, err
 		},
-		AcceptVersion:  func(version string) bool { return version == cfg.CLIVersion },
-		BuildCommand:   buildCommand,
+		AcceptVersion: func(version string) bool { return version == cfg.CLIVersion },
+		BuildCommand: func(req headless.CommandRequest) (headless.Command, error) {
+			return buildCommand(req, sandboxMode)
+		},
 		NewParser:      func() headless.Parser { return headless.NewJSONLParser(codexMapper) },
 		SupportsResume: len(cfg.SessionIDKey) >= 32,
 		SessionIDKey:   append([]byte(nil), cfg.SessionIDKey...),
@@ -152,7 +169,7 @@ func New(cfg Config) (*headless.Worker, error) {
 			workers.EventRateLimited:      workers.Unknown,
 		},
 		UsageSignals:      []workers.SignalCapability{{Unit: "tokens", Source: "Codex CLI JSONL turn.completed event"}},
-		ControlLimits:     "Non-interactive mode does not mediate permission requests; execution uses the workspace-write sandbox and never approval.",
+		ControlLimits:     controlLimits(cfg.ContainerSandbox),
 		ResumeNote:        resumeNote(cfg.SessionIDKey),
 		AdapterVersion:    adapterVersion,
 		TestedRange:       cfg.Verification.TestedRange,
@@ -184,6 +201,13 @@ func cloneModels(models []workers.ModelCapability) ([]workers.ModelCapability, e
 		}
 	}
 	return out, nil
+}
+
+func controlLimits(container bool) string {
+	if container {
+		return "Non-interactive mode does not mediate permission requests; execution uses never approval and danger-full-access inside the MuniBot sandbox container, which is the isolation boundary."
+	}
+	return "Non-interactive mode does not mediate permission requests; execution uses the workspace-write sandbox and never approval."
 }
 
 func resumeSupport(key []byte) workers.Support {
@@ -240,6 +264,8 @@ type probeLauncher struct {
 	allowedEnv []string
 	// home reports that the next launcher sets CODEX_HOME itself.
 	home bool
+	// lock serializes session (non-probe) launches; nil does not.
+	lock *AccountLock
 }
 
 func (l probeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (workers.Process, error) {
@@ -260,7 +286,7 @@ func (l probeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (wo
 		}
 	}
 	if len(req.Args) != 1 || req.Args[0] != probeArgs {
-		return l.next.Start(ctx, req)
+		return l.lock.start(ctx, l.next, req)
 	}
 	versionReq := req
 	versionReq.Args = []string{"--version"}
@@ -282,7 +308,7 @@ func (l probeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (wo
 	if err != nil {
 		return nil, err
 	}
-	authenticated := authOut.waitErr == nil && isChatGPTLogin(authOut.text())
+	authenticated := authOut.waitErr == nil && isStoredLogin(authOut.text())
 	data, err := json.Marshal(probeStatus{Version: version, Authenticated: &authenticated})
 	if err != nil {
 		return nil, fmt.Errorf("encode Codex probe result: %w", err)
@@ -294,11 +320,17 @@ func (l probeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (wo
 	}, nil
 }
 
-func isChatGPTLogin(output string) bool {
+// isStoredLogin accepts the login modes `codex login status` reports for a
+// login stored in CODEX_HOME: a ChatGPT login, or an API key saved with
+// `codex login --with-api-key` ("Logged in using an API key" or, in newer
+// releases, "API key configured").
+func isStoredLogin(output string) bool {
 	mode := strings.ToLower(strings.TrimSpace(output))
-	return strings.Contains(mode, "chatgpt") &&
-		!strings.Contains(mode, "api key") &&
-		!strings.Contains(mode, "api-key")
+	if strings.Contains(mode, "not logged in") {
+		return false
+	}
+	return strings.Contains(mode, "logged in using chatgpt") ||
+		strings.Contains(mode, "api key") && (strings.Contains(mode, "logged in") || strings.Contains(mode, "configured"))
 }
 
 type probeCapture struct {
@@ -375,7 +407,7 @@ func (p *probeProcess) Stderr() io.ReadCloser { return p.stderr }
 func (p *probeProcess) Kill() error           { return nil }
 func (p *probeProcess) Wait() error           { return nil }
 
-func buildCommand(req headless.CommandRequest) (headless.Command, error) {
+func buildCommand(req headless.CommandRequest, sandboxMode string) (headless.Command, error) {
 	prompt := strings.TrimSpace(req.Prompt)
 	if len(req.AcceptanceCriteria) > 0 {
 		prompt += "\n\nAcceptance criteria:\n"
@@ -389,7 +421,7 @@ func buildCommand(req headless.CommandRequest) (headless.Command, error) {
 			Transport: Transport, Diagnostic: "Codex task prompt is empty",
 		}
 	}
-	args := []string{"exec", "--json", "--sandbox", "workspace-write", "-c", `approval_policy="never"`}
+	args := []string{"exec", "--json", "--sandbox", sandboxMode, "-c", `approval_policy="never"`}
 	if req.Model != "" {
 		if !modelPattern.MatchString(req.Model) {
 			return headless.Command{}, &workers.Error{
@@ -504,4 +536,43 @@ func (l homeLauncher) Start(ctx context.Context, req workers.LaunchRequest) (wor
 	req.Args = append([]string{"CODEX_HOME=" + l.home, l.executable}, req.Args...)
 	req.Executable = "/usr/bin/env"
 	return l.next.Start(ctx, req)
+}
+
+// AccountLock serializes the sessions of one Codex account. The zero value is
+// not usable; create it with NewAccountLock.
+type AccountLock struct{ ch chan struct{} }
+
+// NewAccountLock returns an unlocked AccountLock.
+func NewAccountLock() *AccountLock { return &AccountLock{ch: make(chan struct{}, 1)} }
+
+// start holds the lock from launch until the process has been waited for.
+// Waiting for the lock is bounded by ctx.
+func (l *AccountLock) start(ctx context.Context, next workers.Launcher, req workers.LaunchRequest) (workers.Process, error) {
+	if l == nil {
+		return next.Start(ctx, req)
+	}
+	select {
+	case l.ch <- struct{}{}:
+	case <-ctx.Done():
+		return nil, &workers.Error{
+			Kind: workers.ErrCancelled, Provider: workers.ProviderCodex, Transport: Transport,
+			Diagnostic: "cancelled while waiting for the account's running Codex session", Cause: ctx.Err(),
+		}
+	}
+	proc, err := next.Start(ctx, req)
+	if err != nil {
+		<-l.ch
+		return nil, err
+	}
+	return &lockedProcess{Process: proc, release: sync.OnceFunc(func() { <-l.ch })}, nil
+}
+
+type lockedProcess struct {
+	workers.Process
+	release func()
+}
+
+func (p *lockedProcess) Wait() error {
+	defer p.release()
+	return p.Process.Wait()
 }

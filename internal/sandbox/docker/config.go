@@ -71,12 +71,15 @@ type CredentialHome struct {
 // AccountCredential is one provider account's own isolated credential home,
 // for accounts whose homes do not share a per-provider root. Home is the
 // account's host directory; it is resolved when a sandbox is created, so it
-// need not exist (be logged in) at construction. Target is the read-only
-// mount point in the container; empty mounts no credentials for the account.
+// need not exist (be logged in) at construction. Target is the mount point
+// in the container; empty mounts no credentials for the account. The mount
+// is read-only unless Writable is set, for a CLI that must persist refreshed
+// tokens in its home (Codex).
 type AccountCredential struct {
 	Provider string
 	Home     string
 	Target   string
+	Writable bool
 }
 
 // Egress configures NetworkAllowlist sandboxes. Docker cannot filter by
@@ -458,7 +461,7 @@ func (m *Manager) buildCreate(spec ports.SandboxSpec) (client.ContainerCreateOpt
 			if err != nil {
 				return zero, fmt.Errorf("credential home for provider %q: %w", spec.Provider, err)
 			}
-			mounts = append(mounts, bind(src, acct.Target, true))
+			mounts = append(mounts, bind(src, acct.Target, !acct.Writable))
 		}
 		labels[LabelProvider] = spec.Provider
 	} else if spec.Provider != "" {

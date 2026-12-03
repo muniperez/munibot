@@ -101,13 +101,19 @@ func buildRegistrations(cfg config.Workers, log *slog.Logger) ([]routing.Registr
 			continue
 		}
 		scope := a.Provider + "|" + a.HomeDir
-		host := accountWorker{Account: a, auth: auth, authScope: scope, executable: a.Executable, home: a.HomeDir, verifiedAt: verifiedAt, models: models}
+		// Codex host probes and sandbox sessions share the account's
+		// writable CODEX_HOME; one lock serializes its sessions.
+		var codexLock *codex.AccountLock
+		if a.Provider == "codex" {
+			codexLock = codex.NewAccountLock()
+		}
+		host := accountWorker{Account: a, auth: auth, authScope: scope, executable: a.Executable, home: a.HomeDir, verifiedAt: verifiedAt, models: models, codexLock: codexLock}
 		probe, err := host.build(nil, l)
 		if err != nil {
 			l.Warn("worker account not available", slog.Any("error", err))
 			continue
 		}
-		box := accountWorker{Account: a, auth: auth, authScope: scope, executable: filepath.Join(sandboxCLIDir, providerSpecs[a.Provider].bin), home: a.CredentialMount, probeDir: sandboxWorkDir, verifiedAt: verifiedAt, models: models}
+		box := accountWorker{Account: a, auth: auth, authScope: scope, executable: filepath.Join(sandboxCLIDir, providerSpecs[a.Provider].bin), home: a.CredentialMount, probeDir: sandboxWorkDir, verifiedAt: verifiedAt, models: models, codexLock: codexLock, sandboxed: true}
 		switch {
 		case box.home == "":
 			// The sandbox runs with an empty tmpfs home, not the probed one,
@@ -148,6 +154,10 @@ type accountWorker struct {
 	// account's configured home) keys it identically for host and sandbox.
 	auth      *acp.AuthCache
 	authScope string
+	// sandboxed reports that the adapter runs in a MuniBot Docker sandbox.
+	sandboxed bool
+	// codexLock serializes the account's Codex sessions (Codex only).
+	codexLock *codex.AccountLock
 }
 
 func (a accountWorker) build(launch workers.Launcher, log *slog.Logger) (workers.Worker, error) {
@@ -159,8 +169,15 @@ func (a accountWorker) build(launch workers.Launcher, log *slog.Logger) (workers
 			Verification: claude.Verification{At: a.verifiedAt, TestedRange: a.Version}, Models: a.models, Logger: log,
 		}))
 	case "codex":
+		// Host probes may run an npm shim (`#!/usr/bin/env node`), which
+		// needs the daemon's PATH to find node. Sandboxes never inherit it.
+		var env []string
+		if !a.sandboxed {
+			env = []string{"PATH"}
+		}
 		return asWorker(codex.New(codex.Config{
 			Executable: a.executable, CLIVersion: a.Version, CredentialRef: ref, Home: a.home, Launcher: launch, ProbeDir: a.probeDir, Models: a.models, Logger: log,
+			EnvAllowlist: env, ContainerSandbox: a.sandboxed, SessionLock: a.codexLock,
 			Verification: codex.Verification{At: a.verifiedAt, TestedRange: a.Version},
 		}))
 	case "copilot":
@@ -234,11 +251,12 @@ func checkServeAccounts(cfg config.Workers) error {
 }
 
 // accountCredentials maps every enabled account to its sandbox credential
-// mount (docs/operations.md: credential_mount, empty for none).
+// mount (docs/operations.md: credential_mount, empty for none). Only Codex
+// mounts it writable, so ChatGPT token refreshes persist in the account home.
 func accountCredentials(cfg config.Workers) map[string]docker.AccountCredential {
 	out := map[string]docker.AccountCredential{}
 	for _, a := range enabledAccounts(cfg) {
-		out[a.ID] = docker.AccountCredential{Provider: string(runtimeProvider(a.Provider)), Home: a.HomeDir, Target: a.CredentialMount}
+		out[a.ID] = docker.AccountCredential{Provider: string(runtimeProvider(a.Provider)), Home: a.HomeDir, Target: a.CredentialMount, Writable: a.Provider == "codex"}
 	}
 	return out
 }
