@@ -376,8 +376,10 @@ unless the explicit quota policy applies.
 1. **Integrate.** On successful task completion, collect a durable commit on
    the task branch. Require linear ancestry from the recorded parent and
    check every new commit and the net diff against owned paths and project
-   policy (including file types, modes, and rename endpoints). Empty task
-   diffs are allowed when supported by acceptance evidence. Serialize
+   policy (including file types, modes, and rename endpoints). An empty task
+   diff (for example a corrective task that finds nothing to change)
+   integrates as a no-op that leaves the job head unchanged and creates no
+   merge commit; validation of the full candidate remains the gate. Serialize
    integrations per job. Prepare the merged commit without changing the job
    ref; persist expected old head, source commit and resulting SHA before
    advancing that ref from the expected head. Mark the task integrated only

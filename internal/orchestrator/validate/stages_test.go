@@ -381,12 +381,102 @@ func TestValidationCorrectionBudgetAndInfrastructure(t *testing.T) {
 	}
 }
 
+func TestEmptyCorrectiveTaskIntegratesAsNoOpAndRevalidates(t *testing.T) {
+	fixSHA := strings.Repeat("c", 40)
+	for _, tc := range []struct {
+		name       string
+		laterPass  bool
+		wantState  domain.JobState
+		wantRounds int
+	}{
+		{"revalidation passes and publishes", true, domain.JobCompleted, 1},
+		{"repeated failure exhausts rounds", false, domain.JobFailed, domain.MaxCorrectiveRounds},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, domain.PolicyNone)
+			reviews := 0
+			f.Review = reviewFunc(func(_ context.Context, in ReviewInput) (ReviewOutput, error) {
+				if in.Job.HeadSHA != taskSHA {
+					t.Fatalf("re-review did not pin the unchanged candidate: %+v", in.Job)
+				}
+				reviews++
+				if tc.laterPass && reviews > 1 {
+					return ReviewOutput{Answer: `{"verdict":"pass","findings":[]}`, Provider: "codex"}, nil
+				}
+				return ReviewOutput{Answer: `{"verdict":"changes_required","findings":["synthetic finding"]}`, Provider: "codex"}, nil
+			})
+			f.integrate(t)
+			j := f.validate(t)
+			// Corrective results are empty: their history and net diff have no changes.
+			f.git.history, f.git.firstChanges = []string{fixSHA}, nil
+			for j.State == domain.JobRunning {
+				tasks, err := f.db.Subtasks().ListSubtasks(t.Context(), j.WorkspaceID, j.ID)
+				must(t, err)
+				i := slices.IndexFunc(tasks, func(t domain.Subtask) bool {
+					return t.CorrectiveRound == j.CorrectiveRounds && t.State == domain.TaskPending
+				})
+				if i < 0 {
+					t.Fatalf("no pending corrective task: %+v", tasks)
+				}
+				task := tasks[i]
+				prior := task.Version
+				task.Version++
+				task.State, task.ParentSHA, task.ResultSHA, task.Route = domain.TaskSucceeded, taskSHA, fixSHA, f.task.Route
+				must(t, f.db.Subtasks().UpdateSubtask(t.Context(), task, prior, f.fence))
+				f.git.refs[TaskBranch(j.ID, task.ID.String())] = fixSHA
+				writes, merges := f.git.refWrites, f.git.merges
+				j, err = f.Integrate(t.Context(), f.fence, task.ID)
+				must(t, err)
+				if j.State != domain.JobValidating || j.HeadSHA != taskSHA || f.git.refWrites != writes || f.git.merges != merges ||
+					f.git.refs[JobBranch(j.ID)] != taskSHA {
+					t.Fatalf("empty corrective task was not a no-op integration: %+v git %+v", j, f.git)
+				}
+				current, err := f.db.Subtasks().GetSubtask(t.Context(), j.WorkspaceID, task.ID)
+				must(t, err)
+				if current.State != domain.TaskIntegrated {
+					t.Fatalf("empty corrective task not integrated: %+v", current)
+				}
+				j = f.validate(t)
+			}
+			if j.State == domain.JobPublishing {
+				j, _ = f.Publish(t.Context(), f.fence)
+			}
+			if j.State != tc.wantState || j.CorrectiveRounds != tc.wantRounds || j.HoldReason != "" {
+				t.Fatalf("unexpected terminal state: %+v", j)
+			}
+			if !tc.laterPass && j.FailureCode != "validation_attempts_exhausted" {
+				t.Fatalf("expected exhausted rounds, got %+v", j)
+			}
+			if tc.laterPass && f.remote.drafts != 1 {
+				t.Fatalf("passing candidate not published: %+v", f.remote)
+			}
+		})
+	}
+}
+
+func TestEmptyTotalDiffFailsWithoutPublishing(t *testing.T) {
+	f := newFixture(t, domain.PolicyNone)
+	f.git.changes = nil
+	f.Review = reviewFunc(func(context.Context, ReviewInput) (ReviewOutput, error) {
+		t.Fatal("reviewed an empty candidate")
+		return ReviewOutput{}, nil
+	})
+	j := f.integrate(t)
+	if j.State != domain.JobValidating || j.HeadSHA != baseSHA || f.git.refWrites != 0 || f.git.merges != 0 {
+		t.Fatalf("empty original task was not a no-op integration: %+v", j)
+	}
+	j = f.validate(t)
+	if j.State != domain.JobFailed || j.FailureCode != "no_changes" || f.remote.pushes != 0 || f.remote.drafts != 0 {
+		t.Fatalf("empty candidate was not rejected: %+v %+v", j, f.remote)
+	}
+}
+
 type fakeGit struct {
 	refs                  map[string]string
 	history               []string
 	changes, firstChanges []Change
 	loseRef               bool
-	refWrites             int
+	refWrites, merges     int
 }
 
 func (g *fakeGit) ResolveRef(_ context.Context, _ domain.Repository, ref string) (string, error) {
@@ -419,7 +509,8 @@ func (g *fakeGit) Changes(_ context.Context, _ domain.Repository, _, to string) 
 	}
 	return g.changes, nil
 }
-func (*fakeGit) PrepareMerge(_ context.Context, _ domain.Repository, _, source, _ string) (string, error) {
+func (g *fakeGit) PrepareMerge(_ context.Context, _ domain.Repository, _, source, _ string) (string, error) {
+	g.merges++
 	return source, nil
 }
 func (*fakeGit) Diff(context.Context, domain.Repository, string, string) (string, error) {
